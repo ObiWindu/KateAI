@@ -3735,7 +3735,9 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         if (merged.describeDiff != existing.describeDiff || merged.resolvedPath != existing.resolvedPath
             || merged.mutatesFiles != existing.mutatesFiles || merged.additionalDiffs != existing.additionalDiffs
             || merged.details != existing.details || merged.summary != existing.summary
-            || merged.toolName != existing.toolName || merged.path != existing.path) {
+            || merged.toolName != existing.toolName || merged.path != existing.path
+            || merged.questionText != existing.questionText || merged.questionOptions != existing.questionOptions
+            || merged.allowFreeform != existing.allowFreeform) {
             existing = merged;
             m_liveTools.insert(toolCallId, existing);
             // Keep the recorded tool call arguments up to date for transcript history.
@@ -4301,8 +4303,19 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
             merged.summary = other.summary;
         }
     }
-    if (merged.details.isEmpty()) {
+    const auto isEmptyDetails = [](const QString &d) {
+        const QString trimmed = d.trimmed();
+        return trimmed.isEmpty() || trimmed == u"{}"_s;
+    };
+    if (isEmptyDetails(merged.details) && !isEmptyDetails(other.details)) {
         merged.details = other.details;
+    }
+    if (merged.questionText.trimmed().isEmpty() && !other.questionText.trimmed().isEmpty()) {
+        merged.questionText = other.questionText;
+    }
+    if (merged.questionOptions.isEmpty() && !other.questionOptions.isEmpty()) {
+        merged.questionOptions = other.questionOptions;
+        merged.allowFreeform = other.allowFreeform;
     }
     if (merged.path.isEmpty()) {
         merged.path = other.path;

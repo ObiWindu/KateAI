@@ -12,6 +12,7 @@
 class QLabel;
 class QPushButton;
 class QResizeEvent;
+class QShowEvent;
 class QTextBrowser;
 
 namespace KateAi
@@ -61,6 +62,7 @@ Q_SIGNALS:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     void updateHeader();
@@ -75,6 +77,7 @@ private:
     // True while the tool that carries the suggestion is still running: the
     // advice is already on screen, but it has not been confirmed.
     bool m_running = false;
+    bool m_reflowScheduled = false;
 
     QLabel *m_badge = nullptr;
     QLabel *m_icon = nullptr;

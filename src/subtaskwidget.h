@@ -15,6 +15,7 @@
 
 class QLabel;
 class QPushButton;
+class QShowEvent;
 class QTextBrowser;
 class QTimer;
 
@@ -126,6 +127,7 @@ private:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
     QString m_taskId;
     QString m_agentName;
@@ -169,6 +171,7 @@ protected:
     // Set once the user opens or closes the activity log themselves. From then
     // on the card stops opening and closing it on their behalf.
     bool m_activityUserSet = false;
+    bool m_reflowScheduled = false;
 
     QElapsedTimer m_elapsed;
 

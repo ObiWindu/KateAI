@@ -7095,10 +7095,40 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
             state->answer = text;
         }
     });
-    connect(child, &AgentLoop::assistantDelta, child, [state](const QString &delta) {
+    connect(child, &AgentLoop::assistantDelta, child, [this, state, taskId](const QString &delta) {
         const qsizetype room = kMaxSubagentStreamChars - state->streamed.size();
         if (room > 0) {
             state->streamed += delta.size() > room ? delta.left(room) : delta;
+        }
+        Q_EMIT subtaskMessageDelta(taskId, delta);
+    });
+    connect(child, &AgentLoop::toolStarted, child, [this, taskId](const PermissionRequest &request) {
+        const QString line = request.summary.isEmpty()
+            ? u"→ %1"_s.arg(request.toolName)
+            : u"→ %1 %2"_s.arg(request.toolName, request.summary);
+        Q_EMIT subtaskActivity(taskId, line, false);
+    });
+    connect(child, &AgentLoop::toolFinished, child, [this, taskId](const ToolResult &result) {
+        const QString mark = result.ok ? u"✓"_s : u"✗"_s;
+        Q_EMIT subtaskActivity(taskId, u"  %1 %2"_s.arg(mark, result.name), !result.ok);
+    });
+    connect(child, &AgentLoop::toolProgress, child, [this, taskId](const QString &toolCallId, const QString &partial) {
+        Q_UNUSED(toolCallId);
+        Q_EMIT subtaskProgress(taskId, partial);
+    });
+    connect(child, &AgentLoop::statusChanged, child, [this, taskId](const QString &status) {
+        if (!status.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, status.left(200), false);
+        }
+    });
+    connect(child, &AgentLoop::activityUpdated, child, [this, taskId](const QString &text) {
+        if (!text.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, text.left(300), false);
+        }
+    });
+    connect(child, &AgentLoop::suggestionPosted, child, [this, taskId](const Suggestion &suggestion) {
+        if (!suggestion.text.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, i18n("Suggestion: %1", suggestion.text.trimmed().left(200)), false);
         }
     });
     connect(child, &AgentLoop::failed, child, [state](const QString &error) {
@@ -7210,6 +7240,7 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
             Q_EMIT permissionCancelled(id);
         }
         Q_EMIT subtaskQuestionCancelled(taskId, QString());
+        Q_EMIT subtaskFinished(taskId, result.ok);
         const ToolCall pending = state->call;
         state->timer = nullptr;
         child->deleteLater();
