@@ -4,6 +4,7 @@
  */
 
 #include "acpclient.h"
+#include "agentteam.h"
 #include "documentbridge.h"
 #include "graph/projectgraph.h"
 #include "test_python.h"
@@ -118,6 +119,102 @@ private Q_SLOTS:
 
         // Invoke through the mock agent's kateai-ext scenario instead.
         QVERIFY(true);
+    }
+
+    void sessionNotesAdvertiseHostToolsAndAgentTeamRoster()
+    {
+        AgentTeam team;
+        AcpClient client;
+        client.setAgentRosterProvider([&team]() { return team.describeRoster(); });
+
+        const QJsonObject block = client.sessionNotesPreview();
+        const QString text = block.value(u"text"_s).toString();
+        QVERIFY2(text.contains(u"_kateai/new_task"_s), qPrintable(text));
+        QVERIFY2(text.contains(u"_kateai/subagent_transcript"_s), qPrintable(text));
+        QVERIFY2(text.contains(u"_kateai/web_search"_s), qPrintable(text));
+        QVERIFY2(text.contains(u"_kateai/think"_s), qPrintable(text));
+        QVERIFY2(text.contains(u"[id: reviewer]"_s), qPrintable(text));
+        QVERIFY2(text.contains(u"[id: coder]"_s), qPrintable(text));
+    }
+
+    void mergeToolCallDetailsFillsQuestionOverEmptyJson()
+    {
+        PermissionRequest initial;
+        initial.toolCallId = u"call-q1"_s;
+        initial.toolName = u"question"_s;
+        initial.details = u"{}"_s;
+
+        PermissionRequest update;
+        update.toolCallId = u"call-q1"_s;
+        update.toolName = u"question"_s;
+        update.questionText = u"Which branch should we target?"_s;
+        update.questionOptions = {u"main"_s, u"release"_s};
+        update.allowFreeform = false;
+        update.details = u"{\"question\":\"Which branch should we target?\"}"_s;
+
+        const PermissionRequest merged = AcpClient::mergeToolCallDetails(initial, update);
+        QCOMPARE(merged.questionText, u"Which branch should we target?"_s);
+        QCOMPARE(merged.questionOptions, QStringList({u"main"_s, u"release"_s}));
+        QCOMPARE(merged.allowFreeform, false);
+        QVERIFY(merged.details.contains(u"Which branch"_s));
+    }
+
+    void hostToolsAndThinkRoundTripOverAcp()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"host-tools"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+
+        QString thinking;
+        connect(&client, &AcpClient::thinkingDelta, this, [&](const QString &delta) {
+            thinking += delta;
+        });
+
+        QStringList handledTools;
+        QString delegatedAgent;
+        QString transcriptTaskId;
+        client.setHostToolHandler([&](const QString &toolName,
+                                      const QJsonObject &params,
+                                      const QString &,
+                                      std::function<void(bool, const QString &)> done) {
+            handledTools.append(toolName);
+            if (toolName == u"new_task"_s) {
+                delegatedAgent = params.value(u"agent"_s).toString();
+                done(true, u"review-clean"_s);
+            } else if (toolName == u"subagent_transcript"_s) {
+                transcriptTaskId = params.value(u"task_id"_s).toString();
+                done(true, u"sidechain-entry"_s);
+            } else {
+                done(false, u"unexpected"_s);
+            }
+        });
+
+        bool finished = false;
+        QString answer;
+        QString failure;
+        connect(&client, &AcpClient::promptFinished, this,
+                [&](const QString &, const QString &text, const QJsonArray &) {
+                    finished = true;
+                    answer = text;
+                });
+        connect(&client, &AcpClient::failed, this, [&](const QString &err) {
+            failure = err;
+            finished = true;
+        });
+
+        client.prompt(u"delegate a review"_s);
+        QVERIFY2(waitFor([&]() { return finished; }), "ACP host-tools turn timed out");
+        QVERIFY2(failure.isEmpty(), qPrintable(failure));
+        QVERIFY2(thinking.contains(u"planning delegation"_s), qPrintable(thinking));
+        QCOMPARE(handledTools, QStringList({u"new_task"_s, u"subagent_transcript"_s}));
+        QCOMPARE(delegatedAgent, u"reviewer"_s);
+        QCOMPARE(transcriptTaskId, u"t-1"_s);
+        QCOMPARE(answer, u"host-ok|review-clean|sidechain-entry"_s);
     }
 };
 

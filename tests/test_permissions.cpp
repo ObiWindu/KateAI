@@ -223,6 +223,37 @@ private Q_SLOTS:
         QCOMPARE(policy.evaluate(u"bash"_s, QJsonObject{{u"command"_s, u"cat .env"_s}}, box, &reason),
                  PermissionPolicy::Verdict::Deny);
     }
+
+    void readOnlyDebugAndBuildToolsDoNotPrompt()
+    {
+        PermissionPolicy policy(PermissionMode::Ask);
+        Sandbox box(QDir::tempPath(), SandboxProfile::Workspace);
+        QString reason;
+        for (const QString &tool : {u"debug_status"_s, u"debug_stack"_s, u"debug_locals"_s,
+                                    u"debug_breakpoints"_s, u"debug_select_frame"_s,
+                                    u"debug_select_thread"_s, u"debug_snapshot"_s, u"build_targets"_s}) {
+            QVERIFY2(policy.isReadTool(tool), qPrintable(tool));
+            QCOMPARE(policy.riskFor(tool), ToolRisk::Read);
+            QCOMPARE(policy.evaluate(tool, {}, box, &reason), PermissionPolicy::Verdict::Allow);
+        }
+    }
+
+    void executeDebugAndEcosystemToolsRequireApproval()
+    {
+        PermissionPolicy policy(PermissionMode::AcceptEdits);
+        Sandbox box(QDir::tempPath(), SandboxProfile::Workspace);
+        QString reason;
+        for (const QString &tool : {u"debug_step"_s, u"debug_eval"_s, u"debug_session"_s,
+                                    u"debug_console"_s, u"build_run"_s, u"terminal_run"_s}) {
+            QCOMPARE(policy.riskFor(tool), ToolRisk::Execute);
+            QCOMPARE(policy.evaluate(tool, {}, box, &reason), PermissionPolicy::Verdict::Ask);
+        }
+        // terminal_run must enforce the same hard-deny rules as bash.
+        QCOMPARE(policy.evaluate(u"terminal_run"_s, QJsonObject{{u"command"_s, u"rm -rf /"_s}}, box, &reason),
+                 PermissionPolicy::Verdict::Deny);
+        QCOMPARE(policy.evaluate(u"terminal_run"_s, QJsonObject{{u"command"_s, u"cat .env"_s}}, box, &reason),
+                 PermissionPolicy::Verdict::Deny);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestPermissions)

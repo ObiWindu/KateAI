@@ -291,6 +291,30 @@ private Q_SLOTS:
         QCOMPARE(engine.evaluate(u"read_file"_s, argsForPath(u"secret/a.txt"_s), sandbox, dir.path()).verdict,
                  PolicyVerdict::Deny);
     }
+
+    void debugEvalIsExecuteRiskWhileReadDebugToolsAreReadRisk()
+    {
+        const QString policyPath = m_dir.filePath(u"debug-risk-policy.json"_s);
+        const QJsonObject denyExec{{u"id"_s, u"deny-exec"_s},
+                                   {u"match"_s, QJsonObject{{u"risk"_s, u"execute"_s}}},
+                                   {u"decision"_s, u"deny"_s}};
+        const QJsonObject allowRead{{u"id"_s, u"allow-read"_s},
+                                    {u"match"_s, QJsonObject{{u"risk"_s, u"read"_s}}},
+                                    {u"decision"_s, u"allow"_s}};
+        QJsonObject root;
+        root.insert(u"rules"_s, QJsonArray{denyExec, allowRead});
+        QVERIFY(writeFile(policyPath, QJsonDocument(root).toJson()));
+
+        PolicyEngine engine;
+        QVERIFY(engine.loadFiles({policyPath}));
+        QCOMPARE(engine.evaluate(u"debug_eval"_s, QJsonObject{{u"expression"_s, u"foo()"_s}},
+                                 *m_sandbox, m_dir.path()).verdict,
+                 PolicyVerdict::Deny);
+        QCOMPARE(engine.evaluate(u"debug_snapshot"_s, QJsonObject{}, *m_sandbox, m_dir.path()).verdict,
+                 PolicyVerdict::Allow);
+        QCOMPARE(engine.evaluate(u"build_targets"_s, QJsonObject{}, *m_sandbox, m_dir.path()).verdict,
+                 PolicyVerdict::Allow);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestHarnessPolicy)
