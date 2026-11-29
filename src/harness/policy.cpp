@@ -148,6 +148,35 @@ bool hasShellMetacharacters(const QString &rawCommand)
     return rawCommand.contains(u"$("_s);
 }
 
+QString effectiveCommand(const QJsonObject &arguments)
+{
+    QStringList parts;
+    const QJsonValue commandValue = arguments.value(u"command"_s);
+    if (commandValue.isString()) {
+        const QString cmd = commandValue.toString();
+        if (!cmd.isEmpty()) {
+            parts.append(cmd);
+        }
+    } else if (commandValue.isArray()) {
+        for (const QJsonValue &entry : commandValue.toArray()) {
+            const QString token = entry.toString();
+            if (!token.isEmpty()) {
+                parts.append(token);
+            }
+        }
+    }
+    const QJsonValue argsValue = arguments.value(u"args"_s);
+    if (argsValue.isArray()) {
+        for (const QJsonValue &entry : argsValue.toArray()) {
+            const QString token = entry.toString();
+            if (!token.isEmpty()) {
+                parts.append(token);
+            }
+        }
+    }
+    return parts.join(u' ');
+}
+
 QStringList commandPathTokens(const QString &command)
 {
     QStringList tokens;
@@ -255,8 +284,9 @@ bool ruleMatches(const PolicyRule &rule, const QString &toolName, const QJsonObj
                 break;
             }
         }
-        if (!matched && canonical == u"bash"_s) {
-            for (const QString &token : commandPathTokens(arguments.value(u"command"_s).toString())) {
+        const bool isShell = (canonical == u"bash"_s || canonical == u"terminal_run"_s);
+        if (!matched && isShell) {
+            for (const QString &token : commandPathTokens(effectiveCommand(arguments))) {
                 if (pathMatches(rule.match.path, workspace, token)) {
                     matched = true;
                     break;
@@ -269,10 +299,10 @@ bool ruleMatches(const PolicyRule &rule, const QString &toolName, const QJsonObj
     }
 
     if (!rule.match.commandPrefixes.isEmpty() || !rule.match.commandRegex.isEmpty()) {
-        if (canonical != u"bash"_s) {
+        if (canonical != u"bash"_s && canonical != u"terminal_run"_s) {
             return false;
         }
-        const QString rawCommand = arguments.value(u"command"_s).toString();
+        const QString rawCommand = effectiveCommand(arguments);
         const QString command = rawCommand.simplified();
         // A commandPrefix Allow rule must never auto-approve chained, piped,
         // redirected, subshell, or multi-line commands (e.g. `git status && rm ...`).
@@ -539,8 +569,9 @@ bool PolicyEngine::hardline(const QString &toolName, const QJsonObject &argument
                             const Sandbox &sandbox, QString *reason)
 {
     const QString canonical = canonicalToolName(toolName);
-    if (canonical == u"bash"_s) {
-        const QString command = arguments.value(u"command"_s).toString();
+    const bool isShell = (canonical == u"bash"_s || canonical == u"terminal_run"_s);
+    const QString command = isShell ? effectiveCommand(arguments) : QString();
+    if (isShell) {
         if (sandbox.isAlwaysDeniedCommand(command) || isUnsafeCommand(command)) {
             if (reason) {
                 *reason = u"This command is on the immutable hardline list."_s;
@@ -557,8 +588,8 @@ bool PolicyEngine::hardline(const QString &toolName, const QJsonObject &argument
             return true;
         }
     }
-    if (canonical == u"bash"_s) {
-        for (const QString &token : commandPathTokens(arguments.value(u"command"_s).toString())) {
+    if (isShell) {
+        for (const QString &token : commandPathTokens(command)) {
             if (isHardlinePath(workspace, token)) {
                 if (reason) {
                     *reason = u"The command touches a path on the immutable hardline list."_s;

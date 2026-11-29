@@ -315,6 +315,21 @@ private Q_SLOTS:
         QCOMPARE(engine.evaluate(u"build_targets"_s, QJsonObject{}, *m_sandbox, m_dir.path()).verdict,
                  PolicyVerdict::Allow);
     }
+
+    void hardlineBlocksTerminalRunAndArgvCommandArrays()
+    {
+        QVERIFY(PolicyEngine::hardline(u"terminal_run"_s,
+                                       QJsonObject{{u"command"_s, u"rm -rf /"_s}}, *m_sandbox));
+        QVERIFY(PolicyEngine::hardline(u"terminal_run"_s,
+                                       QJsonObject{{u"command"_s, u"cat .env"_s}}, *m_sandbox));
+        QVERIFY(PolicyEngine::hardline(u"bash"_s,
+                                       QJsonObject{{u"command"_s, u"rm"_s},
+                                                   {u"args"_s, QJsonArray{u"-rf"_s, u"/"_s}}},
+                                       *m_sandbox));
+        QVERIFY(PolicyEngine::hardline(u"bash"_s,
+                                       QJsonObject{{u"command"_s, QJsonArray{u"cat"_s, u".env"_s}}},
+                                       *m_sandbox));
+    }
 };
 
 QTEST_GUILESS_MAIN(TestHarnessPolicy)

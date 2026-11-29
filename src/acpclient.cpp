@@ -5967,6 +5967,11 @@ void AcpClient::handleHostToolMethod(const QString &toolName,
         }
     }
 
+    constexpr int kMaxPendingHostRpcs = 64;
+    if (m_pendingHostRpcs.size() >= kMaxPendingHostRpcs) {
+        replyError(id, kServerError, u"Too many concurrent Kate AI host tool calls are in flight."_s);
+        return;
+    }
     const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     m_pendingHostRpcs.insert(token, id);
     QPointer<AcpClient> self(this);
@@ -6652,6 +6657,7 @@ void AcpClient::failAll(const QString &error)
     // A permission request in flight must still be answered, or the agent waits
     // on it for as long as the process lives.
     cancelPendingPermission();
+    cancelPendingHostRpcs();
     // Tool calls still open when the turn dies would otherwise sit in the
     // transcript as cards that never finish.
     finishLiveTools(error);

@@ -141,7 +141,9 @@ public:
         while (!m_items.isEmpty()) {
             QLayoutItem *item = m_items.takeFirst();
             if (QWidget *w = item->widget()) {
-                delete w;
+                w->hide();
+                w->setParent(nullptr);
+                w->deleteLater();
             }
             delete item;
         }

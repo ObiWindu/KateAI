@@ -649,6 +649,14 @@ AgentLoop::AgentLoop(QObject *parent)
             if (details.isObject()) {
                 arguments = details.object();
             }
+            const QString primaryPath = !request.resolvedPath.isEmpty() ? request.resolvedPath : request.path;
+            if (!primaryPath.isEmpty() && !arguments.contains(u"path"_s)
+                && !arguments.contains(u"file_path"_s) && !arguments.contains(u"filePath"_s)) {
+                arguments.insert(u"path"_s, primaryPath);
+            }
+            if (!request.additionalPaths.isEmpty() && !arguments.contains(u"paths"_s)) {
+                arguments.insert(u"paths"_s, QJsonArray::fromStringList(request.additionalPaths));
+            }
             const PolicyDecision policy = m_policyEngine.evaluate(request.toolName, arguments,
                                                                  *m_sandbox, m_workspace);
             if (policy.verdict == PolicyVerdict::Deny
