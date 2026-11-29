@@ -93,17 +93,13 @@ QString ToolRegistry::builtinGroup(const QString &name)
     if (name == u"bash"_s || name == u"build_run"_s || name == u"terminal_run"_s) {
         return u"command"_s;
     }
-    if (name.startsWith(u"debug_"_s)) {
+    if (isDebugControl(name)) {
         return u"debug"_s;
     }
-    if (isEditTool(name) || name == u"write_plan_file"_s || name == u"todo_write"_s
-        || name == u"exit_plan_mode"_s || name == u"suggest"_s || name == u"question"_s) {
+    if (isEditTool(name)) {
         return u"edit"_s;
     }
-    if (name == subtaskToolName()) {
-        return u"orchestrate"_s;
-    }
-    if (name == u"subagent_transcript"_s) {
+    if (name == subtaskToolName() || name == u"subagent_transcript"_s) {
         return u"orchestrate"_s;
     }
     return u"read"_s;
@@ -112,10 +108,12 @@ QString ToolRegistry::builtinGroup(const QString &name)
 ToolRisk ToolRegistry::builtinRisk(const QString &name)
 {
     if (name == u"bash"_s || name == u"terminal_run"_s || name == u"build_run"_s
-        || isDebugControl(name) || name == subtaskToolName()) {
+        || name == u"debug_step"_s || name == u"debug_eval"_s
+        || name == u"debug_session"_s || name == u"debug_console"_s
+        || name == subtaskToolName()) {
         return ToolRisk::Execute;
     }
-    if (isEditTool(name) || name == u"write_plan_file"_s || name == u"todo_write"_s) {
+    if (isEditTool(name) || name == u"debug_set_breakpoint"_s) {
         return ToolRisk::Write;
     }
     return ToolRisk::Read;
@@ -169,12 +167,13 @@ void ToolRegistry::loadBuiltins()
             || name == u"glob"_s || name == u"list_dir"_s || name == u"read_tool_result"_s
             || name == u"todo_write"_s || name == u"todo_read"_s || name == u"question"_s
             || name == u"think"_s || name == u"suggest"_s || name == u"memory_write"_s
-            || name == u"skill"_s;
+            || name == u"skill"_s || name == subtaskToolName()
+            || name == u"subagent_transcript"_s;
         spec.deferByDefault = name.startsWith(u"debug_"_s) || name.startsWith(u"lsp_"_s)
             || name == u"build_targets"_s || name == u"build_run"_s
             || name == u"terminal_run"_s || name == u"web_search"_s || name == u"web_fetch"_s
             || name == u"query_project_graph"_s || name == u"write_plan_file"_s
-            || name == u"exit_plan_mode"_s || name == subtaskToolName();
+            || name == u"exit_plan_mode"_s;
 
         if (name == u"bash"_s) {
             spec.maxResultChars = 48000;

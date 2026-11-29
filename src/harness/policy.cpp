@@ -181,17 +181,21 @@ QString riskFor(const QString &toolName)
     if (canonical == u"bash"_s || canonical == u"new_task"_s || canonical == u"build_run"_s
         || canonical.startsWith(u"mcp__"_s) || canonical == u"terminal_run"_s
         || canonical == u"debug_session"_s || canonical == u"debug_step"_s
-        || canonical == u"debug_set_breakpoint"_s || canonical == u"debug_console"_s) {
+        || canonical == u"debug_eval"_s || canonical == u"debug_console"_s) {
         return u"execute"_s;
     }
     if (canonical == u"read_file"_s || canonical == u"read_tool_result"_s
         || canonical == u"list_dir"_s || canonical == u"grep"_s || canonical == u"glob"_s
         || canonical == u"query_project_graph"_s || canonical == u"web_search"_s
         || canonical == u"web_fetch"_s || canonical == u"lsp_diagnostics"_s
-        || canonical.startsWith(u"lsp_"_s) || canonical.startsWith(u"debug_status"_s)
-        || canonical.startsWith(u"debug_stack"_s) || canonical.startsWith(u"debug_locals"_s)
-        || canonical.startsWith(u"debug_breakpoints"_s) || canonical.startsWith(u"debug_eval"_s)
-        || canonical == u"question"_s || canonical == u"think"_s || canonical == u"todo_read"_s
+        || canonical.startsWith(u"lsp_"_s) || canonical == u"debug_status"_s
+        || canonical == u"debug_stack"_s || canonical == u"debug_locals"_s
+        || canonical == u"debug_breakpoints"_s || canonical == u"debug_select_frame"_s
+        || canonical == u"debug_select_thread"_s || canonical == u"debug_snapshot"_s
+        || canonical == u"build_targets"_s || canonical == u"skill"_s
+        || canonical == u"subagent_transcript"_s || canonical == u"todo_write"_s
+        || canonical == u"exit_plan_mode"_s || canonical == u"question"_s
+        || canonical == u"think"_s || canonical == u"todo_read"_s
         || canonical == u"write_plan_file"_s || canonical == u"suggest"_s) {
         return u"read"_s;
     }

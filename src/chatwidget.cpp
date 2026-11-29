@@ -6958,9 +6958,20 @@ void ChatWidget::showTeamMenu()
     QAction *rosterHeader = menu.addAction(i18n("Roster"));
     rosterHeader->setEnabled(false);
     for (const AgentProfile &profile : team->agents()) {
-        QAction *action = menu.addAction(QStringLiteral("  %1  ·  %2").arg(profile.name, profile.modeId));
+        QAction *action = menu.addAction(QStringLiteral("  %1 [%2]  ·  %3").arg(profile.name, profile.id, profile.modeId));
         action->setEnabled(false);
         action->setToolTip(profile.description);
+    }
+
+    if (!m_agent.activeToolAccess().allows(subtaskToolName())) {
+        menu.addSeparator();
+        QAction *enableDelegation = menu.addAction(i18n("Switch to Orchestrator mode to enable delegation"));
+        connect(enableDelegation, &QAction::triggered, this, [this] {
+            if (m_settings.planMode) {
+                togglePlanMode();
+            }
+            applyMode(u"orchestrator"_s);
+        });
     }
 
     menu.addSeparator();

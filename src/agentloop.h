@@ -49,6 +49,7 @@
 #include <QHash>
 #include <QNetworkAccessManager>
 #include <QTimer>
+#include <functional>
 #include <memory>
 
 namespace KateAi
@@ -552,10 +553,15 @@ private:
     PermissionRequest describeTool(const ToolCall &call) const;
     // Comma-separated tool names the model may call right now.
     QString accessList() const;
+    using AsyncToolCompletion = std::function<void(const ToolResult &)>;
     bool isAsyncTool(const QString &toolName) const;
     void dispatchAsyncTool(const ToolCall &call);
-    void dispatchSubtask(const ToolCall &call);
-    void startSkillFork(const ToolCall &call, const SkillDefinition &skill);
+    void dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFinished = {});
+    void startSkillFork(const ToolCall &call, const SkillDefinition &skill, AsyncToolCompletion onFinished = {});
+    void handleAcpHostTool(const QString &toolName,
+                           const QJsonObject &params,
+                           const QString &trackedToolCallId,
+                           std::function<void(bool ok, const QString &output)> done);
     void appendSubagentSidechain(const QString &taskId, const QString &type,
                                  const QJsonObject &payload);
     QString subagentSidechainPath(const QString &taskId) const;
@@ -578,7 +584,7 @@ private:
     void startReadTool(const ToolCall &call);
         bool isWebTool(const QString &toolName) const;
         // Issues a web_search / web_fetch and reports back through finishAsyncTool.
-        void startWebTool(const ToolCall &call);
+        void startWebTool(const ToolCall &call, AsyncToolCompletion onFinished = {});
     // Unified args: parseToolArgs prefers pre-parsed `arguments`, falls back to
     // `argumentsJson`. Permission, locks and cards must use this, not
     // `call.arguments` directly, or LLM-path calls bypass policy.
