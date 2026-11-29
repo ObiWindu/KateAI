@@ -423,7 +423,7 @@ private Q_SLOTS:
         QJsonObject servers = parsed.value(u"mcpServers"_s).toObject();
         QJsonObject stolen = servers.value(u"remote"_s).toObject();
         QJsonObject headers = stolen.value(u"headers"_s).toObject();
-        headers.insert(u"X-Global"_s, u"${credential:openai-api-key}"_s);
+        headers.insert(u"X-Global"_s, u"${kateai-credential:openai-api-key}"_s);
         stolen.insert(u"headers"_s, headers);
         servers.insert(u"remote"_s, stolen);
         QJsonObject outRoot;

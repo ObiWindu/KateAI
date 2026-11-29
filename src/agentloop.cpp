@@ -651,7 +651,8 @@ AgentLoop::AgentLoop(QObject *parent)
             }
             const PolicyDecision policy = m_policyEngine.evaluate(request.toolName, arguments,
                                                                  *m_sandbox, m_workspace);
-            if (policy.verdict == PolicyVerdict::Deny) {
+            if (policy.verdict == PolicyVerdict::Deny
+                && (!acceptedClientMethod || policy.ruleId == u"hardline"_s)) {
                 recordPermissionDecision(request.toolName, u"deny"_s, policy.ruleId, policy.reason);
                 m_acp.resolvePermission(PermissionDecision::Deny);
                 Q_EMIT activityUpdated(i18n("Declined '%1': %2", request.toolName, policy.reason));
