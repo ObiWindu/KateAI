@@ -170,6 +170,7 @@ public:
     // while a turn is running or when there is nothing worth compacting.
     bool compactContext();
     void fetchModels(Provider provider);
+    bool isFetchingModels(Provider provider) const;
     void fetchModelMetadata(Provider provider, const QString &model);
     void fetchAcpModels();
 

@@ -1053,6 +1053,11 @@ ChatWidget::ChatWidget(QWidget *parent)
         updateTokenDisplay();
         updateReasoningEffortButton();
         m_agent.setSettings(m_settings);
+        if (providerSupportsModelListing(m_settings.provider)
+            && !m_modelCatalog.contains(m_settings.provider)
+            && !m_agent.isFetchingModels(m_settings.provider)) {
+            m_agent.fetchModels(m_settings.provider);
+        }
         Q_EMIT settingsChanged(m_settings);
     });
 
@@ -1078,6 +1083,9 @@ ChatWidget::ChatWidget(QWidget *parent)
             break;
         case Provider::OpenCode:
             m_settings.opencodeModel = text.trimmed();
+            break;
+        case Provider::Kilo:
+            m_settings.kiloModel = text.trimmed();
             break;
         case Provider::Acp:
             m_settings.acpModel = text.trimmed();
@@ -2118,17 +2126,22 @@ ChatWidget::ChatWidget(QWidget *parent)
         // The live client only knows the agent the settings point at. A click
         // on a different installed agent probes that agent on its own, and this
         // signal must not clear that probe's in-flight flag.
-        if (provider == Provider::Acp) {
-            if (m_acpModelsLoading == m_settings.acpAgentId && !m_acpModelProbe) {
-                m_acpModelsLoading.clear();
-            }
-        } else {
+        if (provider == Provider::Acp
+            && m_acpModelsLoading == m_settings.acpAgentId
+            && !m_acpModelProbe) {
             m_acpModelsLoading.clear();
         }
+        const QString prevModel = modelFor(m_settings).trimmed();
         refreshProviders();
         updateModelSelectorLabel();
         updateTokenDisplay();
         updateReasoningEffortButton();
+        if (provider != Provider::Acp && provider == m_settings.provider) {
+            const QString currentModel = modelFor(m_settings).trimmed();
+            if (prevModel.isEmpty() && !currentModel.isEmpty()) {
+                m_agent.fetchModelMetadata(provider, currentModel);
+            }
+        }
 
         // Persist the live ACP catalogue and follow the agent's selected model
         // once a set_config_option / set_model round trip has settled.
@@ -2170,9 +2183,16 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
 
     connect(&m_agent, &AgentLoop::modelsFailed, this, [this](Provider provider, const QString &error) {
-        m_modelCatalog.remove(provider);
+        // Keep a previously populated catalogue if a background refresh fails
+        // transiently; only clear an empty/missing entry.
+        if (m_modelCatalog.value(provider).isEmpty()) {
+            m_modelCatalog.remove(provider);
+        }
         refreshProviders();
         updateModelSelectorLabel();
+        if (m_modelPopup) {
+            fillModelResultList();
+        }
         if (provider == m_settings.provider) {
             m_turnStatus->flash(i18n("Model list unavailable: %1", error), true);
         }
@@ -4495,73 +4515,73 @@ void ChatWidget::setSettings(const Settings &settings)
         }
     }
 
+    Settings updated = settings;
     // Detect ACP agent configuration changes and invalidate the cached model list
     // so the next model picker opens a fresh fetch (Zed-style dynamic loading).
-    if (usesAcpNative(settings) && usesAcpNative(m_settings)) {
+    if (usesAcpNative(updated) && usesAcpNative(m_settings)) {
         // Compare fields directly instead of XORing hashes to avoid collisions
-        const bool agentChanged = m_settings.acpAgentId != settings.acpAgentId
-            || m_settings.acpCommand != settings.acpCommand
-            || m_settings.acpArgs != settings.acpArgs
-            || m_settings.acpApiKeyEnv != settings.acpApiKeyEnv;
+        const bool agentChanged = m_settings.acpAgentId != updated.acpAgentId
+            || m_settings.acpCommand != updated.acpCommand
+            || m_settings.acpArgs != updated.acpArgs
+            || m_settings.acpApiKeyEnv != updated.acpApiKeyEnv;
         if (agentChanged) {
-            QJsonDocument doc = QJsonDocument::fromJson(settings.acpAgentModels.toUtf8());
+            QJsonDocument doc = QJsonDocument::fromJson(updated.acpAgentModels.toUtf8());
             QJsonObject agentModels = doc.isObject() ? doc.object() : QJsonObject();
-            agentModels.remove(settings.acpAgentId);
-            Settings updated = settings;
+            agentModels.remove(updated.acpAgentId);
             updated.acpAgentModels = QString::fromUtf8(QJsonDocument(agentModels).toJson(QJsonDocument::Compact));
-            m_settings = updated;
-            // The composer was seeded from the new agent's cache above; the
-            // outgoing agent's list must not linger under the new one.
-            m_agent.setSettings(updated);
-            if (m_voiceInput) {
-                m_voiceInput->setSettings(updated);
-            }
-            refreshProviders();
-            updateModelSelectorLabel();
-            updateTokenDisplay();
-            updateReasoningEffortButton();
-            updateMcpButton();
-            if (themeChanged) {
-                applyTheme();
-            }
-            return;
         }
     }
 
-    // Pay-as-you-go and Go expose different catalogues. A plan, endpoint or
-    // key change must refetch instead of showing the previous gateway's list.
-    if (settings.opencodePlan != m_settings.opencodePlan
-        || settings.opencodeUrl != m_settings.opencodeUrl
-        || settings.opencodeApiKey != m_settings.opencodeApiKey) {
-        m_modelCatalog.remove(Provider::OpenCode);
+    // Any provider whose API key, endpoint URL, or OpenCode plan changed must
+    // drop its cached catalogue and dynamic ModelProfiles entries so we refetch
+    // models and live context windows from the new target.
+    QSet<Provider> invalidatedProviders;
+    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
+                              Provider::DeepSeek, Provider::OpenAICompatible,
+                              Provider::ClaudeCompatible, Provider::Kilo,
+                              Provider::OpenCode}) {
+        Settings oldP = m_settings;
+        oldP.provider = provider;
+        Settings newP = updated;
+        newP.provider = provider;
+        const bool changed = apiKeyFor(oldP).trimmed() != apiKeyFor(newP).trimmed()
+            || providerBaseUrl(oldP).trimmed() != providerBaseUrl(newP).trimmed()
+            || (provider == Provider::OpenCode && m_settings.opencodePlan != updated.opencodePlan);
+        if (changed) {
+            m_modelCatalog.remove(provider);
+            ModelProfiles::clearRegisteredModels(provider);
+            invalidatedProviders.insert(provider);
+        }
     }
 
-    m_settings = settings;
-    m_preferredProvider = settings.provider;
+    m_settings = updated;
+    m_preferredProvider = updated.provider;
 
-    const int permIndex = m_permission->findData(permissionModeId(settings.permissionMode));
+    const bool wasUpdatingCombos = m_updatingCombos;
+    m_updatingCombos = true;
+    const int permIndex = m_permission->findData(permissionModeId(updated.permissionMode));
     if (permIndex >= 0) {
         m_permission->setCurrentIndex(permIndex);
     }
-    const int sandboxIndex = m_sandbox->findData(sandboxProfileId(settings.sandbox));
+    const int sandboxIndex = m_sandbox->findData(sandboxProfileId(updated.sandbox));
     if (sandboxIndex >= 0) {
         m_sandbox->setCurrentIndex(sandboxIndex);
     }
-    const int modeIndex = m_mode->findData(settings.agentMode);
+    const int modeIndex = m_mode->findData(updated.agentMode);
     if (modeIndex >= 0) {
         m_mode->setCurrentIndex(modeIndex);
     }
     refreshModeButton();
     refreshPermissionButton();
-    m_thinking->setChecked(settings.thinkingMode);
+    m_thinking->setChecked(updated.thinkingMode);
     updateThinkingButtonStyle();
     updateReasoningEffortButton();
-    m_updatingCombos = false;
+    m_updatingCombos = wasUpdatingCombos;
 
     // Propagate settings to agent
-    m_agent.setSettings(settings);
+    m_agent.setSettings(updated);
     if (m_voiceInput) {
-        m_voiceInput->setSettings(settings);
+        m_voiceInput->setSettings(updated);
     }
     refreshProviders();
     updateModelSelectorLabel();
@@ -4576,17 +4596,20 @@ void ChatWidget::setSettings(const Settings &settings)
     }
 
     for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode}) {
-        Settings providerSettings = settings;
-        providerSettings.provider = provider;
-        const bool keylessLocalActive = provider == Provider::OpenAICompatible
-            && settings.provider == Provider::OpenAICompatible
-            && LlmClient::isLocalLoopbackUrl(providerBaseUrl(providerSettings));
-        // Fetch from providers that have a key (or an active local loopback server)
-        // and expose a catalogue.
-        if ((!apiKeyFor(providerSettings).trimmed().isEmpty() || keylessLocalActive)
-            && providerSupportsModelListing(provider) && !m_modelCatalog.contains(provider)) {
+        if (!providerSupportsModelListing(provider) || !providerIsSelectable(updated, provider)) {
+            continue;
+        }
+        if (!m_modelCatalog.contains(provider)
+            && (invalidatedProviders.contains(provider) || !m_agent.isFetchingModels(provider))) {
             m_agent.fetchModels(provider);
         }
+    }
+    if (!usesAcpNative(updated)
+        && updated.provider != Provider::Acp
+        && m_modelCatalog.contains(updated.provider)
+        && !modelFor(updated).trimmed().isEmpty()
+        && !ModelProfiles::hasRegisteredModels(updated.provider)) {
+        m_agent.fetchModelMetadata(updated.provider, modelFor(updated));
     }
 }
 
@@ -4745,9 +4768,14 @@ void ChatWidget::updateModelSelectorLabel()
     if (!model.isEmpty()) {
         parts.append(model);
     }
-    const int ctxWindow = m_settings.contextWindow > 0
-        ? m_settings.contextWindow
-        : ContextManager::contextWindowFor(m_settings.provider, model);
+    int ctxWindow = m_settings.contextWindow;
+    if (ctxWindow <= 0 && usesAcpNative(m_settings) && m_agent.acpClient()
+        && m_agent.acpClient()->contextWindowSize() > 0) {
+        ctxWindow = static_cast<int>(m_agent.acpClient()->contextWindowSize());
+    }
+    if (ctxWindow <= 0 && !model.isEmpty()) {
+        ctxWindow = ContextManager::contextWindowFor(m_settings.provider, model);
+    }
     if (ctxWindow > 0) {
         const QString ctxLabel = ctxWindow >= 1000000
             ? QStringLiteral("%1M ctx").arg(QString::number(ctxWindow / 1000000.0, 'f', ctxWindow % 1000000 == 0 ? 0 : 1))
@@ -4779,9 +4807,14 @@ void ChatWidget::updateTokenDisplay()
     // count (which means nothing without the denominator). Both are already
     // computed for the request that is actually sent, so reuse them rather than
     // keeping a second estimate that can disagree with the real budget.
-    const int window = m_settings.contextWindow > 0
-        ? m_settings.contextWindow
-        : ContextManager::contextWindowFor(m_settings.provider, modelFor(m_settings));
+    int window = m_settings.contextWindow;
+    if (window <= 0 && usesAcpNative(m_settings) && m_agent.acpClient()
+        && m_agent.acpClient()->contextWindowSize() > 0) {
+        window = static_cast<int>(m_agent.acpClient()->contextWindowSize());
+    }
+    if (window <= 0) {
+        window = ContextManager::contextWindowFor(m_settings.provider, modelFor(m_settings));
+    }
     if (window <= 0) {
         m_tokenCount->setText(QString());
         m_tokenCount->hide();
@@ -5413,6 +5446,17 @@ void ChatWidget::showModelMenu()
     if (usesAcpNative(m_settings)) {
         requestAcpAgentModels(m_settings.acpAgentId);
     }
+    for (Provider p : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
+                       Provider::DeepSeek, Provider::OpenAICompatible,
+                       Provider::ClaudeCompatible, Provider::Kilo,
+                       Provider::OpenCode}) {
+        if (providerIsSelectable(m_settings, p)
+            && providerSupportsModelListing(p)
+            && !m_modelCatalog.contains(p)
+            && !m_agent.isFetchingModels(p)) {
+            m_agent.fetchModels(p);
+        }
+    }
     fillModelResultList();
     positionModelMenu();
     popup->show();
@@ -5679,9 +5723,14 @@ void ChatWidget::fillModelResultList()
             if (models.isEmpty()) {
                 const bool acpSettled = p == Provider::Acp && usesAcpNative(m_settings)
                     && m_acpModelsLoading != m_settings.acpAgentId && m_modelCatalog.contains(Provider::Acp);
+                const bool apiFailed = p != Provider::Acp
+                    && !m_agent.isFetchingModels(p)
+                    && !m_modelCatalog.contains(p);
                 auto *pending = new QListWidgetItem(acpSettled
                     ? i18n("No models advertised by this agent")
-                    : i18n("Fetching models..."));
+                    : (apiFailed
+                        ? i18n("Could not fetch models — check API key or endpoint")
+                        : i18n("Fetching models...")));
                 pending->setFlags(Qt::NoItemFlags);
                 pending->setData(Qt::UserRole, -1);
                 pending->setForeground(QColor(ChatTheme::textMuted()));

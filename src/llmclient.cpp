@@ -346,11 +346,40 @@ QNetworkAccessManager *LlmClient::ensureNam()
 LlmClient::~LlmClient()
 {
     abort();
+    abortModelFetches();
     m_retryTimer.stop();
+}
+
+void LlmClient::setSettings(Settings settings)
+{
+    auto providerConfigChanged = [&](Provider provider) {
+        Settings oldP = m_settings;
+        oldP.provider = provider;
+        Settings newP = settings;
+        newP.provider = provider;
+        if (apiKeyFor(oldP).trimmed() != apiKeyFor(newP).trimmed()
+            || providerBaseUrl(oldP).trimmed() != providerBaseUrl(newP).trimmed()) {
+            return true;
+        }
+        if (provider == Provider::OpenCode && m_settings.opencodePlan != settings.opencodePlan) {
+            return true;
+        }
+        return false;
+    };
+    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
+                              Provider::DeepSeek, Provider::OpenAICompatible,
+                              Provider::ClaudeCompatible, Provider::Kilo,
+                              Provider::OpenCode}) {
+        if (providerConfigChanged(provider)) {
+            m_catalogFetched.remove(provider);
+        }
+    }
+    m_settings = std::move(settings);
 }
 
 void LlmClient::abortModelFetches()
 {
+    m_catalogReplies.clear();
     const auto replies = m_modelReplies;
     m_modelReplies.clear();
     for (const QPointer<QNetworkReply> &reply : replies) {
@@ -545,13 +574,7 @@ void LlmClient::applyAuthHeaders(QNetworkRequest &request, ApiFormat format, con
 
 bool LlmClient::isLocalLoopbackUrl(const QString &urlText)
 {
-    const QUrl url(urlText.trimmed());
-    if (!url.isValid()) {
-        return false;
-    }
-    const QString host = url.host().trimmed().toLower();
-    return host == u"localhost"_s || host == u"127.0.0.1"_s
-        || host == u"::1"_s || host == u"[::1]"_s;
+    return KateAi::isLocalLoopbackUrl(urlText);
 }
 
 bool LlmClient::usesGeminiNativeTransport(const Settings &settings)
@@ -2129,11 +2152,24 @@ void LlmClient::fetchModels(Provider provider)
         request.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
     }
 
+    // Replace any stale in-flight catalogue fetch for this provider so a newer
+    // key/URL change always wins, without disturbing other providers' fetches.
+    if (QPointer<QNetworkReply> previous = m_catalogReplies.take(provider)) {
+        m_modelReplies.removeAll(previous);
+        previous->disconnect(this);
+        previous->abort();
+        previous->deleteLater();
+    }
+
     QNetworkReply *reply = ensureNam()->get(request);
     reply->setParent(this);
     m_modelReplies.append(reply);
+    m_catalogReplies.insert(provider, reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, provider]() {
         m_modelReplies.removeAll(reply);
+        if (m_catalogReplies.value(provider) == reply) {
+            m_catalogReplies.remove(provider);
+        }
         handleModelsFinished(reply, provider);
     });
 }
@@ -2142,7 +2178,11 @@ void LlmClient::abort()
 {
     m_retryTimer.stop();
     m_retryScheduled = false;
-    abortModelFetches();
+    // Do NOT abort background model-catalogue / metadata fetches here:
+    // abort() is called on session restore at startup, New Chat, switching
+    // conversations, Stop, and turn failures. Killing m_modelReplies here
+    // left API-key provider model menus empty and context windows stuck on
+    // the 32k fallback. ~LlmClient() cleans up all in-flight model fetches.
 
     if (m_geminiCacheReply) {
         m_geminiCacheReply->disconnect(this);
@@ -2337,6 +2377,8 @@ void LlmClient::fetchModelMetadata(Provider provider, const QString &model)
 
     if (providerSupportsModelListing(provider)
         && !ModelProfiles::hasRegisteredModels(provider)
+        && !m_catalogFetched.contains(provider)
+        && !m_catalogReplies.contains(provider)
         && (!key.isEmpty() || allowKeylessLocal)) {
         fetchModels(provider);
     }
@@ -2525,6 +2567,7 @@ void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)
         Q_EMIT modelsFailed(provider, u"The provider did not return any available models."_s);
         return;
     }
+    m_catalogFetched.insert(provider);
     if (metadataRegistered) {
         Q_EMIT modelMetadataUpdated(provider);
     } else {

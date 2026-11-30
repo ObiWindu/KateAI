@@ -311,11 +311,47 @@ static ModelProfile staticProfile(Provider provider, const QString &model)
         }
         return p;
     }
+    if (containsAny(name, {u"command-a"_s})) {
+        ModelProfile p = profileById(all, u"command-r"_s, provider, model);
+        p.contextWindow = 256000;
+        return p;
+    }
     if (containsAny(name, {u"command-r"_s, u"cohere"_s})) {
         return profileById(all, u"command-r"_s, provider, model);
     }
+    if (containsAny(name, {u"minimax"_s})) {
+        ModelProfile p = profileById(all, u"qwen"_s, provider, model);
+        p.family = u"minimax"_s;
+        p.displayName = u"MiniMax"_s;
+        p.contextWindow = 200000;
+        p.maxOutputTokens = 16384;
+        if (containsAny(bare, {u"m1"_s, u"m2"_s, u"thinking"_s, u"reason"_s})) {
+            p.supportsReasoning = true;
+        }
+        return p;
+    }
+    if (containsAny(name, {u"nemotron"_s, u"sonar"_s})) {
+        ModelProfile p = profileById(all, u"mistral"_s, provider, model);
+        p.contextWindow = 128000;
+        return p;
+    }
+    if (containsAny(name, {u"nova-pro"_s, u"nova-lite"_s, u"nova-premier"_s, u"amazon/nova"_s})) {
+        ModelProfile p = profileById(all, u"mistral"_s, provider, model);
+        p.family = u"nova"_s;
+        p.displayName = u"Amazon Nova"_s;
+        p.contextWindow = 300000;
+        return p;
+    }
     if (containsAny(name, {u"llama"_s, u"phi"_s, u"gemma"_s, u"local"_s})) {
-        return profileById(all, u"llama"_s, provider, model);
+        ModelProfile p = profileById(all, u"llama"_s, provider, model);
+        if (containsAny(bare, {u"llama-3.1"_s, u"llama-3.2"_s, u"llama-3.3"_s,
+                               u"llama3.1"_s, u"llama3.2"_s, u"llama3.3"_s,
+                               u"llama-4"_s, u"llama4"_s,
+                               u"gemma-3"_s, u"gemma3"_s})) {
+            p.contextWindow = 128000;
+            p.maxOutputTokens = 8192;
+        }
+        return p;
     }
 
     if (startsWithAny(bare, {u"gpt-4.1"_s})) {
@@ -455,9 +491,16 @@ bool parseDynamicModelEntry(Provider provider, const QJsonObject &object,
         return false;
     }
 
+    // Exclude explicitly non-chat entries (embeddings, audio, image, video,
+    // moderation, rerank) while accepting any chat/text/completion/model type.
     const QString type = object.value(u"type"_s).toString().trimmed().toLower();
-    if (!type.isEmpty() && type != u"chat"_s && type != u"model"_s
-        && type != u"language-model"_s && type != u"llm"_s && type != u"vlm"_s) {
+    if (!type.isEmpty()
+        && (type == u"embedding"_s || type == u"embeddings"_s
+            || type == u"audio"_s || type == u"image"_s || type == u"video"_s
+            || type == u"moderation"_s || type == u"rerank"_s
+            || type == u"tts"_s || type == u"stt"_s
+            || type == u"whisper"_s || type == u"speech"_s
+            || type == u"realtime"_s)) {
         return false;
     }
 
@@ -504,17 +547,28 @@ bool parseDynamicModelEntry(Provider provider, const QJsonObject &object,
 
     // --- Context window & max output tokens across all provider schemas ---
     const QJsonObject limit = object.value(u"limit"_s).toObject();
+    const QJsonObject limits = object.value(u"limits"_s).toObject();
     const QJsonObject topProvider = object.value(u"top_provider"_s).toObject();
-    int context = positiveIntValue(limit.value(u"context"_s));
+    const QJsonObject architecture = object.value(u"architecture"_s).toObject();
+    int context = firstPositiveInt(limit, {u"context"_s, u"input"_s});
+    if (context <= 0) {
+        context = firstPositiveInt(limits, {u"context"_s, u"input"_s, u"context_length"_s});
+    }
     if (context <= 0) {
         context = firstPositiveInt(object, {
             u"context_length"_s, u"inputTokenLimit"_s, u"max_input_tokens"_s,
             u"max_model_len"_s, u"loaded_context_length"_s, u"max_context_length"_s,
-            u"context_window"_s, u"max_prompt_length"_s, u"input_token_limit"_s
+            u"context_window"_s, u"max_prompt_length"_s, u"input_token_limit"_s,
+            u"max_context_tokens"_s, u"max_input_length"_s, u"context_size"_s,
+            u"contextWindow"_s, u"contextLength"_s, u"max_seq_len"_s,
+            u"n_ctx"_s, u"n_ctx_train"_s
         });
     }
     if (context <= 0) {
         context = firstPositiveInt(topProvider, {u"context_length"_s, u"max_input_tokens"_s});
+    }
+    if (context <= 0) {
+        context = firstPositiveInt(architecture, {u"context_length"_s, u"context_window"_s});
     }
     if (context <= 0 && object.value(u"model_info"_s).isObject()) {
         // Ollama /api/show nests context length under "<arch>.context_length"
@@ -756,12 +810,15 @@ bool parseDynamicModelEntry(Provider provider, const QJsonObject &object,
 bool ModelProfiles::hasCatalogMetadata(const QJsonObject &entry)
 {
     static const QStringList kMetadataKeys = {
-        u"limit"_s, u"cost"_s, u"capabilities"_s, u"family"_s,
+        u"limit"_s, u"limits"_s, u"cost"_s, u"capabilities"_s, u"family"_s,
         u"context_length"_s, u"top_provider"_s, u"pricing"_s, u"supported_parameters"_s,
         u"inputTokenLimit"_s, u"outputTokenLimit"_s, u"thinking"_s,
         u"max_input_tokens"_s, u"max_tokens"_s,
         u"max_model_len"_s, u"max_context_length"_s, u"loaded_context_length"_s,
         u"context_window"_s, u"max_prompt_length"_s,
+        u"max_context_tokens"_s, u"max_input_length"_s, u"context_size"_s,
+        u"contextWindow"_s, u"contextLength"_s, u"max_seq_len"_s,
+        u"n_ctx"_s, u"n_ctx_train"_s,
         u"max_output_tokens"_s, u"max_completion_tokens"_s,
         u"input_token_limit"_s, u"output_token_limit"_s,
         u"reasoning_efforts"_s, u"supported_reasoning_efforts"_s,

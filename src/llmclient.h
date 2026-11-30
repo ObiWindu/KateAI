@@ -15,6 +15,7 @@
 #include <QNetworkReply>
 #include <QObject>
 #include <QPointer>
+#include <QSet>
 #include <QTimer>
 
 namespace KateAi
@@ -63,10 +64,7 @@ public:
         m_sharedNam = network;
     }
 
-    void setSettings(Settings settings)
-    {
-        m_settings = std::move(settings);
-    }
+    void setSettings(Settings settings);
 
     // Restricts which built-in tools are advertised. An unrestricted access
     // advertises every tool; the AgentLoop narrows it per mode and plan mode.
@@ -108,6 +106,10 @@ public:
 
     void complete(const QList<ChatMessage> &messages);
     void fetchModels(Provider provider);
+    bool isFetchingModels(Provider provider) const
+    {
+        return !m_catalogReplies.value(provider).isNull();
+    }
     // Probes provider-specific metadata endpoints (e.g. Ollama /api/show,
     // LM Studio /api/v0/models, xAI /language-models, or a missing catalogue)
     // to learn the model's live context window and thinking effort capabilities.
@@ -290,6 +292,8 @@ private:
     QNetworkAccessManager *m_ownedNam = nullptr;
     QNetworkReply *m_reply = nullptr;
     QList<QPointer<QNetworkReply>> m_modelReplies;
+    QHash<Provider, QPointer<QNetworkReply>> m_catalogReplies;
+    QSet<Provider> m_catalogFetched;
     QByteArray m_buffer;
     // The data lines of the SSE event that is currently being assembled.
     QByteArray m_pendingEventData;

@@ -649,6 +649,9 @@ bool providerSupportsModelListing(Provider provider);
 // True when Kate talks to an ACP agent over stdio JSON-RPC.
 bool usesAcpNative(const Settings &settings);
 // False for ACP native: agents typically authenticate through their own CLI login.
+// True when the URL targets a loopback host (localhost, 127.0.0.1, ::1) where
+// local servers such as Ollama, LM Studio, or vLLM run without an API key.
+bool isLocalLoopbackUrl(const QString &urlText);
 bool providerRequiresApiKey(const Settings &settings, Provider provider);
 bool providerIsSelectable(const Settings &settings, Provider provider);
 

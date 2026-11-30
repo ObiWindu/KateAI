@@ -8950,6 +8950,11 @@ void AgentLoop::fetchModels(Provider provider)
     m_client.fetchModels(provider);
 }
 
+bool AgentLoop::isFetchingModels(Provider provider) const
+{
+    return m_client.isFetchingModels(provider);
+}
+
 void AgentLoop::fetchModelMetadata(Provider provider, const QString &model)
 {
     m_client.fetchModelMetadata(provider, model);
