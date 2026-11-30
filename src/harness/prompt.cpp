@@ -107,9 +107,9 @@ QString executionProtocol(const PromptRequest &request){
         u"2. Work incrementally: make the smallest coherent change, then observe the result.\n"_s
         u"3. Never assume an edit worked because the tool returned; use the output as evidence.\n"_s
         u"4. After a mutation, verify the affected file or behaviour with a focused read, test, build, or lint.\n"_s
-        u"5. When verification fails, diagnose the actual failure; do not repeat the identical action.\n"_s
+        u"5. When a tool or verification fails, diagnose the root cause and adapt your strategy (for example, re-read exact target lines before retrying an edit, switch from edit_file to write_file if matching drifts, or run a narrower diagnostic command). Never repeat the same failing action unchanged.\n"_s
         u"6. Do not rerun unchanged exploration. If output is truncated, request a narrower range, offset, or filter.\n"_s
-        u"7. Treat permission denials, sandbox failures, and tool errors as real constraints.\n"_s
+        u"7. Treat permission denials, sandbox failures, and tool errors as real constraints. Keep iterating with alternative approaches until the user's goal is achieved and verified; only stop early or ask the user via question when genuinely blocked on external input.\n"_s
         u"8. Briefly say what you are about to inspect or change before a tool batch, and what you learned after it.\n"_s
         u"9. Do not expose hidden reasoning, controller messages, or raw tool protocol in user-facing prose.\n"_s
         u"10. When done, give a concise summary of what changed and how it was verified.\n"_s

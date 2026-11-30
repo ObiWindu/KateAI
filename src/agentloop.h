@@ -510,6 +510,27 @@ private:
     QString actionSignature(const ToolCall &call) const;
     bool isRepeatSensitiveTool(const QString &toolName) const;
     void appendControllerMessage(const QString &content);
+    // Queues a controller recovery/guidance message so it is appended strictly
+    // AFTER appendToolResultsToConversation() finishes flushing Tool messages.
+    // Appending a User message before matching Tool results breaks provider wire
+    // ordering (HTTP 400 on OpenAI/Anthropic/Gemini).
+    void queueControllerMessage(const QString &content);
+    void flushControllerMessages();
+    void resetRecoveryTracking();
+    void advanceStateEpoch(bool clearFailureStreaks = true);
+    void unlockReadsForPaths(const QStringList &paths);
+    QString primaryPathForCall(const ToolCall &call) const;
+    QString toolTargetKey(const ToolCall &call) const;
+    QString diagnosticGuidanceForFailure(const ToolCall &call, const QString &errorOutput,
+                                         int failureCount) const;
+    QString strategyPivotMessage(const QString &toolName, const QString &targetLabel,
+                                 const QString &lastError, int repeatCount,
+                                 bool wasBlocked) const;
+    bool hasIncompleteTodos(QStringList *pendingSummaries = nullptr) const;
+    static bool isTruncatedObservationText(const QString &output);
+    static bool isBoundedReadCall(const ToolCall &call, const QJsonObject &args);
+    static bool isPureReadOnlyBashCommand(const QString &command);
+    static bool isTransientRetryableTool(const QString &toolName);
     QString formatToolResult(const ToolCall &call, const ToolResult &result) const;
     QString describePlannedWork(const QList<ToolCall> &calls) const;
     QString summarizeCompletedWork() const;
@@ -617,7 +638,7 @@ private:
     void resumeAfterCheckpoint();
     void clearCheckpointWait();    // Clears the checkpoint-wait bookkeeping. Used when a turn is aborted or
     // reset while a snapshot is still running.
-    void markActionExecuted(const QString &signature);
+    void markActionExecuted(const ToolCall &call, const QString &signature);
     void syncPermissionPolicy();
     // Connects the tool/permission/status signals of the current MCP manager.
     // A shared manager can replace the constructor-created one, and the new
@@ -819,9 +840,27 @@ LlmClient m_client;
 
     quint64 m_stateEpoch = 0;
     QHash<QString, int> m_actionRepeatCounts;
+    QHash<QString, int> m_actionLastStep;
+    QHash<QString, int> m_actionLastCompaction;
+    QHash<QString, QSet<QString>> m_readSignaturesByPath;
+    QHash<QString, int> m_toolTargetFailureCounts;
+    QHash<QString, QString> m_toolTargetLastError;
+    QString m_lastSucceededBashSignature;
+    QStringList m_pendingControllerMessages;
     QSet<QString> m_actionsThisModelTurn;
+    int m_compactionCount = 0;
     int m_recoveryPromptCount = 0;
     int m_repeatedTruncatedObservationCount = 0;
+    int m_batchSucceededCount = 0;
+    int m_batchFailedCount = 0;
+    int m_batchBlockedCount = 0;
+    int m_consecutiveFailureSteps = 0;
+    int m_consecutiveBlockedSteps = 0;
+    int m_strategyPivotCount = 0;
+    int m_emptyResponseNudges = 0;
+    int m_incompleteGoalNudges = 0;
+    int m_transientFailureRetries = 0;
+    bool m_batchPivotQueued = false;
     QSet<QString> m_changedPaths;
     bool m_changesNeedVerification = false;
     bool m_verificationAttempted = false;
