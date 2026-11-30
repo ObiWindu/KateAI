@@ -212,6 +212,56 @@ private Q_SLOTS:
         widget.markAnswered(u"Something else"_s);
         QCOMPARE(answered.size(), 0);
     }
+
+    void testLongOptionButtonsWrapWithinCardWidth()
+    {
+        QuestionWidget widget(u"q-wrap"_s);
+        const QString longLabel = u"Proceed with refactoring the entire authentication module and migrating legacy session tokens safely"_s;
+        widget.setQuestion(u"How should we proceed?"_s,
+                           {longLabel, u"Keep current layout"_s, u"Pause and inspect"_s, u"Write tests first"_s},
+                           true);
+        widget.resize(280, 320);
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget));
+        QApplication::processEvents();
+
+        QPushButton *longButton = nullptr;
+        QSet<int> chipRows;
+        for (QPushButton *button : widget.findChildren<QPushButton *>()) {
+            if (button->text() == u"Answer"_s || button->isHidden()) {
+                continue;
+            }
+            QVERIFY2(button->width() <= widget.width(),
+                     qPrintable(QStringLiteral("option button %1px wider than card %2px")
+                                    .arg(button->width()).arg(widget.width())));
+            chipRows.insert(button->y());
+            if (button->text() == longLabel) {
+                longButton = button;
+            }
+        }
+        QVERIFY2(longButton != nullptr, "long option button not found");
+        QVERIFY2(longButton->height() > longButton->fontMetrics().lineSpacing() * 2,
+                 qPrintable(QStringLiteral("long option button did not wrap onto multiple lines (%1px)")
+                                .arg(longButton->height())));
+        QVERIFY2(chipRows.size() >= 2, "option chips should wrap onto multiple rows in a narrow card");
+    }
+
+    void testHiddenWidgetReflowsReadableHeightOnShow()
+    {
+        QuestionWidget widget(u"q-hidden"_s);
+        widget.setQuestion(u"Which target platform should be built first for this release?"_s,
+                           {u"Linux"_s, u"Windows"_s}, true);
+        widget.resize(360, 200);
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget));
+        QApplication::processEvents();
+
+        auto *browser = widget.findChild<QTextBrowser *>();
+        QVERIFY(browser != nullptr);
+        QVERIFY(browser->toPlainText().contains(u"Which target platform"_s));
+        QVERIFY2(browser->height() >= browser->fontMetrics().lineSpacing(),
+                 qPrintable(QStringLiteral("question browser collapsed to %1px").arg(browser->height())));
+    }
 };
 
 QTEST_MAIN(TestQuestionWidget)

@@ -426,6 +426,35 @@ private Q_SLOTS:
         // subtask, so an unrecognised id must not leave modeId unset.
         QCOMPARE(effectiveMode(team, registry, u"not-a-real-agent"_s, QString()), u"code"_s);
     }
+
+    void rosterIncludesIdsAndLookupMatchesDisplayNames()
+    {
+        AgentTeam team;
+        AgentProfile custom;
+        custom.id = u"doc-writer"_s;
+        custom.name = u"Doc Writer"_s;
+        custom.modeId = u"ask"_s;
+        custom.description = u"Drafts documentation updates."_s;
+        team.setCustomAgents({custom});
+
+        const QString roster = team.describeRoster();
+        QVERIFY2(roster.contains(u"[id: reviewer]"_s), qPrintable(roster));
+        QVERIFY2(roster.contains(u"[id: doc-writer]"_s), qPrintable(roster));
+
+        // Models often pass display names or mixed-case ids from the roster;
+        // lookup must match the declared profile instead of falling back to Code.
+        const std::optional<AgentProfile> byName = team.byId(u"Doc Writer"_s);
+        QVERIFY(byName.has_value());
+        QCOMPARE(byName->id, u"doc-writer"_s);
+        QCOMPARE(byName->modeId, u"ask"_s);
+
+        const std::optional<AgentProfile> byUpper = team.byId(u"DOC-WRITER"_s);
+        QVERIFY(byUpper.has_value());
+        QCOMPARE(byUpper->id, u"doc-writer"_s);
+
+        QCOMPARE(team.resolve(u"Reviewer"_s).id, u"reviewer"_s);
+        QCOMPARE(team.resolve(u"Reviewer"_s).modeId, u"ask"_s);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestMultiAgent)

@@ -362,6 +362,27 @@ def handle_prompt(request_id, params):
         result(request_id, {"stopReason": "end_turn"})
         return
 
+    if SCENARIO == "host-tools":
+        call_client("_kateai/think", {"thought": "planning delegation"})
+        task_resp = call_client(
+            "_kateai/new_task",
+            {"agent": "reviewer", "description": "Inspect the diff"},
+        )
+        tx_resp = call_client(
+            "_kateai/subagent_transcript",
+            {"task_id": "t-1"},
+        )
+        task_out = (task_resp.get("result") or {}).get("content", "")
+        tx_out = (tx_resp.get("result") or {}).get("content", "")
+        session_update(
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"host-ok|{task_out}|{tx_out}"},
+            }
+        )
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
     if SCENARIO == "flaky-model-unreachable":
         global PROMPT_COUNT
         PROMPT_COUNT += 1

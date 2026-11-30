@@ -163,6 +163,31 @@ private Q_SLOTS:
                  u"read_file"_s);
         QVERIFY(registry.search(u"bash"_s, access).isEmpty());
     }
+
+    void subagentAndReadToolClassificationsMatchModes()
+    {
+        ToolRegistry registry;
+        const ToolSpec taskSpec = registry.spec(subtaskToolName());
+        QVERIFY(taskSpec.alwaysLoaded);
+        QVERIFY(!taskSpec.deferByDefault);
+        QCOMPARE(taskSpec.group, u"orchestrate"_s);
+
+        const ToolSpec transcriptSpec = registry.spec(u"subagent_transcript"_s);
+        QVERIFY(transcriptSpec.alwaysLoaded);
+        QVERIFY(!transcriptSpec.deferByDefault);
+
+        const ToolSpec debugRead = registry.spec(u"debug_status"_s);
+        QCOMPARE(debugRead.group, u"read"_s);
+        QCOMPARE(debugRead.risk, ToolRisk::Read);
+
+        const ToolSpec debugEval = registry.spec(u"debug_eval"_s);
+        QCOMPARE(debugEval.group, u"debug"_s);
+        QCOMPARE(debugEval.risk, ToolRisk::Execute);
+
+        const ToolSpec questionSpec = registry.spec(u"question"_s);
+        QCOMPARE(questionSpec.group, u"read"_s);
+        QCOMPARE(questionSpec.risk, ToolRisk::Read);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestHarnessRegistry)

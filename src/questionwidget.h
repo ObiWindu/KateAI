@@ -11,6 +11,7 @@ class QLabel;
 class QLineEdit;
 class QPushButton;
 class QResizeEvent;
+class QShowEvent;
 class QTextBrowser;
 
 namespace KateAi
@@ -40,6 +41,11 @@ public:
         return m_questionCallId;
     }
 
+    bool isAnswered() const
+    {
+        return m_answered;
+    }
+
     // Fills the card. An empty option list, or allowFreeform == false, decides
     // whether the user must pick a chip or may type instead.
     void setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform);
@@ -56,6 +62,7 @@ Q_SIGNALS:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private:
     void updateStatus();
@@ -64,6 +71,7 @@ private:
     QString m_questionCallId;
     QString m_text;
     bool m_answered = false;
+    bool m_reflowScheduled = false;
 
     QLabel *m_badge = nullptr;
     QLabel *m_icon = nullptr;

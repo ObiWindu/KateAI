@@ -60,13 +60,19 @@ bool PermissionPolicy::isReadTool(const QString &toolName) const
         || c == u"exit_plan_mode"_s
         || c == u"lsp_diagnostics"_s || c == u"lsp_symbols"_s || c == u"lsp_hover"_s
         || c == u"lsp_definition"_s || c == u"lsp_references"_s || c == u"lsp_code_actions"_s
+        || c == u"debug_status"_s || c == u"debug_stack"_s || c == u"debug_locals"_s
+        || c == u"debug_breakpoints"_s || c == u"debug_select_frame"_s || c == u"debug_select_thread"_s
+        || c == u"debug_snapshot"_s || c == u"build_targets"_s
         || toolName == u"read"_s || toolName == u"list"_s || toolName == u"search"_s;
 }
 
 ToolRisk PermissionPolicy::riskFor(const QString &toolName) const
 {
     const QString canonical = canonicalToolName(toolName);
-    if (canonical == u"bash"_s || canonical == u"new_task"_s || toolName == u"execute"_s) {
+    if (canonical == u"bash"_s || canonical == u"new_task"_s || toolName == u"execute"_s
+        || canonical == u"debug_step"_s || canonical == u"debug_eval"_s
+        || canonical == u"debug_session"_s || canonical == u"debug_console"_s
+        || canonical == u"build_run"_s || canonical == u"terminal_run"_s) {
         return ToolRisk::Execute;
     }
     // An MCP tool can do anything the server offers, whatever its hints say,
@@ -87,7 +93,8 @@ PermissionPolicy::Verdict PermissionPolicy::evaluate(const QString &toolName, co
     // while still being classified as the bash tool everywhere else.
     const QString canonical = canonicalToolName(toolName);
     const bool isBash = canonical == u"bash"_s;
-    if (isBash) {
+    const bool isShell = isBash || canonical == u"terminal_run"_s;
+    if (isShell) {
         const QString command = arguments.value(u"command"_s).toString();
         if (sandbox.isAlwaysDeniedCommand(command)) {
             if (reason) {
@@ -121,7 +128,7 @@ PermissionPolicy::Verdict PermissionPolicy::evaluate(const QString &toolName, co
     // session. It used to be re-checked only in the session-grant branch,
     // which left the read-only auto-approval below as an unprompted path to
     // "sudo cat /etc/shadow".
-    if (isBash && sandbox.isDangerousCommand(arguments.value(u"command"_s).toString())) {
+    if (isShell && sandbox.isDangerousCommand(arguments.value(u"command"_s).toString())) {
         if (reason) {
             *reason = u"This command is potentially destructive and needs your approval."_s;
         }

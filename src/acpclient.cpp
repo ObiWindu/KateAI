@@ -300,8 +300,17 @@ static QString kateClientMethod(const QString &method)
         {u"askUser"_s, u"ask_user"_s},
         {u"askUserQuestion"_s, u"ask_user"_s},
         {u"ask_question"_s, u"ask_user"_s},
+        {u"question"_s, u"ask_user"_s},
         {u"suggestion"_s, u"suggest"_s},
         {u"postSuggestion"_s, u"suggest"_s},
+        {u"newTask"_s, u"new_task"_s},
+        {u"subagent"_s, u"new_task"_s},
+        {u"delegate"_s, u"new_task"_s},
+        {u"subagentTranscript"_s, u"subagent_transcript"_s},
+        {u"webSearch"_s, u"web_search"_s},
+        {u"webFetch"_s, u"web_fetch"_s},
+        {u"memoryWrite"_s, u"memory_write"_s},
+        {u"readToolResult"_s, u"read_tool_result"_s},
         {u"todoWrite"_s, u"todo_write"_s},
         {u"todoRead"_s, u"todo_read"_s},
         {u"listDir"_s, u"list_dir"_s},
@@ -1752,6 +1761,8 @@ void AcpClient::stop()
         m_process->deleteLater();
         m_process = nullptr;
     }
+    cancelPendingHostRpcs();
+    m_lastParkedToolResult.reset();
     m_stdoutBuffer.clear();
     m_stderrBuffer.clear();
     m_antigravityAuthUrlOpened = false;
@@ -1921,24 +1932,34 @@ void AcpClient::resolvePermission(PermissionDecision decision, const QString &to
             } else {
                 m_onceGrants.insert(parked.grantKey);
             }
+            m_lastParkedToolResult.reset();
             dispatchParkedMethod(parked);
             // The card was opened by askNextParkedMethod(); the handler only
             // answers the JSON-RPC, so without this it stayed "running" and
             // the end-of-turn sweep marked a successful write as cancelled.
             ToolResult result;
-            result.toolCallId = parked.request.toolCallId;
-            result.name = parked.request.toolName;
-            result.ok = true;
-            if (parked.method == u"terminal/create"_s) {
-                result.output = u"Terminal started."_s;
-            } else if (parked.method == u"fs/delete_file"_s) {
-                result.output = u"File deleted."_s;
-            } else if (parked.method == u"fs/edit_file"_s || parked.method == u"fs/multi_edit_file"_s) {
-                result.output = u"Edit completed."_s;
-            } else if (parked.method == u"apply_patch"_s) {
-                result.output = u"Patch applied."_s;
+            if (m_lastParkedToolResult) {
+                result = *m_lastParkedToolResult;
+                m_lastParkedToolResult.reset();
+                result.toolCallId = parked.request.toolCallId;
+                if (result.name.isEmpty()) {
+                    result.name = parked.request.toolName;
+                }
             } else {
-                result.output = u"Write completed."_s;
+                result.toolCallId = parked.request.toolCallId;
+                result.name = parked.request.toolName;
+                result.ok = true;
+                if (parked.method == u"terminal/create"_s) {
+                    result.output = u"Terminal started."_s;
+                } else if (parked.method == u"fs/delete_file"_s) {
+                    result.output = u"File deleted."_s;
+                } else if (parked.method == u"fs/edit_file"_s || parked.method == u"fs/multi_edit_file"_s) {
+                    result.output = u"Edit completed."_s;
+                } else if (parked.method == u"apply_patch"_s) {
+                    result.output = u"Patch applied."_s;
+                } else {
+                    result.output = u"Write completed."_s;
+                }
             }
             Q_EMIT toolFinished(result);
         }
@@ -2334,7 +2355,11 @@ void AcpClient::sendInitialize(int timeoutMs)
                                            u"_kateai/debug_breakpoints"_s, u"_kateai/debug_select_frame"_s, u"_kateai/debug_select_thread"_s,
                                            u"_kateai/debug_snapshot"_s, u"_kateai/debug_set_breakpoint"_s, u"_kateai/debug_step"_s,
                                            u"_kateai/debug_eval"_s, u"_kateai/debug_session"_s, u"_kateai/debug_console"_s,
-                                           u"_kateai/build_targets"_s, u"_kateai/build_run"_s, u"_kateai/terminal_run"_s}},
+                                           u"_kateai/build_targets"_s, u"_kateai/build_run"_s, u"_kateai/terminal_run"_s,
+                                           u"_kateai/new_task"_s, u"_kateai/subagent_transcript"_s,
+                                           u"_kateai/web_search"_s, u"_kateai/web_fetch"_s,
+                                           u"_kateai/skill"_s, u"_kateai/memory_write"_s,
+                                           u"_kateai/read_tool_result"_s, u"_kateai/think"_s}},
     });
 
     QJsonObject clientInfo;
@@ -2886,6 +2911,15 @@ QJsonObject AcpClient::sessionNotesBlock() const
     lines.append(u"- _kateai/debug_status {include_output?}, _kateai/debug_stack {thread_id?, max_frames?}, _kateai/debug_locals {frame_level?, filter?}, _kateai/debug_breakpoints, _kateai/debug_select_frame {frame_level}, _kateai/debug_select_thread {thread_id}, _kateai/debug_snapshot {action?, label?, first?, second?}: inspect Kate's live debugger (DAP/GDB/LLDB)."_s);
     lines.append(u"- _kateai/debug_set_breakpoint {path?, line?, condition?, hit_condition?, log_message?, remove?, clear_all?}, _kateai/debug_step {action, path?, line?, timeout_ms?}, _kateai/debug_eval {expression}, _kateai/debug_session {action, target?}, _kateai/debug_console {command}: control Kate's live debugger (permission-gated)."_s);
     lines.append(u"- _kateai/build_targets, _kateai/build_run {target?}, _kateai/terminal_run {command, working_dir?}: inspect/trigger Kate's Build plugin and embedded Konsole terminal."_s);
+    lines.append(u"- _kateai/web_search {query, max_results?, site?} / _kateai/web_fetch {url, timeout_ms?, max_bytes?}: search the web or fetch a web page using Kate's configured search provider."_s);
+    lines.append(u"- _kateai/skill {name, task?} / _kateai/memory_write {name, content, scope?, description?} / _kateai/read_tool_result {id, offset?, max_chars?} / _kateai/think {thought}: load Kate skills, persist memory notes, page stored tool outputs, or record reasoning."_s);
+    const QString roster = m_agentRosterProvider ? m_agentRosterProvider().trimmed() : QString();
+    if (!roster.isEmpty()) {
+        lines.append(u"- _kateai/new_task {description, agent?, mode?, include_transcript?, isolation?}: delegate a self-contained task to a Kate AI sub-agent on the team roster (pass the agent id shown in [id: ...])."_s);
+        lines.append(u"- _kateai/subagent_transcript {task_id, offset?, max_chars?}: read the full sidechain transcript of a finished or running sub-agent."_s);
+        lines.append(u"\nAvailable Kate AI sub-agent team (delegate with _kateai/new_task using the agent id):"_s);
+        lines.append(roster);
+    }
     if (m_projectGraph && m_projectGraph->getNodeCount() > 0) {
         const QString graph = m_projectGraph->contextSummary(40, 60, 2);
         if (!graph.trimmed().isEmpty()) {
@@ -3476,6 +3510,17 @@ void AcpClient::handleIncomingRequest(const QJsonObject &message)
         handleTodoRead(id, params);
         return;
     }
+    if (method == u"think"_s) {
+        handleThink(id, params);
+        return;
+    }
+    if (method == u"new_task"_s || method == u"subagent_transcript"_s
+        || method == u"web_search"_s || method == u"web_fetch"_s
+        || method == u"skill"_s || method == u"memory_write"_s
+        || method == u"read_tool_result"_s) {
+        handleHostToolMethod(method, id, params);
+        return;
+    }
     // ACP v2 draft: elicitation is the standardized ask-the-user channel.
     if (method == u"elicitation/create"_s) {
         handleElicitationCreate(id, params);
@@ -3735,7 +3780,9 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         if (merged.describeDiff != existing.describeDiff || merged.resolvedPath != existing.resolvedPath
             || merged.mutatesFiles != existing.mutatesFiles || merged.additionalDiffs != existing.additionalDiffs
             || merged.details != existing.details || merged.summary != existing.summary
-            || merged.toolName != existing.toolName || merged.path != existing.path) {
+            || merged.toolName != existing.toolName || merged.path != existing.path
+            || merged.questionText != existing.questionText || merged.questionOptions != existing.questionOptions
+            || merged.allowFreeform != existing.allowFreeform) {
             existing = merged;
             m_liveTools.insert(toolCallId, existing);
             // Keep the recorded tool call arguments up to date for transcript history.
@@ -4301,8 +4348,19 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
             merged.summary = other.summary;
         }
     }
-    if (merged.details.isEmpty()) {
+    const auto isEmptyDetails = [](const QString &d) {
+        const QString trimmed = d.trimmed();
+        return trimmed.isEmpty() || trimmed == u"{}"_s;
+    };
+    if (isEmptyDetails(merged.details) && !isEmptyDetails(other.details)) {
         merged.details = other.details;
+    }
+    if (merged.questionText.trimmed().isEmpty() && !other.questionText.trimmed().isEmpty()) {
+        merged.questionText = other.questionText;
+    }
+    if (merged.questionOptions.isEmpty() && !other.questionOptions.isEmpty()) {
+        merged.questionOptions = other.questionOptions;
+        merged.allowFreeform = other.allowFreeform;
     }
     if (merged.path.isEmpty()) {
         merged.path = other.path;
@@ -4523,6 +4581,8 @@ void AcpClient::dispatchParkedMethod(const ParkedMethod &parked)
                || parked.method == u"debug_console"_s || parked.method == u"build_run"_s
                || parked.method == u"terminal_run"_s) {
         handleKateToolMethod(parked.method, parked.rpcId, parked.params);
+    } else if (parked.method == u"memory_write"_s) {
+        handleHostToolMethod(parked.method, parked.rpcId, parked.params, parked.request.toolCallId);
     }
 }
 
@@ -5851,6 +5911,7 @@ void AcpClient::handleKateToolMethod(const QString &toolName, const QJsonValue &
     }
 
     const ToolResult res = runner.run(call);
+    m_lastParkedToolResult = res;
     if (!res.ok) {
         replyError(id, kServerError, res.output.isEmpty() ? u"Tool execution failed."_s : res.output);
         return;
@@ -5859,6 +5920,103 @@ void AcpClient::handleKateToolMethod(const QString &toolName, const QJsonValue &
     payload.insert(u"content"_s, res.output);
     payload.insert(u"ok"_s, true);
     replyResult(id, payload);
+}
+
+void AcpClient::handleThink(const QJsonValue &id, const QJsonObject &params)
+{
+    QString thought = params.value(u"thought"_s).toString().trimmed();
+    if (thought.isEmpty()) {
+        thought = params.value(u"text"_s).toString().trimmed();
+    }
+    if (thought.isEmpty()) {
+        thought = params.value(u"content"_s).toString().trimmed();
+    }
+    if (!thought.isEmpty()) {
+        Q_EMIT thinkingDelta(thought + u'\n');
+    }
+    replyResult(id, QJsonObject{{u"ok"_s, true}});
+}
+
+void AcpClient::handleHostToolMethod(const QString &toolName,
+                                     const QJsonValue &id,
+                                     const QJsonObject &params,
+                                     const QString &trackedToolCallId)
+{
+    if (!m_hostToolHandler) {
+        replyError(id, kServerError, u"Kate AI host tool '%1' is not available in this session."_s.arg(toolName));
+        return;
+    }
+
+    if (toolName == u"memory_write"_s) {
+        PermissionRequest req;
+        req.toolCallId = trackedToolCallId.isEmpty()
+            ? u"acp-host-%1"_s.arg(id.toVariant().toString())
+            : trackedToolCallId;
+        req.toolName = toolName;
+        req.risk = ToolRisk::Write;
+        req.mutatesFiles = true;
+        req.acpClientMethod = true;
+        const QString noteName = params.value(u"name"_s).toString().trimmed();
+        req.summary = noteName.isEmpty()
+            ? u"Write memory note"_s
+            : u"Write memory note: %1"_s.arg(noteName);
+        req.details = QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Indented));
+        const QString grantKey = u"kateai:memory_write:%1"_s.arg(noteName);
+        if (!ensureMethodPermission(grantKey, req, id, toolName, params)) {
+            return;
+        }
+    }
+
+    constexpr int kMaxPendingHostRpcs = 64;
+    if (m_pendingHostRpcs.size() >= kMaxPendingHostRpcs) {
+        replyError(id, kServerError, u"Too many concurrent Kate AI host tool calls are in flight."_s);
+        return;
+    }
+    const QString token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    m_pendingHostRpcs.insert(token, id);
+    QPointer<AcpClient> self(this);
+    m_hostToolHandler(toolName, params, trackedToolCallId,
+                      [self, token, toolName, trackedToolCallId](bool ok, const QString &output) {
+                          if (!self) {
+                              return;
+                          }
+                          if (!self->m_pendingHostRpcs.contains(token)) {
+                              return;
+                          }
+                          const QJsonValue rpcId = self->m_pendingHostRpcs.take(token);
+                          if (!trackedToolCallId.isEmpty()) {
+                              ToolResult res;
+                              res.toolCallId = trackedToolCallId;
+                              res.name = toolName;
+                              res.ok = ok;
+                              res.output = output;
+                              self->m_lastParkedToolResult = res;
+                          }
+                          if (!ok) {
+                              self->replyError(rpcId, kServerError,
+                                               output.isEmpty() ? u"Tool execution failed."_s : output);
+                              return;
+                          }
+                          QJsonObject payload;
+                          payload.insert(u"content"_s, output);
+                          payload.insert(u"ok"_s, true);
+                          self->replyResult(rpcId, payload);
+                      });
+}
+
+void AcpClient::cancelPendingHostRpcs()
+{
+    if (m_pendingHostRpcs.isEmpty()) {
+        return;
+    }
+    const QHash<QString, QJsonValue> pending = m_pendingHostRpcs;
+    m_pendingHostRpcs.clear();
+    if (m_shuttingDown) {
+        return;
+    }
+    for (auto it = pending.constBegin(); it != pending.constEnd(); ++it) {
+        replyError(it.value(), kServerError, u"Cancelled before the host tool finished."_s);
+    }
 }
 
 // Kate extension client method, mirroring the native question tool: the agent
@@ -6499,6 +6657,7 @@ void AcpClient::failAll(const QString &error)
     // A permission request in flight must still be answered, or the agent waits
     // on it for as long as the process lives.
     cancelPendingPermission();
+    cancelPendingHostRpcs();
     // Tool calls still open when the turn dies would otherwise sit in the
     // transcript as cards that never finish.
     finishLiveTools(error);
@@ -6529,6 +6688,7 @@ void AcpClient::finishPrompt(const QString &stopReason, const QString &error)
     // A client method parked in this turn cannot be answered after it ended;
     // close it and its card instead of promoting it into the next turn.
     cancelParkedMethods();
+    cancelPendingHostRpcs();
     // The turn is over, so a pending cancellation grace window must not fire.
     if (m_cancelGraceTimer) {
         m_cancelGraceTimer->stop();

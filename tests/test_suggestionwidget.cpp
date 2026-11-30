@@ -233,6 +233,27 @@ private Q_SLOTS:
         QVERIFY(QTest::qWaitForWindowExposed(&widget));
         QVERIFY2(labelWithText(widget, u"failed"_s), "an error was overwritten by the running state");
     }
+
+    void testHiddenWidgetReflowsReadableHeightOnShow()
+    {
+        SuggestionWidget widget(u"sugg-hidden"_s);
+        widget.setSuggestion(u"Extract the retry backoff calculation into a pure helper function so unit tests can cover every boundary."_s,
+                             u"src/acpclient.cpp"_s, 6590);
+        widget.resize(320, 220);
+        widget.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&widget));
+        QApplication::processEvents();
+
+        auto *browser = widget.findChild<QTextBrowser *>();
+        QVERIFY(browser != nullptr);
+        QVERIFY(browser->toPlainText().contains(u"Extract the retry backoff"_s));
+        QVERIFY2(browser->height() >= browser->fontMetrics().lineSpacing(),
+                 qPrintable(QStringLiteral("suggestion browser collapsed to %1px").arg(browser->height())));
+        QPushButton *accept = buttonWithText(widget, u"Accept"_s);
+        QPushButton *dismiss = buttonWithText(widget, u"Dismiss"_s);
+        QVERIFY(accept && accept->isVisible());
+        QVERIFY(dismiss && dismiss->isVisible());
+    }
 };
 
 QTEST_MAIN(TestSuggestionWidget)

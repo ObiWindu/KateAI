@@ -16,7 +16,9 @@
 #include <QLabel>
 #include <QLayout>
 #include <QPushButton>
+#include <QPalette>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QStringList>
 #include <QTextBrowser>
 #include <QTextCursor>
@@ -140,7 +142,7 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_title->setMinimumWidth(0);
     m_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_title->setToolTip(i18n("Sub-agent"));
-    header->addWidget(m_title);
+    header->addWidget(m_title, 1);
 
     // The mode the sub-agent runs in, shown as a small chip between the title
     // and the status line. A delegated task is only meaningful with the mode
@@ -155,14 +157,13 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_status = new QLabel(this);
     m_status->setObjectName(u"subtaskStatus"_s);
     m_status->setMinimumWidth(0);
-    m_status->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    m_status->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     m_status->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_status->setToolTip(i18n("Sub-agent state"));
     // textPrimary rather than textMuted: the card surface is now a warm yellow,
     // and a grey-on-gold status line drops under a readable contrast.
     m_status->setStyleSheet(QStringLiteral("color: %1; font-size: 10px;").arg(ChatTheme::textPrimary()));
     header->addWidget(m_status);
-    header->addStretch();
 
     m_cancel = new QPushButton(i18n("Cancel"), this);
     m_cancel->setObjectName(u"subtaskCancel"_s);
@@ -193,6 +194,8 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_answer->setOpenExternalLinks(false);
     connect(m_answer, &QTextBrowser::anchorClicked, this, [](const QUrl &url) { openSafeExternalUrl(url); });
     m_answer->setFrameShape(QFrame::NoFrame);
+    m_answer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_answer->document()->setDocumentMargin(2);
     m_answer->setMinimumHeight(0);
     root->addWidget(m_answer);
 
@@ -214,6 +217,7 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     // eating the dock's height.
     m_activityContainer = new QWidget(this);
     m_activityContainer->setObjectName(u"subtaskActivityContainer"_s);
+    m_activityContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     auto *activityLayout = new QVBoxLayout(m_activityContainer);
     activityLayout->setContentsMargins(0, 3, 0, 0);
     activityLayout->setSpacing(3);
@@ -280,6 +284,8 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_activity->setObjectName(u"subtaskActivity"_s);
     m_activity->setOpenExternalLinks(false);
     m_activity->setFrameShape(QFrame::NoFrame);
+    m_activity->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_activity->document()->setDocumentMargin(3);
     m_activity->setVisible(false);
     activityLayout->addWidget(m_activity);
 
@@ -338,6 +344,8 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
     m_answer->setVisible(!m_description.isEmpty());
     m_bodyCaption->setText(i18n("Task"));
     m_bodyCaption->setVisible(!m_description.isEmpty());
+    const QString bufferedStream = m_pendingStreamed;
+    const QString bufferedPartial = m_partialOutput;
     m_currentLine.clear();
     m_streamedMessage.clear();
     m_pendingStreamed.clear();
@@ -383,12 +391,13 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
     updateElapsed();
     applyStyle();
     reflowNow();
-    // Deltas that arrived between toolStarted and subtaskStarted were buffered;
-    // replay them now that the card is running.
-    if (!m_pendingStreamed.isEmpty()) {
-        const QString buffered = m_pendingStreamed;
-        m_pendingStreamed.clear();
-        appendMessageDelta(buffered);
+    // Deltas and live output that arrived between toolStarted and
+    // subtaskStarted were buffered; replay them now that the card is running.
+    if (!bufferedPartial.isEmpty()) {
+        setPartialOutput(bufferedPartial);
+    }
+    if (!bufferedStream.isEmpty()) {
+        appendMessageDelta(bufferedStream);
     }
 }
 
@@ -521,11 +530,22 @@ void SubtaskWidget::rebuildActivityLog()
 {
     auto markdown = [this] {
         QString joined;
+        bool inFence = false;
         for (const auto &entry : std::as_const(m_activityLog)) {
-            if (entry.second) {
-                joined += u"**%1** %2\n"_s.arg(i18n("Error:"), entry.first);
+            const QString line = entry.second
+                ? u"**%1** %2"_s.arg(i18n("Error:"), entry.first)
+                : entry.first;
+            const QString trimmed = line.trimmed();
+            if (trimmed.startsWith(u"```"_s) || trimmed.startsWith(u"~~~"_s)) {
+                inFence = !inFence;
+                joined += line + u'\n';
+            } else if (inFence) {
+                joined += line + u'\n';
             } else {
-                joined += entry.first + u'\n';
+                // CommonMark collapses single newlines into spaces; two
+                // trailing spaces force each tool call and output line onto
+                // its own readable row while preserving markdown formatting.
+                joined += line + u"  \n"_s;
             }
         }
         return joined;
@@ -535,7 +555,12 @@ void SubtaskWidget::rebuildActivityLog()
         m_activityLog.removeFirst();
         joined = markdown();
     }
+    m_activity->document()->setDocumentMargin(3);
     setMarkdownContent(m_activity, closeMarkdown(joined), ChatTheme::messageCss());
+    QPalette actPalette = m_activity->palette();
+    actPalette.setColor(QPalette::Text, QColor(ChatTheme::textPrimary()));
+    actPalette.setColor(QPalette::WindowText, QColor(ChatTheme::textPrimary()));
+    m_activity->setPalette(actPalette);
     m_activity->verticalScrollBar()->setValue(m_activity->verticalScrollBar()->maximum());
     updateActivityToggle();
 }
@@ -798,6 +823,23 @@ void SubtaskWidget::resizeEvent(QResizeEvent *event)
     }
 }
 
+void SubtaskWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    updateCurrentActivity();
+    reflowNow();
+    if (!m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SubtaskWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
+}
+
 void SubtaskWidget::updateHeader()
 {
     const QString escapedName = m_agentName.toHtmlEscaped();
@@ -1004,7 +1046,17 @@ void SubtaskWidget::applyStyle()
     m_activity->setStyleSheet(
         QStringLiteral("QTextBrowser { background: %1; border: 1px solid %2; border-radius: 5px;"
                        " color: %3; font-size: 10px; padding: 4px; }")
-            .arg(ChatTheme::panelBg(), ChatTheme::border(), ChatTheme::textMuted()));
+            .arg(ChatTheme::panelBg(), ChatTheme::border(), ChatTheme::textPrimary()));
+    QPalette ansPalette = m_answer->palette();
+    ansPalette.setColor(QPalette::Base, Qt::transparent);
+    ansPalette.setColor(QPalette::Text, QColor(ChatTheme::textPrimary()));
+    ansPalette.setColor(QPalette::WindowText, QColor(ChatTheme::textPrimary()));
+    m_answer->setPalette(ansPalette);
+    m_answer->viewport()->setAutoFillBackground(false);
+    QPalette actPalette = m_activity->palette();
+    actPalette.setColor(QPalette::Text, QColor(ChatTheme::textPrimary()));
+    actPalette.setColor(QPalette::WindowText, QColor(ChatTheme::textPrimary()));
+    m_activity->setPalette(actPalette);
 }
 
 void SubtaskWidget::setActivityVisible(bool open)
@@ -1015,6 +1067,16 @@ void SubtaskWidget::setActivityVisible(bool open)
     m_activity->setVisible(open);
     updateActivityToggle();
     reflowNow();
+    if (open && !m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SubtaskWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
 }
 
 void SubtaskWidget::updateActivityToggle()
@@ -1121,42 +1183,91 @@ void SubtaskWidget::reflowNow()
     const bool showAnswer = !m_answer->isHidden();
     const bool showActivity = !m_activity->isHidden();
 
+    int fallbackWidth = width() > 20 ? width() : (parentWidget() && parentWidget()->width() > 20 ? parentWidget()->width() : 320);
+    fallbackWidth = qMax(120, fallbackWidth - 28);
+    bool usedFallback = false;
+
     int answerWant = 0;
     if (showAnswer) {
         m_answer->setMinimumHeight(0);
-        m_answer->document()->setTextWidth(m_answer->viewport()->width());
-        answerWant = qCeil(m_answer->document()->size().height());
+        m_answer->setMaximumHeight(QWIDGETSIZE_MAX);
+        int ansW = m_answer->viewport()->width();
+        if (ansW <= 1) {
+            ansW = fallbackWidth;
+            usedFallback = true;
+        }
+        m_answer->document()->setTextWidth(ansW);
+        const int lineMin = m_answer->fontMetrics().lineSpacing() + 6;
+        answerWant = qMax(lineMin, qCeil(m_answer->document()->size().height()) + 4);
     }
     int activityWant = 0;
     if (showActivity) {
         m_activity->setMinimumHeight(0);
-        m_activity->document()->setTextWidth(m_activity->viewport()->width());
-        activityWant = qCeil(m_activity->document()->size().height());
+        m_activity->setMaximumHeight(QWIDGETSIZE_MAX);
+        int actW = m_activity->viewport()->width();
+        if (actW <= 1) {
+            actW = qMax(100, fallbackWidth - 10);
+            usedFallback = true;
+        }
+        m_activity->document()->setTextWidth(actW);
+        const int lineMin = m_activity->fontMetrics().lineSpacing() + 10;
+        // Include frame border + 4px top/bottom stylesheet padding.
+        activityWant = qMax(lineMin, qCeil(m_activity->document()->size().height()) + 12);
     }
 
     int answerMin = answerWant;
     int activityMin = activityWant;
+    int answerMax = QWIDGETSIZE_MAX;
+    int activityMax = QWIDGETSIZE_MAX;
     if (m_heightBudget > 0) {
         // Under a budget the card may not grow to fit its documents, so each
-        // one is only asked for what is left after the chrome -- and scrolls
-        // inside the card past that, instead of pushing the card over the strip
-        // it lives in.
+        // one is sized strictly inside what is left after the chrome -- and
+        // scrolls inside the card past that. Setting maximumHeight as well
+        // prevents QTextBrowser's default 192px sizeHint on m_answer from
+        // starving m_activity down to zero visible lines.
         const int body = qMax(0, m_heightBudget - chromeHeight());
         if (showAnswer && showActivity) {
-            // The log is supporting detail; the task and the answer are the
-            // card's subject, so the log takes at most a third of the body.
-            activityMin = qMin(activityWant, body / 3);
-            answerMin = qMin(answerWant, body - activityMin);
+            if (m_running) {
+                // While running, live tool activity is what the user needs to
+                // watch: give it up to 60% of the body (or at least 64px when
+                // the budget allows), reserving enough room for the task blurb.
+                const int minTask = qMin(answerWant, body >= 88 ? 28 : body / 3);
+                const int actBudget = qMax(0, body - minTask);
+                activityMin = qMin(activityWant, qMax(qMin(actBudget, 64), (body * 3) / 5));
+                answerMin = qMin(answerWant, qMax(0, body - activityMin));
+            } else {
+                activityMin = qMin(activityWant, body / 2);
+                answerMin = qMin(answerWant, qMax(0, body - activityMin));
+            }
+            answerMax = qMax(1, answerMin);
+            activityMax = qMax(1, activityMin);
         } else if (showAnswer) {
             answerMin = qMin(answerWant, body);
+            answerMax = qMax(1, answerMin);
         } else if (showActivity) {
             activityMin = qMin(activityWant, body);
+            activityMax = qMax(1, activityMin);
         }
     }
 
     m_answer->setMinimumHeight(showAnswer ? answerMin : 0);
+    m_answer->setMaximumHeight(showAnswer ? answerMax : QWIDGETSIZE_MAX);
     m_activity->setMinimumHeight(showActivity ? activityMin : 0);
+    m_activity->setMaximumHeight(showActivity ? activityMax : QWIDGETSIZE_MAX);
+    if (m_activityContainer) {
+        m_activityContainer->updateGeometry();
+    }
     updateGeometry();
+    if (usedFallback && !m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SubtaskWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
 }
 
 } // namespace KateAi

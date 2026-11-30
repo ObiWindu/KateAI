@@ -236,20 +236,56 @@ QList<AgentProfile> AgentTeam::agents() const
     return all;
 }
 
+namespace
+{
+
+bool matchesAgentQueryExactId(const AgentProfile &profile, const QString &query)
+{
+    return profile.id.compare(query, Qt::CaseInsensitive) == 0;
+}
+
+bool matchesAgentQueryNameOrSlug(const AgentProfile &profile, const QString &query, const QString &slug)
+{
+    if (!profile.name.isEmpty() && profile.name.compare(query, Qt::CaseInsensitive) == 0) {
+        return true;
+    }
+    if (!slug.isEmpty()) {
+        if (profile.id.compare(slug, Qt::CaseInsensitive) == 0) {
+            return true;
+        }
+        if (!profile.name.isEmpty() && ModeRegistry::slugify(profile.name) == slug) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 std::optional<AgentProfile> AgentTeam::byIdIncludingDisabled(const QString &id) const
 {
-    if (id.isEmpty()) {
+    const QString query = id.trimmed();
+    if (query.isEmpty()) {
         return std::nullopt;
     }
+    const QString slug = ModeRegistry::slugify(query);
     // The roster is built from three sources in priority order, and the first
-    // one that claims an id wins - the same order agents() uses.
+    // one that claims an id wins - the same order agents() uses. Match exact
+    // ids (case-insensitively) first so display-name matching can never shadow
+    // an explicit id.
     const QList<QList<AgentProfile>> sources = {builtinAgents(), m_custom, m_project};
     for (const QList<AgentProfile> &source : sources) {
         for (const AgentProfile &profile : source) {
-            if (!profile.isValid() || profile.id != id) {
-                continue;
+            if (profile.isValid() && matchesAgentQueryExactId(profile, query)) {
+                return profile;
             }
-            return profile;
+        }
+    }
+    for (const QList<AgentProfile> &source : sources) {
+        for (const AgentProfile &profile : source) {
+            if (profile.isValid() && matchesAgentQueryNameOrSlug(profile, query, slug)) {
+                return profile;
+            }
         }
     }
     return std::nullopt;
@@ -257,13 +293,21 @@ std::optional<AgentProfile> AgentTeam::byIdIncludingDisabled(const QString &id) 
 
 std::optional<AgentProfile> AgentTeam::byId(const QString &id) const
 {
-    if (id.isEmpty()) {
+    const QString query = id.trimmed();
+    if (query.isEmpty()) {
         return std::nullopt;
     }
+    const QString slug = ModeRegistry::slugify(query);
     // agents() builds a fresh list on every call, so the profile is returned by
     // value: a pointer into that temporary would dangle the moment we return.
-    for (const AgentProfile &profile : agents()) {
-        if (profile.id == id) {
+    const QList<AgentProfile> roster = agents();
+    for (const AgentProfile &profile : roster) {
+        if (matchesAgentQueryExactId(profile, query)) {
+            return profile;
+        }
+    }
+    for (const AgentProfile &profile : roster) {
+        if (matchesAgentQueryNameOrSlug(profile, query, slug)) {
             return profile;
         }
     }
@@ -303,7 +347,7 @@ QString AgentTeam::describeRoster() const
 {
     QStringList lines;
     for (const AgentProfile &profile : agents()) {
-        QString line = u"- %1 (mode: %2"_s.arg(profile.name, profile.modeId);
+        QString line = u"- %1 [id: %2] (mode: %3"_s.arg(profile.name, profile.id, profile.modeId);
         if (!profile.model.isEmpty() && profile.model != u"inherit"_s) {
             line += u", model: "_s + profile.model;
         }

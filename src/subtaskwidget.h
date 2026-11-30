@@ -15,6 +15,7 @@
 
 class QLabel;
 class QPushButton;
+class QShowEvent;
 class QTextBrowser;
 class QTimer;
 
@@ -62,10 +63,10 @@ public:
 
     void reflowNow();
     // Caps the card's height in px; <= 0 lifts the cap. The intent dock sets
-    // this to a quarter of the chat panel, so a chatty sub-agent scrolls its
-    // body inside the card instead of growing the strip over the composer.
-    // The cap is lifted again when the card retires into the transcript,
-    // where it may be as tall as its content.
+    // this to a fraction of the chat panel (a third, with a 220px floor), so a
+    // chatty sub-agent scrolls its body inside the card instead of growing the
+    // strip over the composer. The cap is lifted again when the card retires
+    // into the transcript, where it may be as tall as its content.
     void setHeightBudget(int px);
     int heightBudget() const
     {
@@ -126,6 +127,7 @@ private:
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
     QString m_taskId;
     QString m_agentName;
@@ -169,6 +171,7 @@ protected:
     // Set once the user opens or closes the activity log themselves. From then
     // on the card stops opening and closing it on their behalf.
     bool m_activityUserSet = false;
+    bool m_reflowScheduled = false;
 
     QElapsedTimer m_elapsed;
 

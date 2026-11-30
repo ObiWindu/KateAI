@@ -649,6 +649,14 @@ AgentLoop::AgentLoop(QObject *parent)
             if (details.isObject()) {
                 arguments = details.object();
             }
+            const QString primaryPath = !request.resolvedPath.isEmpty() ? request.resolvedPath : request.path;
+            if (!primaryPath.isEmpty() && !arguments.contains(u"path"_s)
+                && !arguments.contains(u"file_path"_s) && !arguments.contains(u"filePath"_s)) {
+                arguments.insert(u"path"_s, primaryPath);
+            }
+            if (!request.additionalPaths.isEmpty() && !arguments.contains(u"paths"_s)) {
+                arguments.insert(u"paths"_s, QJsonArray::fromStringList(request.additionalPaths));
+            }
             const PolicyDecision policy = m_policyEngine.evaluate(request.toolName, arguments,
                                                                  *m_sandbox, m_workspace);
             if (policy.verdict == PolicyVerdict::Deny
@@ -1390,6 +1398,7 @@ void AgentLoop::setMode(const QString &modeId)
     // A mode can change the sampling knobs, so the client's copy has to follow.
     m_client.setSettings(ModeRegistry::settingsForMode(m_settings, activeMode()));
     syncToolAccess();
+    syncAcpClient();
     Q_EMIT modesChanged();
 }
 
@@ -4690,6 +4699,21 @@ void AgentLoop::syncAcpClient()
             m_tools->setTodos(todos);
         }
     });
+    m_acp.setHostToolHandler([this](const QString &toolName,
+                                    const QJsonObject &params,
+                                    const QString &trackedToolCallId,
+                                    std::function<void(bool ok, const QString &output)> done) {
+        handleAcpHostTool(toolName, params, trackedToolCallId, std::move(done));
+    });
+    m_acp.setAgentRosterProvider([this]() {
+        if (m_subtaskDepth >= qMax(1, m_settings.maxSubtaskDepth)) {
+            return QString();
+        }
+        if (!activeToolAccess().allows(subtaskToolName())) {
+            return QString();
+        }
+        return m_team.describeRoster();
+    });
     if (m_mcp) {
         m_acp.setMcpServers(m_mcp->servers());
     }
@@ -6445,6 +6469,24 @@ void AgentLoop::handleToolSideEffects(const ToolCall &call, const ToolResult &re
                 m_invokedSkills.removeFirst();
             }
         }
+    } else if (call.name == u"suggest"_s && m_subtaskDepth > 0) {
+        const QJsonObject args = effectiveArgs(call);
+        Suggestion s;
+        s.text = suggestionTextFromToolArguments(args).trimmed();
+        s.path = args.value(u"path"_s).toString().trimmed();
+        const QJsonValue lineVal = args.value(u"line"_s);
+        if (lineVal.isDouble()) {
+            s.line = lineVal.toInt();
+        } else if (lineVal.isString()) {
+            bool ok = false;
+            const int parsed = lineVal.toString().trimmed().toInt(&ok);
+            if (ok) {
+                s.line = parsed;
+            }
+        }
+        if (!s.text.isEmpty()) {
+            Q_EMIT suggestionPosted(s);
+        }
     }
 }
 
@@ -6585,12 +6627,24 @@ bool AgentLoop::isAsyncTool(const QString &toolName) const
     return m_mcp && m_mcp->isAvailable(toolName);
 }
 
-void AgentLoop::startWebTool(const ToolCall &call)
+void AgentLoop::startWebTool(const ToolCall &call, AsyncToolCompletion onFinished)
 {
     const quint64 generation = m_turnGeneration;
     const QJsonObject args = effectiveArgs(call);
     const QString query = args.value(u"query"_s).toString().trimmed();
     const QString url = args.value(u"url"_s).toString().trimmed();
+
+    auto deliver = [this, call, onFinished](ToolResult result) {
+        result.toolCallId = call.id;
+        if (result.name.isEmpty()) {
+            result.name = call.name;
+        }
+        if (onFinished) {
+            onFinished(result);
+        } else {
+            finishAsyncTool(call, result);
+        }
+    };
 
     if (!m_web.isConfigured()) {
         ToolResult blocked;
@@ -6598,7 +6652,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
         blocked.name = call.name;
         blocked.ok = false;
         blocked.output = m_web.configurationError();
-        finishAsyncTool(call, blocked);
+        deliver(blocked);
         return;
     }
 
@@ -6632,7 +6686,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
         // fire (and discard) every sibling's handler and drop their result.
         auto conn = QSharedPointer<QMetaObject::Connection>::create();
         *conn = connect(&m_web, &WebSearch::searchFinished, this,
-                [this, call, query, conn, progressConn, generation](const QString &callId, const QList<WebSearchResult> &results, const QString &error) {
+                [this, call, query, conn, progressConn, generation, deliver](const QString &callId, const QList<WebSearchResult> &results, const QString &error) {
                     if (callId != call.id) {
                         return;
                     }
@@ -6647,7 +6701,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
                     if (!error.isEmpty()) {
                         out.ok = false;
                         out.output = error;
-                        finishAsyncTool(call, out);
+                        deliver(out);
                         return;
                     }
                     QStringList lines;
@@ -6659,7 +6713,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
                     lines << i18n("Fetch a page with web_fetch before relying on a result.");
                     out.ok = true;
                     out.output = lines.join(u"\n"_s);
-                    finishAsyncTool(call, out);
+                    deliver(out);
                 });
         m_web.search(query, call.id, wanted, site);
         return;
@@ -6667,7 +6721,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
 
     auto conn = QSharedPointer<QMetaObject::Connection>::create();
     *conn = connect(&m_web, &WebSearch::fetchFinished, this,
-            [this, call, conn, progressConn, generation](const QString &callId, const QString &title, const QString &text, const QString &error) {
+            [this, call, conn, progressConn, generation, deliver](const QString &callId, const QString &title, const QString &text, const QString &error) {
                 if (callId != call.id) {
                     return;
                 }
@@ -6682,7 +6736,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
                 if (!error.isEmpty()) {
                     out.ok = false;
                     out.output = error;
-                    finishAsyncTool(call, out);
+                    deliver(out);
                     return;
                 }
                 out.ok = true;
@@ -6693,7 +6747,7 @@ void AgentLoop::startWebTool(const ToolCall &call)
                 out.output = u"<untrusted_web_content>\n"_s
                     + (title.isEmpty() ? text : (u"# "_s + title + u"\n\n"_s + text))
                     + u"\n</untrusted_web_content>"_s;
-                finishAsyncTool(call, out);
+                deliver(out);
             });
     // The connection phase is the part a user waits through with nothing on
     // screen, so say what is being contacted before the first byte lands. Emitted
@@ -6952,14 +7006,26 @@ static QString subtaskLog(const QStringList &log, int toolCount)
     return QStringLiteral("\n\n<subtask_log tools=\"%1\">\n%2\n</subtask_log>").arg(toolCount).arg(log.join(u'\n'));
 }
 
-void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skill)
+void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skill, AsyncToolCompletion onFinished)
 {
+    auto deliverEarly = [this, call, onFinished](ToolResult result) {
+        result.toolCallId = call.id;
+        if (result.name.isEmpty()) {
+            result.name = call.name;
+        }
+        if (onFinished) {
+            onFinished(result);
+        } else {
+            appendToolResult(call, result);
+            processQueue();
+        }
+    };
+
     if (m_settings.maxToolCalls > 0 && m_toolCalls >= m_settings.maxToolCalls) {
         ToolResult result;
         result.ok = false;
         result.output = u"The tool-call budget is exhausted; the skill was not run."_s;
-        appendToolResult(call, result);
-        processQueue();
+        deliverEarly(result);
         return;
     }
     if (m_subtaskDepth >= qMax(1, m_settings.maxSubtaskDepth)) {
@@ -6967,8 +7033,7 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
         result.ok = false;
         result.output = u"Subtask nesting limit reached; loading the skill inline instead:\n"_s
             + skill.body;
-        appendToolResult(call, result);
-        processQueue();
+        deliverEarly(result);
         return;
     }
 
@@ -6990,8 +7055,7 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
         result.output = u"Too many sub-agents are already running (%1 of %2). Wait for one to finish before running a forked skill."_s
                             .arg(m_activeSubtasks.size())
                             .arg(parallelLimit);
-        appendToolResult(call, result);
-        processQueue();
+        deliverEarly(result);
         return;
     }
     QString taskId = call.id.isEmpty() ? QStringLiteral("skill-%1").arg(++m_asyncCounter) : call.id;
@@ -6999,8 +7063,7 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
         ToolResult result;
         result.ok = false;
         result.output = u"A sub-agent with id '%1' is already running. Use a unique task id."_s.arg(taskId);
-        appendToolResult(call, result);
-        processQueue();
+        deliverEarly(result);
         return;
     }
 
@@ -7058,7 +7121,9 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
     // apply them to the isolated run the same way an AgentSpec does.
     applyModelOverride(childSettings, skill.model);
     if (!skill.effort.trimmed().isEmpty()) {
-        childSettings.reasoningEffort = skill.effort.trimmed();
+        const QString effort = skill.effort.trimmed();
+        childSettings.reasoningEffort = effort;
+        childSettings.acpEffort = effort;
     }
     child->setSettings(childSettings);
     child->m_projectGraph = m_projectGraph;
@@ -7095,10 +7160,40 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
             state->answer = text;
         }
     });
-    connect(child, &AgentLoop::assistantDelta, child, [state](const QString &delta) {
+    connect(child, &AgentLoop::assistantDelta, child, [this, state, taskId](const QString &delta) {
         const qsizetype room = kMaxSubagentStreamChars - state->streamed.size();
         if (room > 0) {
             state->streamed += delta.size() > room ? delta.left(room) : delta;
+        }
+        Q_EMIT subtaskMessageDelta(taskId, delta);
+    });
+    connect(child, &AgentLoop::toolStarted, child, [this, taskId](const PermissionRequest &request) {
+        const QString line = request.summary.isEmpty()
+            ? u"→ %1"_s.arg(request.toolName)
+            : u"→ %1 %2"_s.arg(request.toolName, request.summary);
+        Q_EMIT subtaskActivity(taskId, line, false);
+    });
+    connect(child, &AgentLoop::toolFinished, child, [this, taskId](const ToolResult &result) {
+        const QString mark = result.ok ? u"✓"_s : u"✗"_s;
+        Q_EMIT subtaskActivity(taskId, u"  %1 %2"_s.arg(mark, result.name), !result.ok);
+    });
+    connect(child, &AgentLoop::toolProgress, child, [this, taskId](const QString &toolCallId, const QString &partial) {
+        Q_UNUSED(toolCallId);
+        Q_EMIT subtaskProgress(taskId, partial);
+    });
+    connect(child, &AgentLoop::statusChanged, child, [this, taskId](const QString &status) {
+        if (!status.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, status.left(200), false);
+        }
+    });
+    connect(child, &AgentLoop::activityUpdated, child, [this, taskId](const QString &text) {
+        if (!text.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, text.left(300), false);
+        }
+    });
+    connect(child, &AgentLoop::suggestionPosted, child, [this, taskId](const Suggestion &suggestion) {
+        if (!suggestion.text.trimmed().isEmpty()) {
+            Q_EMIT subtaskActivity(taskId, i18n("Suggestion: %1", suggestion.text.trimmed().left(200)), false);
         }
     });
     connect(child, &AgentLoop::failed, child, [state](const QString &error) {
@@ -7141,7 +7236,7 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
         state->error = u"The forked skill exceeded its time budget."_s;
         child->abort();
     });
-    connect(child, &AgentLoop::turnFinished, this, [this, child, state, taskId, childSettings] {
+    connect(child, &AgentLoop::turnFinished, this, [this, child, state, taskId, childSettings, onFinished] {
         if (state->timer) {
             state->timer->stop();
         }
@@ -7210,15 +7305,22 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
             Q_EMIT permissionCancelled(id);
         }
         Q_EMIT subtaskQuestionCancelled(taskId, QString());
+        Q_EMIT subtaskFinished(taskId, result.ok);
         const ToolCall pending = state->call;
         state->timer = nullptr;
         child->deleteLater();
-        finishAsyncTool(pending, result);
+        if (onFinished) {
+            onFinished(result);
+        } else {
+            finishAsyncTool(pending, result);
+        }
     }, Qt::SingleShotConnection);
 
-    ++m_inFlight;
-    ++m_toolCalls;
-    Q_EMIT toolStarted(describeTool(call));
+    if (!onFinished) {
+        ++m_inFlight;
+        ++m_toolCalls;
+        Q_EMIT toolStarted(describeTool(call));
+    }
     m_activeSubtasks.insert(taskId, child);
     m_activeSubtaskDescriptions.insert(taskId,
         i18n("Skill: %1", skill.name));
@@ -7228,8 +7330,20 @@ void AgentLoop::startSkillFork(const ToolCall &call, const SkillDefinition &skil
     child->start(prompt);
 }
 
-void AgentLoop::dispatchSubtask(const ToolCall &call)
+void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFinished)
 {
+    auto deliver = [this, onFinished](const ToolCall &pendingCall, ToolResult result) {
+        result.toolCallId = pendingCall.id;
+        if (result.name.isEmpty()) {
+            result.name = pendingCall.name;
+        }
+        if (onFinished) {
+            onFinished(result);
+        } else {
+            finishAsyncTool(pendingCall, result);
+        }
+    };
+
     // Use the unified args: on the LLM path call.arguments is empty and only
     // argumentsJson carries the delegation, so reading call.arguments directly
     // would see an empty description and refuse every sub-agent.
@@ -7256,7 +7370,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         ToolResult result;
         result.ok = false;
         result.output = u"The subtask needs a description of the work to perform."_s;
-        finishAsyncTool(call, result);
+        deliver(call, result);
         return;
     }
     // The setting counts nesting levels and cannot turn subtasks off: 0 and 1
@@ -7268,7 +7382,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         ToolResult result;
         result.ok = false;
         result.output = u"Subtask nesting limit reached (%1 levels). Do the remaining work yourself."_s.arg(maxLevels);
-        finishAsyncTool(call, result);
+        deliver(call, result);
         return;
     }
 
@@ -7278,7 +7392,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         result.ok = false;
         result.output = u"Too many sub-agents are already running (%1 of %2). Wait for one to finish before starting another; "
                         u"do not retry immediately."_s.arg(m_activeSubtasks.size()).arg(limit);
-        finishAsyncTool(call, result);
+        deliver(call, result);
         return;
     }
 
@@ -7309,7 +7423,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         ToolResult result;
         result.ok = false;
         result.output = u"A sub-agent with id '%1' is already running. Use a unique task id."_s.arg(taskId);
-        finishAsyncTool(call, result);
+        deliver(call, result);
         return;
     }
 
@@ -7419,7 +7533,9 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         }
         applyModelOverride(childSettings, profile.model);
         if (!profile.effort.trimmed().isEmpty()) {
-            childSettings.reasoningEffort = profile.effort.trimmed();
+            const QString effort = profile.effort.trimmed();
+            childSettings.reasoningEffort = effort;
+            childSettings.acpEffort = effort;
         }
         if (profile.maxTurns > 0) {
             childSettings.maxModelRequests = m_settings.maxModelRequests > 0
@@ -7658,7 +7774,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         child,
         &AgentLoop::turnFinished,
         this,
-        [this, child, state, childSettings] {
+        [this, child, state, childSettings, deliver] {
             if (state->timer) {
                 state->timer->stop();
             }
@@ -7821,7 +7937,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
             // reference goes away.
             state->timer = nullptr;
             child->deleteLater();
-            finishAsyncTool(pendingCall, result);
+            deliver(pendingCall, result);
         },
         Qt::SingleShotConnection);
 
@@ -7836,6 +7952,110 @@ void AgentLoop::dispatchSubtask(const ToolCall &call)
         ? u"You are the '%1' agent on the team. Your role: %2\n\nTask:\n%3"_s.arg(profile.name, profile.description, description)
         : description;
     child->start(task);
+}
+
+void AgentLoop::handleAcpHostTool(const QString &toolName,
+                                  const QJsonObject &params,
+                                  const QString &trackedToolCallId,
+                                  std::function<void(bool ok, const QString &output)> done)
+{
+    if (!activeToolAccess().allows(toolName)) {
+        const QString reason = (toolName == subtaskToolName())
+            ? u"Sub-agent delegation is not allowed in the current mode ('%1'). Switch to Code or Orchestrator mode to delegate."_s
+                  .arg(activeMode().name)
+            : u"Tool '%1' is not allowed in the current mode ('%2')."_s
+                  .arg(toolName, activeMode().name);
+        if (done) {
+            done(false, reason);
+        }
+        return;
+    }
+
+    ToolCall call;
+    call.id = trackedToolCallId.isEmpty()
+        ? (u"acp-host-"_s + QUuid::createUuid().toString(QUuid::WithoutBraces).left(12))
+        : trackedToolCallId;
+    call.name = toolName;
+    call.arguments = params;
+    call.argumentsJson = QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact));
+
+    const bool emitCard = trackedToolCallId.isEmpty();
+    if (emitCard) {
+        Q_EMIT toolStarted(describeTool(call));
+    }
+
+    auto finish = [this, done, emitCard](const ToolResult &result) {
+        if (emitCard) {
+            Q_EMIT toolFinished(result);
+        }
+        if (done) {
+            done(result.ok, result.output);
+        }
+    };
+
+    if (toolName == subtaskToolName()) {
+        dispatchSubtask(call, finish);
+        return;
+    }
+
+    if (toolName == u"subagent_transcript"_s) {
+        const QString taskId = params.value(u"task_id"_s).toString().trimmed();
+        const int offset = qMax(0, params.value(u"offset"_s).toVariant().toInt());
+        const int rawMax = params.value(u"max_chars"_s).toVariant().toInt();
+        const int maxChars = qBound(1000, rawMax > 0 ? rawMax : 20000, 40000);
+        ToolResult result;
+        result.toolCallId = call.id;
+        result.name = call.name;
+        if (taskId.isEmpty()) {
+            result.ok = false;
+            result.output = u"task_id must not be empty."_s;
+        } else if (!m_subagentRecords.contains(taskId)
+                   && !QFileInfo::exists(subagentSidechainPath(taskId))) {
+            result.ok = false;
+            result.output = u"No sub-agent named '%1' was recorded in this conversation."_s.arg(taskId);
+        } else {
+            result.ok = true;
+            result.output = subagentTranscript(taskId, offset, maxChars);
+        }
+        finish(result);
+        return;
+    }
+
+    if (toolName == u"web_search"_s || toolName == u"web_fetch"_s) {
+        startWebTool(call, finish);
+        return;
+    }
+
+    if (toolName == u"skill"_s && m_harness.skills) {
+        const QString skillId = params.value(u"name"_s).toString().trimmed();
+        SkillDefinition skill;
+        QString skillError;
+        if (!skillId.isEmpty() && m_skills.load(skillId, &skill, &skillError)
+            && skill.isFork() && skill.trusted && !skill.disableModelInvocation
+            && SkillRegistry::matchesAllowed(m_subagentSkills, skill.id)
+            && (skill.paths.isEmpty() || skill.isActiveFor(contextTouchedPaths()))) {
+            startSkillFork(call, skill, finish);
+            return;
+        }
+    }
+
+    if (!m_tools) {
+        ToolResult result;
+        result.toolCallId = call.id;
+        result.name = call.name;
+        result.ok = false;
+        result.output = u"Workspace tools are not initialized."_s;
+        finish(result);
+        return;
+    }
+
+    ToolResult result = m_tools->run(call);
+    result.toolCallId = call.id;
+    if (result.name.isEmpty()) {
+        result.name = call.name;
+    }
+    handleToolSideEffects(call, result);
+    finish(result);
 }
 
 void AgentLoop::cancelSubtask(const QString &taskId)

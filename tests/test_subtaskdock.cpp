@@ -9,8 +9,8 @@
  *
  *  1. Only one sub-agent card is on screen at a time; the tabs above the card
  *     pick which, and a single card costs no tabs at all.
- *  2. A docked card is capped (a quarter of the chat panel) and scrolls inside
- *     that cap, so its content cannot grow the strip without bound.
+ *  2. A docked card is capped (a fraction of the chat panel) and scrolls
+ *     inside that cap, so its content cannot grow the strip without bound.
  */
 
 #include "chattheme.h"
@@ -214,6 +214,57 @@ private Q_SLOTS:
         // The border carries the state colour, so the tab that is up reads as
         // such even before the text is read.
         QVERIFY2(alphaTab->styleSheet().contains(ChatTheme::success()), qPrintable(alphaTab->styleSheet()));
+    }
+
+    void testActivityLogKeepsSeparateLinesAndVisibleHeightUnderBudget()
+    {
+        SubtaskDock dock;
+        auto *card = new SubtaskWidget(u"task-activity"_s, &dock);
+        card->startAgent(u"Reviewer"_s, u"ask"_s, u"Audit the patch for regressions"_s);
+        card->appendActivity(u"→ read_file src/acpclient.cpp"_s, false);
+        card->appendActivity(u"  ✓ read_file"_s, false);
+        card->appendActivity(u"→ grep handleHostToolMethod"_s, false);
+        card->appendActivity(u"  ✓ grep"_s, false);
+        dock.addCard(card);
+        dock.resize(520, 260);
+        dock.setHeightBudget(220);
+        dock.show();
+        QApplication::processEvents();
+
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QVERIFY(activity != nullptr);
+        QVERIFY2(!activity->isHidden(), "activity browser must be open while running with activity");
+        const QString plain = activity->toPlainText();
+        QVERIFY2(plain.contains(u"read_file src/acpclient.cpp"_s) && plain.contains(u"grep handleHostToolMethod"_s),
+                 qPrintable(plain));
+        QVERIFY2(plain.count(u'\n') >= 3,
+                 qPrintable(QStringLiteral("activity lines collapsed together:\n%1").arg(plain)));
+        QVERIFY2(activity->height() >= 24,
+                 qPrintable(QStringLiteral("activity browser starved under height budget (%1px)").arg(activity->height())));
+    }
+
+    void testEarlyStreamAndPartialBufferedAcrossStartAgent()
+    {
+        SubtaskDock dock;
+        auto *card = new SubtaskWidget(u"task-early"_s, &dock);
+        card->appendMessageDelta(u"Early streamed finding"_s);
+        card->setPartialOutput(u"Scanning files...\n"_s);
+        card->startAgent(u"Scout"_s, u"ask"_s, u"Map the repository"_s);
+        dock.addCard(card);
+        dock.resize(520, 260);
+        dock.show();
+        // Both replays go through the card's coalescing timers (80 ms), so
+        // give them a chance to render before inspecting the documents.
+        QTest::qWait(150);
+
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QVERIFY(body != nullptr);
+        QVERIFY2(body->toPlainText().contains(u"Early streamed finding"_s),
+                 qPrintable(body->toPlainText()));
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QVERIFY(activity != nullptr);
+        QVERIFY2(activity->toPlainText().contains(u"Scanning files..."_s),
+                 qPrintable(activity->toPlainText()));
     }
 
 private:

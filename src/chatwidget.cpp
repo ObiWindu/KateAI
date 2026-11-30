@@ -1233,10 +1233,10 @@ ChatWidget::ChatWidget(QWidget *parent)
         // it gets a dedicated card instead of the flat tool-call card. The card
         // carries a Cancel button, which makes it something the user may need
         // to act on, so it lives in the intent dock above the input rather than
-        // down in the transcript. Only Kate's own native delegation has a child
-        // loop behind it; an ACP agent's similarly named "task" tool runs inside
-        // the agent and would otherwise sit in a forever-empty sub-agent card.
-        if (request.toolName == subtaskToolName() && !usesAcpNative(m_settings)) {
+        // down in the transcript. Both Kate's own sub-agent loops (native or
+        // ACP _kateai/new_task) and an ACP agent's built-in task/subagent tool
+        // get a live sub-agent card.
+        if (canonicalToolName(request.toolName) == subtaskToolName()) {
             auto *subtaskWidget = new SubtaskWidget(request.toolCallId, m_intentDock);
             connect(subtaskWidget, &SubtaskWidget::cancelRequested, this, [this](const QString &taskId) {
                 m_agent.cancelSubtask(taskId);
@@ -1277,6 +1277,28 @@ ChatWidget::ChatWidget(QWidget *parent)
             // retires: right below whatever was last when it started.
             m_subtaskAnchors.insert(request.toolCallId, lastTranscriptContentWidget());
             addIntentWidget(subtaskWidget);
+            // For an ACP agent's own task/subagent tool (where Kate does not
+            // own the child AgentLoop), initialize the card immediately from
+            // the tool call arguments so it shows the agent name, mode, task,
+            // and live progress instead of waiting for subtaskStarted(). If
+            // Kate's own _kateai/new_task handler starts right after,
+            // subtaskStarted() overwrites this with the exact team profile.
+            if (usesAcpNative(m_settings) && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
+                QString agentName;
+                QString modeId;
+                QString desc;
+                const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
+                if (argsDoc.isObject()) {
+                    const QJsonObject args = argsDoc.object();
+                    agentName = firstStringToolArgument(args, {u"agent"_s, u"subagent_type"_s, u"subagent"_s, u"name"_s});
+                    modeId = firstStringToolArgument(args, {u"mode"_s});
+                    desc = firstStringToolArgument(args, {u"description"_s, u"prompt"_s, u"task"_s});
+                }
+                if (desc.isEmpty() && request.summary != request.toolName && request.summary != request.originalToolName) {
+                    desc = request.summary;
+                }
+                subtaskWidget->startAgent(agentName, modeId, desc);
+            }
             return;
         }
 
@@ -1408,16 +1430,23 @@ ChatWidget::ChatWidget(QWidget *parent)
         // card rather than advise the user on something that never arrived.
         if (m_pendingSuggestions.contains(result.toolCallId)) {
             const Suggestion suggestion = m_pendingSuggestions.take(result.toolCallId);
+            Suggestion finalSuggestion = suggestion;
+            if (finalSuggestion.text.trimmed().isEmpty() && result.ok) {
+                const QString out = result.output.trimmed();
+                if (!out.isEmpty() && out != u"Suggestion recorded."_s) {
+                    finalSuggestion.text = out;
+                }
+            }
             if (auto *card = m_suggestionWidgets.value(result.toolCallId)) {
                 if (result.ok) {
-                    card->setSuggestion(suggestion.text, suggestion.path, suggestion.line);
+                    card->setSuggestion(finalSuggestion.text, finalSuggestion.path, finalSuggestion.line);
                 } else {
                     card->setError(result.output);
                 }
                 applyTranscriptCollapse();
                 scrollToBottom();
-            } else if (result.ok && !suggestion.text.isEmpty()) {
-                addSuggestionCard(result.toolCallId, suggestion);
+            } else if (result.ok && !finalSuggestion.text.isEmpty()) {
+                addSuggestionCard(result.toolCallId, finalSuggestion);
             } else if (!result.ok) {
                 addSuggestionErrorCard(result.toolCallId, result.output);
             }
@@ -1514,6 +1543,74 @@ ChatWidget::ChatWidget(QWidget *parent)
             }
             if (!request.path.isEmpty()) {
                 widget->setFilePath(request.path);
+            }
+        }
+
+        // ACP agents often announce a question or suggest tool with empty
+        // rawInput ("{}") and deliver the real question/options or suggestion
+        // text in a later tool_call_update. Refresh the live cards so they
+        // never stay blank or generic.
+        const QString canonical = canonicalToolName(request.toolName);
+        if (canonical == u"question"_s) {
+            QJsonObject args;
+            const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
+            if (argsDoc.isObject()) {
+                args = argsDoc.object();
+            }
+            QString asked = request.questionText.trimmed();
+            if (asked.isEmpty() && !args.isEmpty()) {
+                asked = questionTextFromToolArguments(args);
+            }
+            if (asked.isEmpty() && !request.details.trimmed().isEmpty()
+                && !request.details.trimmed().startsWith(u'{')) {
+                asked = request.details.trimmed();
+            }
+            if (asked.isEmpty() && !request.summary.isEmpty()
+                && request.summary != request.toolName && request.summary != request.originalToolName) {
+                asked = request.summary;
+            }
+            if (!asked.isEmpty()) {
+                m_questionTexts.insert(request.toolCallId, asked);
+                if (auto *toolWidget = m_toolCallWidgets.value(request.toolCallId)) {
+                    toolWidget->setRunningInput(asked);
+                }
+            }
+            if (auto *qCard = m_questionWidgets.value(request.toolCallId); qCard && !qCard->isAnswered()) {
+                QStringList options = request.questionOptions;
+                if (options.isEmpty() && !args.isEmpty()) {
+                    options = questionOptionsFromToolArguments(args);
+                }
+                bool allowFreeform = request.allowFreeform;
+                if (options.isEmpty()) {
+                    allowFreeform = true;
+                } else if (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s)) {
+                    allowFreeform = questionAllowFreeformFromToolArguments(args, request.allowFreeform);
+                }
+                if (!asked.isEmpty() || !options.isEmpty()) {
+                    qCard->setQuestion(asked.isEmpty() ? i18n("The agent is waiting for your answer.") : asked,
+                                       options, allowFreeform);
+                }
+            }
+        } else if (canonical == u"suggest"_s) {
+            const Suggestion updated = suggestionFromRequest(request);
+            if (!updated.text.isEmpty() || !updated.path.isEmpty()) {
+                m_pendingSuggestions.insert(request.toolCallId, updated);
+                if (auto *sCard = m_suggestionWidgets.value(request.toolCallId)) {
+                    if (!updated.text.isEmpty()) {
+                        sCard->setSuggestion(updated.text, updated.path, updated.line);
+                        sCard->setRunning();
+                    }
+                } else if (!updated.text.isEmpty()) {
+                    addSuggestionCard(request.toolCallId, updated, true);
+                }
+            }
+        } else if (canonical == subtaskToolName()) {
+            if (auto *subtask = m_subtaskWidgets.value(request.toolCallId);
+                subtask && subtask->isRunning() && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
+                if (!request.summary.isEmpty() && request.summary != request.toolName
+                    && request.summary != request.originalToolName) {
+                    subtask->appendActivity(request.summary, false);
+                }
             }
         }
 
@@ -1855,11 +1952,21 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
     connect(&m_agent, &AgentLoop::subtaskStarted, this, [this](const QString &taskId, const QString &agentId, const QString &agentName, const QString &modeId, const QString &description) {
         Q_UNUSED(agentId)
-        // The card already exists: it was created on toolStarted, which fires
-        // before subtaskStarted for this tool.
-        if (auto *widget = m_subtaskWidgets.value(taskId)) {
-            widget->startAgent(agentName, modeId, description);
+        // Create the card on demand if it was not already created in toolStarted
+        // (for example, a forked skill launched under the "skill" tool name).
+        SubtaskWidget *widget = m_subtaskWidgets.value(taskId);
+        if (!widget) {
+            widget = new SubtaskWidget(taskId, m_intentDock);
+            connect(widget, &SubtaskWidget::cancelRequested, this, [this](const QString &id) {
+                m_agent.cancelSubtask(id);
+            });
+            wireSubtaskWorktreeActions(widget);
+            m_subtaskWidgets.insert(taskId, widget);
+            m_subtaskOrder.append(widget);
+            m_subtaskAnchors.insert(taskId, lastTranscriptContentWidget());
+            addIntentWidget(widget);
         }
+        widget->startAgent(agentName, modeId, description);
         m_turnStatus->setSubtaskCount(m_agent.runningSubtaskCount());
         updateTeamButton();
         forceScrollToBottom();
@@ -3441,7 +3548,7 @@ void ChatWidget::resizeEvent(QResizeEvent *event)
     updateScrollButtonPosition();
     updateIndicatorsPosition();
     reflowTranscriptMedia();
-    // The docked sub-agent cards are capped to a quarter of the panel, so the
+    // The docked sub-agent cards are capped to a fraction of the panel, so the
     // cap follows the panel.
     applySubtaskHeightBudget();
 }
@@ -3851,9 +3958,14 @@ void ChatWidget::applySubtaskHeightBudget()
         return;
     }
     // The docked card shares a strip with approvals and sits over the input, so
-    // it may not grow like a transcript card: a quarter of the panel is its
-    // whole budget, and its body scrolls inside that instead.
-    m_subtaskDock->setHeightBudget(height() / 4);
+    // it may not grow like a transcript card. Give it a third of the panel (at
+    // least 220px when the panel is tall enough, capped at half the panel) so
+    // both the task blurb and the live activity log stay readable inside it.
+    const int panelHeight = height();
+    const int budget = panelHeight > 0
+        ? qMin(qMax(120, panelHeight / 2), qMax(220, panelHeight / 3))
+        : 0;
+    m_subtaskDock->setHeightBudget(budget);
 }
 
 void ChatWidget::updateIntentDockVisibility()
@@ -6846,9 +6958,20 @@ void ChatWidget::showTeamMenu()
     QAction *rosterHeader = menu.addAction(i18n("Roster"));
     rosterHeader->setEnabled(false);
     for (const AgentProfile &profile : team->agents()) {
-        QAction *action = menu.addAction(QStringLiteral("  %1  ·  %2").arg(profile.name, profile.modeId));
+        QAction *action = menu.addAction(QStringLiteral("  %1 [%2]  ·  %3").arg(profile.name, profile.id, profile.modeId));
         action->setEnabled(false);
         action->setToolTip(profile.description);
+    }
+
+    if (!m_agent.activeToolAccess().allows(subtaskToolName())) {
+        menu.addSeparator();
+        QAction *enableDelegation = menu.addAction(i18n("Switch to Orchestrator mode to enable delegation"));
+        connect(enableDelegation, &QAction::triggered, this, [this] {
+            if (m_settings.planMode) {
+                togglePlanMode();
+            }
+            applyMode(u"orchestrator"_s);
+        });
     }
 
     menu.addSeparator();

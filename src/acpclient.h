@@ -132,6 +132,32 @@ public:
         m_todosSetter = std::move(setter);
     }
 
+    // Host-side tools owned by AgentLoop (sub-agents, web search/fetch, skills,
+    // memory_write, read_tool_result). When `trackedToolCallId` is non-empty,
+    // AcpClient already opened a permission card for the call and will finish it.
+    using HostToolHandler = std::function<void(const QString &toolName,
+                                               const QJsonObject &params,
+                                               const QString &trackedToolCallId,
+                                               std::function<void(bool ok, const QString &output)> done)>;
+    void setHostToolHandler(HostToolHandler handler)
+    {
+        m_hostToolHandler = std::move(handler);
+    }
+
+    // Provides the active AgentTeam roster description when the current mode
+    // permits sub-agent delegation, so ACP agents see the same roster as API
+    // key providers.
+    void setAgentRosterProvider(std::function<QString()> provider)
+    {
+        m_agentRosterProvider = std::move(provider);
+    }
+
+    // Exposes the leading session-notes block for unit tests and inspection.
+    QJsonObject sessionNotesPreview() const
+    {
+        return sessionNotesBlock();
+    }
+
     // Command used to launch the agent. Grok Build also receives --model /
     // --always-approve; other agents get the configured args unchanged.
     static QString resolvedCommand(const Settings &settings);
@@ -383,6 +409,10 @@ private:
     void handleLspReferences(const QJsonValue &id, const QJsonObject &params);
     void handleLspCodeActions(const QJsonValue &id, const QJsonObject &params);
     void handleKateToolMethod(const QString &toolName, const QJsonValue &id, const QJsonObject &params);
+    void handleHostToolMethod(const QString &toolName, const QJsonValue &id, const QJsonObject &params,
+                              const QString &trackedToolCallId = QString());
+    void handleThink(const QJsonValue &id, const QJsonObject &params);
+    void cancelPendingHostRpcs();
     void handleAskUser(const QJsonValue &id, const QJsonObject &params);
     void handleElicitationCreate(const QJsonValue &id, const QJsonObject &params);
     void handleTodoWrite(const QJsonValue &id, const QJsonObject &params);
@@ -588,6 +618,10 @@ private:
     // The shared todo store (native todo_write and _kateai/todo_write).
     std::function<QJsonArray()> m_todosGetter;
     std::function<void(const QJsonArray &)> m_todosSetter;
+    HostToolHandler m_hostToolHandler;
+    std::function<QString()> m_agentRosterProvider;
+    QHash<QString, QJsonValue> m_pendingHostRpcs;
+    std::optional<ToolResult> m_lastParkedToolResult;
 
     // Slash commands the agent advertised via available_commands_update.
     QJsonArray m_availableCommands;

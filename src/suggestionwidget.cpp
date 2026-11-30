@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: 2026 ObiWindu <Obi.windu@proton.me>
+ * SPDX-FileCopyrightText: 2026 ObiWindu <Obi.wandu@proton.me>
  * SPDX-License-Identifier: LGPL-2.1-or-later
  */
 
@@ -9,14 +9,16 @@
 #include "chattheme.h"
 
 #include <KLocalizedString>
-
-#include <QColor>
+#include <QFontMetrics>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPalette>
+#include <QPointer>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QShowEvent>
 #include <QTextBrowser>
+#include <QTextDocument>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QtMath>
@@ -60,6 +62,7 @@ SuggestionWidget::SuggestionWidget(const QString &suggestionId, QWidget *parent)
     // is about the file they are looking at.
     m_anchor = new QLabel(this);
     m_anchor->setTextFormat(Qt::PlainText);
+    m_anchor->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
     m_anchor->setVisible(false);
     header->addWidget(m_anchor);
 
@@ -70,6 +73,7 @@ SuggestionWidget::SuggestionWidget(const QString &suggestionId, QWidget *parent)
 
     m_dismiss = new QPushButton(i18n("Dismiss"), this);
     m_dismiss->setCursor(Qt::PointingHandCursor);
+    m_dismiss->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_dismiss->setFixedHeight(20);
     connect(m_dismiss, &QPushButton::clicked, this, [this] {
         Q_EMIT dismissed(m_suggestionId);
@@ -78,6 +82,7 @@ SuggestionWidget::SuggestionWidget(const QString &suggestionId, QWidget *parent)
 
     m_accept = new QPushButton(i18n("Accept"), this);
     m_accept->setCursor(Qt::PointingHandCursor);
+    m_accept->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
     m_accept->setFixedHeight(20);
     connect(m_accept, &QPushButton::clicked, this, [this] {
         m_decided = true;
@@ -88,11 +93,16 @@ SuggestionWidget::SuggestionWidget(const QString &suggestionId, QWidget *parent)
     root->addLayout(header);
 
     // The suggestion itself, rendered as markdown so a snippet inside it gets
-    // the same highlighting it would have in the editor.
+    // the same highlighting it would have in the editor. Scrollbars stay off
+    // and the widget sizes vertically to fit its content.
     m_body = new QTextBrowser(this);
     m_body->setOpenExternalLinks(false);
     connect(m_body, &QTextBrowser::anchorClicked, this, [](const QUrl &url) { openSafeExternalUrl(url); });
     m_body->setFrameShape(QFrame::NoFrame);
+    m_body->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_body->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_body->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    m_body->document()->setDocumentMargin(2);
     m_body->setMinimumHeight(0);
     m_body->setVisible(false);
     root->addWidget(m_body);
@@ -162,9 +172,12 @@ void SuggestionWidget::updateHeader()
     // The anchor stays visible while the tool runs: it names the file the
     // advice is about, which is exactly what the user needs before deciding.
     if (!m_path.isEmpty()) {
-        m_anchor->setText(m_line > 0 ? u"%1:%2"_s.arg(m_path).arg(m_line) : m_path);
+        const QString anchorText = m_line > 0 ? u"%1:%2"_s.arg(m_path).arg(m_line) : m_path;
+        m_anchor->setText(anchorText);
+        m_anchor->setToolTip(anchorText);
         m_anchor->setVisible(true);
     } else {
+        m_anchor->setToolTip(QString());
         m_anchor->setVisible(false);
     }
     if (m_running) {
@@ -179,10 +192,13 @@ void SuggestionWidget::renderBody()
     if (!m_body) {
         return;
     }
+    m_body->document()->setDefaultFont(m_body->font());
+    m_body->document()->setDocumentMargin(2);
     setMarkdownContent(m_body, closeMarkdown(m_text), ChatTheme::messageCss());
     QPalette palette = m_body->palette();
     palette.setColor(QPalette::Base, Qt::transparent);
     palette.setColor(QPalette::Text, QColor(ChatTheme::textPrimary()));
+    palette.setColor(QPalette::WindowText, QColor(ChatTheme::textPrimary()));
     m_body->setPalette(palette);
     m_body->viewport()->setAutoFillBackground(false);
 }
@@ -190,9 +206,32 @@ void SuggestionWidget::renderBody()
 void SuggestionWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
-    QTimer::singleShot(0, this, [this] {
-        reflowNow();
-    });
+    if (!m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SuggestionWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
+}
+
+void SuggestionWidget::showEvent(QShowEvent *event)
+{
+    QWidget::showEvent(event);
+    reflowNow();
+    if (!m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SuggestionWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
 }
 
 void SuggestionWidget::applyStyle()
@@ -248,19 +287,40 @@ void SuggestionWidget::applyStyle()
 
 void SuggestionWidget::reflowNow()
 {
-    if (!m_body || !m_body->isVisible()) {
+    if (!m_body || m_body->isHidden()) {
         return;
     }
-    const int width = m_body->viewport()->width();
-    if (width <= 1) {
-        return;
+    int viewportWidth = m_body->viewport()->width();
+    bool usedFallback = false;
+    if (viewportWidth <= 1) {
+        usedFallback = true;
+        int cardWidth = width();
+        if (cardWidth <= 20 && parentWidget()) {
+            cardWidth = parentWidget()->width();
+        }
+        if (cardWidth <= 20) {
+            cardWidth = 320;
+        }
+        const QMargins margins = layout() ? layout()->contentsMargins() : QMargins(8, 6, 8, 6);
+        viewportWidth = qMax(120, cardWidth - margins.left() - margins.right() - 4);
     }
     m_body->setMinimumHeight(0);
     m_body->setMaximumHeight(QWIDGETSIZE_MAX);
-    m_body->document()->setTextWidth(width);
-    const int height = qCeil(m_body->document()->size().height());
-    m_body->setFixedHeight(qMax(1, height + 2));
+    m_body->document()->setTextWidth(viewportWidth);
+    const int docHeight = qCeil(m_body->document()->size().height());
+    const int minLineHeight = m_body->fontMetrics().lineSpacing() + 8;
+    m_body->setFixedHeight(qMax(minLineHeight, docHeight + 6));
     updateGeometry();
+    if (usedFallback && !m_reflowScheduled) {
+        m_reflowScheduled = true;
+        QTimer::singleShot(0, this, [weak = QPointer<SuggestionWidget>(this)] {
+            if (!weak) {
+                return;
+            }
+            weak->m_reflowScheduled = false;
+            weak->reflowNow();
+        });
+    }
 }
 
 } // namespace KateAi
