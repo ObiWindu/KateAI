@@ -108,6 +108,10 @@ public:
 
     void complete(const QList<ChatMessage> &messages);
     void fetchModels(Provider provider);
+    // Probes provider-specific metadata endpoints (e.g. Ollama /api/show,
+    // LM Studio /api/v0/models, xAI /language-models, or a missing catalogue)
+    // to learn the model's live context window and thinking effort capabilities.
+    void fetchModelMetadata(Provider provider, const QString &model);
     void abort();
     void reset();
     static QJsonArray messagesToJson(const QList<ChatMessage> &messages);
@@ -122,6 +126,14 @@ public:
     // explicit cached-content resources.
     static bool usesGeminiNativeTransport(const Settings &settings);
     static QString geminiNativeBaseUrl(const Settings &settings);
+    static bool isLocalLoopbackUrl(const QString &url);
+    // Parses a model catalogue JSON body across OpenAI, OpenRouter, Kilo,
+    // OpenCode, Anthropic, Gemini native, xAI, vLLM, LM Studio, and Ollama
+    // shapes, registering any rich metadata in ModelProfiles.
+    static bool ingestModelListPayload(Provider provider, const QByteArray &body,
+                                       QStringList *modelsOut,
+                                       bool *metadataRegisteredOut = nullptr,
+                                       QString *errorOut = nullptr);
 
     // Retry control
     void retryLastRequest();  // Manual retry from UI
@@ -137,6 +149,9 @@ Q_SIGNALS:
     void failed(const QString &error);
     void modelsReceived(Provider provider, const QStringList &models);
     void modelsFailed(Provider provider, const QString &error);
+    // Emitted whenever live model metadata (context window, output limits,
+    // pricing, or reasoning efforts) has been learned for a provider.
+    void modelMetadataUpdated(Provider provider);
     // Token usage the provider reported for the request that just streamed.
     // Emitted at most once per request when the transport exposes it.
     void usageReceived(int inputTokens, int outputTokens, int cachedInputTokens,
@@ -160,6 +175,8 @@ private:
     bool applySseChunk(const CompletionChunk &chunk);
     void handleFinished();
     void handleModelsFinished(QNetworkReply *reply, Provider provider);
+    void fetchGrokLanguageModels(const Settings &providerSettings, const QString &key);
+    void fetchLocalServerMetadata(const Settings &providerSettings, const QString &model);
     // Detaches the watchdog timer owned by `reply`. Must run before the reply is
     // deleted, because the timer lambda holds a pointer to it.
     void stopTimerFor(QNetworkReply *reply);

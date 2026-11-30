@@ -455,11 +455,26 @@ static int slotForIndexLessDelta(const QHash<int, ToolCall> &acc, const QJsonObj
 void LlmClient::applyAuthHeaders(QNetworkRequest &request, ApiFormat format, const QString &key)
 {
     if (format == ApiFormat::AnthropicCompatible) {
-        request.setRawHeader("x-api-key", key.toUtf8());
+        if (!key.isEmpty()) {
+            request.setRawHeader("x-api-key", key.toUtf8());
+        }
         request.setRawHeader("anthropic-version", "2023-06-01");
         return;
     }
-    request.setRawHeader("Authorization", QString(u"Bearer "_s + key).toUtf8());
+    if (!key.isEmpty()) {
+        request.setRawHeader("Authorization", QString(u"Bearer "_s + key).toUtf8());
+    }
+}
+
+bool LlmClient::isLocalLoopbackUrl(const QString &urlText)
+{
+    const QUrl url(urlText.trimmed());
+    if (!url.isValid()) {
+        return false;
+    }
+    const QString host = url.host().trimmed().toLower();
+    return host == u"localhost"_s || host == u"127.0.0.1"_s
+        || host == u"::1"_s || host == u"[::1]"_s;
 }
 
 bool LlmClient::usesGeminiNativeTransport(const Settings &settings)
@@ -955,7 +970,9 @@ void LlmClient::doComplete(const QList<ChatMessage> &messages)
     resetCompletionState();
 
     const QString key = apiKeyFor(m_settings).trimmed();
-    if (key.isEmpty()) {
+    const bool allowKeylessLocal = m_settings.provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(m_settings));
+    if (key.isEmpty() && !allowKeylessLocal) {
         Q_EMIT failed(u"No API key configured for %1."_s.arg(providerLabel(m_settings.provider)));
         clearStoredRequest();
         return;
@@ -1811,7 +1828,9 @@ void LlmClient::fetchModels(Provider provider)
     Settings providerSettings = m_settings;
     providerSettings.provider = provider;
     const QString key = apiKeyFor(providerSettings).trimmed();
-    if (key.isEmpty()) {
+    const bool allowKeylessLocal = provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings));
+    if (key.isEmpty() && !allowKeylessLocal) {
         Q_EMIT modelsFailed(provider, u"No API key configured."_s);
         return;
     }
@@ -1967,6 +1986,274 @@ void LlmClient::emitCompletedOnce()
     Q_EMIT finished(m_text, m_completedTools);
 }
 
+bool LlmClient::ingestModelListPayload(Provider provider, const QByteArray &body,
+                                       QStringList *modelsOut,
+                                       bool *metadataRegisteredOut,
+                                       QString *errorOut)
+{
+    if (metadataRegisteredOut) {
+        *metadataRegisteredOut = false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorOut) {
+            *errorOut = u"The response was not valid JSON."_s;
+        }
+        return false;
+    }
+
+    const QJsonObject root = document.object();
+    const QJsonValue apiError = root.value(u"error"_s);
+    if (!apiError.isUndefined() && !apiError.isNull()) {
+        if (errorOut) {
+            const QString message = apiError.isObject()
+                ? apiError.toObject().value(u"message"_s).toString()
+                : apiError.toString();
+            *errorOut = message.isEmpty() ? u"The provider rejected the API key."_s : message;
+        }
+        return false;
+    }
+
+    QStringList models;
+    QJsonArray entries = root.value(u"data"_s).toArray();
+    const bool fromData = !entries.isEmpty();
+    if (!fromData) {
+        entries = root.value(u"models"_s).toArray();
+    }
+
+    for (const QJsonValue &value : entries) {
+        const QJsonObject obj = value.toObject();
+        // Gemini native lists embedding/aqa/imagen models alongside chat models;
+        // exclude non-generateContent models when methods are advertised.
+        if (obj.contains(u"supportedGenerationMethods"_s)) {
+            const QJsonArray methods = obj.value(u"supportedGenerationMethods"_s).toArray();
+            if (!methods.isEmpty()) {
+                bool supportsChat = false;
+                for (const QJsonValue &m : methods) {
+                    if (m.toString() == u"generateContent"_s) {
+                        supportsChat = true;
+                        break;
+                    }
+                }
+                if (!supportsChat) {
+                    continue;
+                }
+            }
+        }
+        QString id = obj.value(u"id"_s).toString().trimmed();
+        if (id.isEmpty()) {
+            id = obj.value(u"name"_s).toString().trimmed();
+            if (id.startsWith(u"models/"_s)) {
+                id = id.mid(7);
+            }
+        }
+        if (id.isEmpty()) {
+            id = obj.value(u"model"_s).toString().trimmed();
+        }
+        if (!id.isEmpty() && !models.contains(id)) {
+            models.append(id);
+        }
+    }
+
+    // Any catalogue entry carrying limits, pricing, or capabilities teaches the
+    // resolver the live context window, output limit, pricing and thinking
+    // effort levels. A plain {"id": ...} list carries none of that and must not
+    // turn unknown models into "known" fallbacks.
+    bool hasMetadata = false;
+    for (const QJsonValue &value : entries) {
+        if (ModelProfiles::hasCatalogMetadata(value.toObject())) {
+            hasMetadata = true;
+            break;
+        }
+    }
+    if (hasMetadata) {
+        ModelProfiles::registerModels(provider, entries);
+        if (metadataRegisteredOut) {
+            *metadataRegisteredOut = true;
+        }
+    }
+
+    models.sort(Qt::CaseInsensitive);
+    if (modelsOut) {
+        *modelsOut = models;
+    }
+    return true;
+}
+
+void LlmClient::fetchModelMetadata(Provider provider, const QString &model)
+{
+    Settings providerSettings = m_settings;
+    providerSettings.provider = provider;
+    const QString key = apiKeyFor(providerSettings).trimmed();
+    const bool allowKeylessLocal = provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings));
+
+    if (provider == Provider::Grok) {
+        if (!key.isEmpty() && !ModelProfiles::hasRegisteredModels(Provider::Grok)) {
+            fetchGrokLanguageModels(providerSettings, key);
+        }
+        return;
+    }
+
+    if (provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings))) {
+        fetchLocalServerMetadata(providerSettings, model);
+        return;
+    }
+
+    if (providerSupportsModelListing(provider)
+        && !ModelProfiles::hasRegisteredModels(provider)
+        && (!key.isEmpty() || allowKeylessLocal)) {
+        fetchModels(provider);
+    }
+}
+
+void LlmClient::fetchGrokLanguageModels(const Settings &providerSettings, const QString &key)
+{
+    if (key.isEmpty()) {
+        return;
+    }
+    const QString url = joinApiEndpoint(providerBaseUrl(providerSettings), u"/language-models"_s);
+    QNetworkRequest request{QUrl(url)};
+    applyAuthHeaders(request, ApiFormat::OpenAICompatible, key);
+    request.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+    request.setTransferTimeout(kRequestIdleTimeoutMs);
+
+    QNetworkReply *reply = ensureNam()->get(request);
+    reply->setParent(this);
+    m_modelReplies.append(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        m_modelReplies.removeAll(reply);
+        constexpr qint64 kMaxMetaBytes = 4 * 1024 * 1024;
+        const bool ok = reply->error() == QNetworkReply::NoError
+            && replyBodyWithinLimit(reply, kMaxMetaBytes);
+        const QByteArray body = ok ? reply->readAll() : QByteArray();
+        reply->deleteLater();
+        if (!ok || body.isEmpty()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(body);
+        if (!doc.isObject()) {
+            return;
+        }
+        QJsonArray entries = doc.object().value(u"models"_s).toArray();
+        if (entries.isEmpty()) {
+            entries = doc.object().value(u"data"_s).toArray();
+        }
+        bool updated = false;
+        for (const QJsonValue &v : entries) {
+            const QJsonObject obj = v.toObject();
+            if (ModelProfiles::hasCatalogMetadata(obj)) {
+                updated = ModelProfiles::mergeModel(Provider::Grok, obj) || updated;
+            }
+        }
+        if (updated) {
+            Q_EMIT modelMetadataUpdated(Provider::Grok);
+        }
+    });
+}
+
+void LlmClient::fetchLocalServerMetadata(const Settings &providerSettings, const QString &model)
+{
+    const QUrl baseUrl(providerBaseUrl(providerSettings));
+    if (!baseUrl.isValid() || baseUrl.host().isEmpty()) {
+        return;
+    }
+    QUrl origin;
+    origin.setScheme(baseUrl.scheme());
+    origin.setHost(baseUrl.host());
+    if (baseUrl.port() > 0) {
+        origin.setPort(baseUrl.port());
+    }
+    const QString key = apiKeyFor(providerSettings).trimmed();
+
+    // 1. Ollama /api/show returns exact context_length (in model_info) and
+    // capabilities (["completion", "tools", "thinking"]) for the active model.
+    const QString trimmedModel = model.trimmed();
+    if (!trimmedModel.isEmpty()) {
+        QUrl showUrl = origin;
+        showUrl.setPath(u"/api/show"_s);
+        QNetworkRequest showReq{showUrl};
+        showReq.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+        showReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+        showReq.setTransferTimeout(15000);
+        if (!key.isEmpty()) {
+            applyAuthHeaders(showReq, ApiFormat::OpenAICompatible, key);
+        }
+        const QByteArray payload = QJsonDocument(QJsonObject{{u"name"_s, trimmedModel}})
+            .toJson(QJsonDocument::Compact);
+        QNetworkReply *showReply = ensureNam()->post(showReq, payload);
+        showReply->setParent(this);
+        m_modelReplies.append(showReply);
+        connect(showReply, &QNetworkReply::finished, this, [this, showReply, trimmedModel]() {
+            m_modelReplies.removeAll(showReply);
+            constexpr qint64 kMaxShowBytes = 2 * 1024 * 1024;
+            const bool ok = showReply->error() == QNetworkReply::NoError
+                && replyBodyWithinLimit(showReply, kMaxShowBytes);
+            const QByteArray body = ok ? showReply->readAll() : QByteArray();
+            showReply->deleteLater();
+            if (!ok || body.isEmpty()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(body);
+            if (!doc.isObject()) {
+                return;
+            }
+            QJsonObject entry = doc.object();
+            if (!ModelProfiles::hasCatalogMetadata(entry)) {
+                return;
+            }
+            entry.insert(u"id"_s, trimmedModel);
+            if (ModelProfiles::mergeModel(Provider::OpenAICompatible, entry)) {
+                Q_EMIT modelMetadataUpdated(Provider::OpenAICompatible);
+            }
+        });
+    }
+
+    // 2. LM Studio /api/v0/models returns max_context_length and
+    // loaded_context_length for every served model.
+    if (!ModelProfiles::hasRegisteredModels(Provider::OpenAICompatible)) {
+        QUrl lmsUrl = origin;
+        lmsUrl.setPath(u"/api/v0/models"_s);
+        QNetworkRequest lmsReq{lmsUrl};
+        lmsReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+        lmsReq.setTransferTimeout(15000);
+        if (!key.isEmpty()) {
+            applyAuthHeaders(lmsReq, ApiFormat::OpenAICompatible, key);
+        }
+        QNetworkReply *lmsReply = ensureNam()->get(lmsReq);
+        lmsReply->setParent(this);
+        m_modelReplies.append(lmsReply);
+        connect(lmsReply, &QNetworkReply::finished, this, [this, lmsReply]() {
+            m_modelReplies.removeAll(lmsReply);
+            constexpr qint64 kMaxMetaBytes = 4 * 1024 * 1024;
+            const bool ok = lmsReply->error() == QNetworkReply::NoError
+                && replyBodyWithinLimit(lmsReply, kMaxMetaBytes);
+            const QByteArray body = ok ? lmsReply->readAll() : QByteArray();
+            lmsReply->deleteLater();
+            if (!ok || body.isEmpty()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(body);
+            if (!doc.isObject()) {
+                return;
+            }
+            const QJsonArray entries = doc.object().value(u"data"_s).toArray();
+            bool updated = false;
+            for (const QJsonValue &v : entries) {
+                const QJsonObject obj = v.toObject();
+                if (ModelProfiles::hasCatalogMetadata(obj)) {
+                    updated = ModelProfiles::mergeModel(Provider::OpenAICompatible, obj) || updated;
+                }
+            }
+            if (updated) {
+                Q_EMIT modelMetadataUpdated(Provider::OpenAICompatible);
+            }
+        });
+    }
+}
+
 void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -1983,99 +2270,42 @@ void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)
     const QByteArray body = reply->readAll();
     reply->deleteLater();
 
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
-    if (!ok || parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        const QString detail = !ok ? networkError : u"The response was not valid JSON."_s;
-        Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(detail));
-        return;
-    }
-
-    const QJsonObject root = document.object();
-    const QJsonValue apiError = root.value(u"error"_s);
-    if (!apiError.isUndefined() && !apiError.isNull()) {
-        const QString message = apiError.isObject() ? apiError.toObject().value(u"message"_s).toString() : apiError.toString();
-        Q_EMIT modelsFailed(provider, message.isEmpty() ? u"The provider rejected the API key."_s : message);
+    if (!ok) {
+        Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(networkError));
         return;
     }
 
     QStringList models;
-    
-    // Determine API format for parsing models response
-    ApiFormat apiFormat = ApiFormat::OpenAICompatible;
-    if (provider == Provider::Acp) {
-        apiFormat = m_settings.apiFormat;
-    } else if (provider == Provider::ClaudeCompatible) {
-        apiFormat = ApiFormat::AnthropicCompatible;
+    bool metadataRegistered = false;
+    QString parseError;
+    if (!ingestModelListPayload(provider, body, &models, &metadataRegistered, &parseError)) {
+        const QString detail = parseError.isEmpty() ? u"The response was not valid JSON."_s : parseError;
+        if (detail == u"The response was not valid JSON."_s) {
+            Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(detail));
+        } else {
+            Q_EMIT modelsFailed(provider, detail);
+        }
+        return;
     }
 
-    switch (apiFormat) {
-    case ApiFormat::AnthropicCompatible:
-        // Anthropic returns models in a different format
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    case ApiFormat::AcpNative:
-        // ACP Native format - similar to OpenAI
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    case ApiFormat::OpenAICompatible:
-    default:
-        // OpenAI format
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    }
-
-    // Gemini's native catalogue uses {"models":[{"name":"models/gemini-…"}]}
-    // instead of the OpenAI {"data":[…]} envelope.
-    if (models.isEmpty()) {
-        for (const QJsonValue &value : root.value(u"models"_s).toArray()) {
-            QString id = value.toObject().value(u"name"_s).toString().trimmed();
-            if (id.startsWith(u"models/"_s)) {
-                id = id.mid(7);
-            }
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-    }
-
-    // A catalogue that carries models.dev metadata (OpenCode Console does)
-    // teaches the resolver the real window, prices, cache support and thinking
-    // levels. A plain OpenAI-style {"id": ...} list carries none of that and
-    // must not turn unknown models into "known" fallbacks.
-    const QJsonArray entries = root.value(u"data"_s).toArray();
-    bool hasMetadata = false;
-    for (const QJsonValue &value : entries) {
-        const QJsonObject entry = value.toObject();
-        if (entry.contains(u"limit"_s) || entry.contains(u"cost"_s)
-            || entry.contains(u"capabilities"_s) || entry.contains(u"family"_s)) {
-            hasMetadata = true;
-            break;
-        }
-    }
-    if (hasMetadata) {
-        ModelProfiles::registerModels(provider, entries);
-    }
-
-    models.sort(Qt::CaseInsensitive);
     if (models.isEmpty()) {
         Q_EMIT modelsFailed(provider, u"The provider did not return any available models."_s);
         return;
+    }
+    if (metadataRegistered) {
+        Q_EMIT modelMetadataUpdated(provider);
+    } else {
+        // Providers whose /models endpoint only returns ids (xAI /v1/models,
+        // Ollama /v1/models, LM Studio /v1/models) expose richer metadata on a
+        // companion endpoint. Probe it asynchronously without delaying the list.
+        Settings providerSettings = m_settings;
+        providerSettings.provider = provider;
+        if (provider == Provider::Grok) {
+            fetchGrokLanguageModels(providerSettings, apiKeyFor(providerSettings).trimmed());
+        } else if (provider == Provider::OpenAICompatible
+                   && isLocalLoopbackUrl(providerBaseUrl(providerSettings))) {
+            fetchLocalServerMetadata(providerSettings, modelFor(providerSettings));
+        }
     }
     Q_EMIT modelsReceived(provider, models);
 }
