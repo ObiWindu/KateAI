@@ -1585,6 +1585,7 @@ ChatWidget::ChatWidget(QWidget *parent)
                 }
             }
             if (auto *qCard = m_questionWidgets.value(request.toolCallId); qCard && !qCard->isAnswered()) {
+                const bool hadExplicitOptions = !request.questionOptions.isEmpty();
                 QStringList options = request.questionOptions;
                 if (options.isEmpty() && !args.isEmpty()) {
                     options = questionOptionsFromToolArguments(args);
@@ -1592,7 +1593,8 @@ ChatWidget::ChatWidget(QWidget *parent)
                 bool allowFreeform = request.allowFreeform;
                 if (options.isEmpty()) {
                     allowFreeform = true;
-                } else if (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s)) {
+                } else if (!hadExplicitOptions
+                           && (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s))) {
                     allowFreeform = questionAllowFreeformFromToolArguments(args, request.allowFreeform);
                 }
                 if (!asked.isEmpty() || !options.isEmpty()) {
@@ -6714,10 +6716,6 @@ void ChatWidget::clearSuggestionCards()
 
 void ChatWidget::showQuestionCard(const PermissionRequest &request)
 {
-    if (m_questionWidgets.contains(request.toolCallId)) {
-        return;
-    }
-    auto *card = new QuestionWidget(request.toolCallId, m_intentDock);
     QJsonObject args;
     const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
     if (argsDoc.isObject()) {
@@ -6740,6 +6738,7 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request)
     if (questionText.isEmpty()) {
         questionText = i18n("The agent is waiting for your answer.");
     }
+    const bool hadExplicitOptions = !request.questionOptions.isEmpty();
     QStringList options = request.questionOptions;
     if (options.isEmpty() && !args.isEmpty()) {
         options = questionOptionsFromToolArguments(args);
@@ -6748,9 +6747,25 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request)
     if (options.isEmpty()) {
         // A card with neither chips nor a text box cannot be answered.
         allowFreeform = true;
-    } else if (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s)) {
+    } else if (!hadExplicitOptions
+               && (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s))) {
         allowFreeform = questionAllowFreeformFromToolArguments(args, request.allowFreeform);
     }
+
+    if (auto *existing = m_questionWidgets.value(request.toolCallId)) {
+        if (!existing->isAnswered()) {
+            existing->setQuestion(questionText, options, allowFreeform);
+            existing->show();
+            updateIntentDockVisibility();
+            m_turnStatus->setActivity(i18n("Waiting for your answer"));
+            setWorkingIndicator(false);
+            scrollToBottom();
+            return;
+        }
+        m_questionWidgets.remove(request.toolCallId);
+    }
+
+    auto *card = new QuestionWidget(request.toolCallId, m_intentDock);
     card->setQuestion(questionText, options, allowFreeform);
     connect(card, &QuestionWidget::answered, this, [this, card](const QString &questionCallId, const QString &answer) {
         // The agent resumes from the answer: the tool result *is* the user's

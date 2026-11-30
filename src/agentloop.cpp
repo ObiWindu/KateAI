@@ -8777,7 +8777,23 @@ void AgentLoop::answerQuestion(const QString &answer)
     // words as the next prompt instead: the agent sees them as the user's
     // reply after its current turn, which is the only ACP channel available.
     if (!m_acpToolQuestionId.isEmpty()) {
+        const QString toolId = m_acpToolQuestionId;
         m_acpToolQuestionId.clear();
+        // If a standard permission check for this same question tool is also
+        // parked in m_acp, unblock it so the ACP turn can finish and receive
+        // the user's follow-up answer instead of deadlocking.
+        if (m_acp.hasPendingPermission()
+            && m_state == State::WaitingForPermission
+            && (m_waitingRequest.toolCallId == toolId || isQuestionTool(m_waitingRequest.toolName))) {
+            const PermissionDecision decision = answer.trimmed().isEmpty()
+                ? PermissionDecision::Deny
+                : PermissionDecision::AllowOnce;
+            const QString permCallId = m_waitingRequest.toolCallId;
+            m_waitingCall = {};
+            m_waitingRequest = {};
+            m_state = State::WaitingForModel;
+            m_acp.resolvePermission(decision, permCallId);
+        }
         if (answer.trimmed().isEmpty()) {
             return;
         }
