@@ -370,6 +370,39 @@ private Q_SLOTS:
         const QStringList models = acpAgentAvailableModels(settings, u"opencode-v2"_s);
         QCOMPARE(models, (QStringList{u"opencode/free"_s, u"opencode-go/paid"_s}));
     }
+
+    void localLoopbackOpenAiCompatibleIsSelectableWithoutApiKey()
+    {
+        QVERIFY(isLocalLoopbackUrl(u"http://localhost:11434/v1"_s));
+        QVERIFY(isLocalLoopbackUrl(u"http://127.0.0.1:1234/v1"_s));
+        QVERIFY(isLocalLoopbackUrl(u"http://[::1]:8000/v1"_s));
+        QVERIFY(!isLocalLoopbackUrl(u"https://api.openai.com/v1"_s));
+        QVERIFY(!isLocalLoopbackUrl(QString()));
+
+        // Default settings keep OpenAICompatible hidden until selected or given a model/key.
+        Settings defaults;
+        QVERIFY(!providerIsSelectable(defaults, Provider::OpenAICompatible));
+
+        // Selecting OpenAICompatible with a local loopback URL makes it selectable keyless.
+        Settings activeLocal;
+        activeLocal.provider = Provider::OpenAICompatible;
+        activeLocal.openaiCompatibleUrl = u"http://localhost:11434/v1"_s;
+        QVERIFY(providerIsSelectable(activeLocal, Provider::OpenAICompatible));
+
+        // Configuring a model on a local loopback server also keeps it selectable.
+        Settings configuredLocal;
+        configuredLocal.provider = Provider::Acp;
+        configuredLocal.openaiCompatibleUrl = u"http://127.0.0.1:1234/v1"_s;
+        configuredLocal.openaiCompatibleModel = u"qwen3:32b"_s;
+        QVERIFY(providerIsSelectable(configuredLocal, Provider::OpenAICompatible));
+
+        // A remote OpenAI-compatible server without an API key is not selectable.
+        Settings remoteKeyless;
+        remoteKeyless.provider = Provider::OpenAICompatible;
+        remoteKeyless.openaiCompatibleUrl = u"https://api.example.com/v1"_s;
+        remoteKeyless.openaiCompatibleModel = u"custom-model"_s;
+        QVERIFY(!providerIsSelectable(remoteKeyless, Provider::OpenAICompatible));
+    }
 };
 
 QTEST_GUILESS_MAIN(TestProviders)

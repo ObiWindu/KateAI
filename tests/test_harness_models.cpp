@@ -267,6 +267,44 @@ private Q_SLOTS:
         QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::DeepSeek, u"deepseek-chat"_s, u"none"_s), u"off"_s);
         QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::ClaudeCompatible, u"claude-opus-4-6"_s, u"xhigh"_s), u"max"_s);
     }
+
+    void dynamicSchemasAcceptTextTypesAndExtendedContextKeys()
+    {
+        QJsonArray entries;
+        entries.append(QJsonObject{
+            {u"id"_s, u"gateway/text-model"_s},
+            {u"type"_s, u"text"_s},
+            {u"max_context_tokens"_s, 131072}
+        });
+        entries.append(QJsonObject{
+            {u"id"_s, u"gateway/nested-limits"_s},
+            {u"type"_s, u"completion"_s},
+            {u"limits"_s, QJsonObject{{u"context"_s, 262144}}}
+        });
+        entries.append(QJsonObject{
+            {u"id"_s, u"gateway/embed-only"_s},
+            {u"type"_s, u"embedding"_s},
+            {u"context_length"_s, 8192}
+        });
+
+        QVERIFY(ModelProfiles::hasCatalogMetadata(entries.at(0).toObject()));
+        QVERIFY(ModelProfiles::hasCatalogMetadata(entries.at(1).toObject()));
+
+        ModelProfiles::registerModels(Provider::OpenRouter, entries);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"gateway/text-model"_s), 131072);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"gateway/nested-limits"_s), 262144);
+        // Embedding model must not be registered as a chat profile.
+        QVERIFY(!ModelProfiles::resolve(Provider::OpenRouter, u"gateway/embed-only"_s).known);
+        ModelProfiles::clearRegisteredModels(Provider::OpenRouter);
+
+        // Modern high-context families resolve without falling back to 32768.
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"meta-llama/llama-3.3-70b-instruct"_s), 128000);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"google/gemma-3-27b-it"_s), 128000);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenCode, u"minimax-m2.5"_s), 200000);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenAICompatible, u"command-a-03-2025"_s), 256000);
+        // Generic/older local models remain on the conservative 32k fallback.
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenAICompatible, u"llama-2-7b"_s), 32768);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestHarnessModels)

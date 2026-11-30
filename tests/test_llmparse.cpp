@@ -3,10 +3,15 @@
 #include "modes.h"
 #include "types.h"
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QTest>
+#include <QTimer>
+#include <cstring>
 
 using namespace Qt::Literals::StringLiterals;
 using namespace KateAi;
@@ -957,6 +962,140 @@ private Q_SLOTS:
         QVERIFY(!LlmClient::isLocalLoopbackUrl(u"https://api.openai.com/v1"_s));
 
         ModelProfiles::clearRegisteredModels(Provider::OpenRouter);
+    }
+
+    void modelFetchesSurviveAbortAndAvoidRedundantMetadataRefetches()
+    {
+        class MockReply : public QNetworkReply
+        {
+        public:
+            MockReply(const QNetworkRequest &req, const QByteArray &body, QObject *parent = nullptr)
+                : QNetworkReply(parent)
+                , m_body(body)
+            {
+                setRequest(req);
+                setUrl(req.url());
+                setOperation(QNetworkAccessManager::GetOperation);
+                setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+                setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+                setOpenMode(QIODevice::ReadOnly);
+                QTimer::singleShot(0, this, [this]() {
+                    if (m_aborted) {
+                        return;
+                    }
+                    setFinished(true);
+                    Q_EMIT readyRead();
+                    Q_EMIT finished();
+                });
+            }
+
+            void abort() override
+            {
+                m_aborted = true;
+            }
+
+            qint64 bytesAvailable() const override
+            {
+                return m_body.size() - m_offset + QIODevice::bytesAvailable();
+            }
+
+        protected:
+            qint64 readData(char *data, qint64 maxSize) override
+            {
+                if (m_offset >= m_body.size()) {
+                    return -1;
+                }
+                const qint64 n = qMin<qint64>(maxSize, m_body.size() - m_offset);
+                std::memcpy(data, m_body.constData() + m_offset, static_cast<size_t>(n));
+                m_offset += n;
+                return n;
+            }
+
+        private:
+            QByteArray m_body;
+            qint64 m_offset = 0;
+            bool m_aborted = false;
+        };
+
+        class MockNam : public QNetworkAccessManager
+        {
+        public:
+            QHash<QString, QByteArray> responses;
+            QStringList requestedUrls;
+
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &request,
+                                         QIODevice *outgoingData = nullptr) override
+            {
+                Q_UNUSED(op)
+                Q_UNUSED(outgoingData)
+                const QString url = request.url().toString();
+                requestedUrls.append(url);
+                return new MockReply(request, responses.value(url), this);
+            }
+        };
+
+        MockNam nam;
+        nam.responses.insert(
+            u"https://openrouter.ai/api/v1/models"_s,
+            R"({"data":[{"id":"acme/big-context","context_length":262144}]})");
+        nam.responses.insert(
+            u"https://api.openai.com/v1/models"_s,
+            R"({"data":[{"id":"gpt-5"},{"id":"gpt-4.1"}]})");
+
+        LlmClient client;
+        client.setNetworkManager(&nam);
+        Settings s;
+        s.openrouterApiKey = u"sk-or-test"_s;
+        s.openaiApiKey = u"sk-openai-test"_s;
+        client.setSettings(s);
+
+        QHash<Provider, QStringList> received;
+        int metaUpdates = 0;
+        QObject::connect(&client, &LlmClient::modelsReceived, &client,
+                         [&received](Provider provider, const QStringList &models) {
+                             received.insert(provider, models);
+                         });
+        QObject::connect(&client, &LlmClient::modelMetadataUpdated, &client,
+                         [&metaUpdates](Provider) {
+                             ++metaUpdates;
+                         });
+
+        // Simulate startup: fetchModels() runs, then restoreSession() calls abort()
+        // synchronously before the event loop ticks. Model fetches must survive!
+        client.fetchModels(Provider::OpenRouter);
+        client.fetchModels(Provider::OpenAI);
+        QVERIFY(client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(client.isFetchingModels(Provider::OpenAI));
+
+        client.abort();
+        QVERIFY(client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(client.isFetchingModels(Provider::OpenAI));
+
+        QTRY_COMPARE(received.size(), 2);
+        QVERIFY(!client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(!client.isFetchingModels(Provider::OpenAI));
+        QCOMPARE(received.value(Provider::OpenRouter), (QStringList{u"acme/big-context"_s}));
+        QCOMPARE(received.value(Provider::OpenAI), (QStringList{u"gpt-4.1"_s, u"gpt-5"_s}));
+        QCOMPARE(metaUpdates, 1);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"acme/big-context"_s), 262144);
+
+        // Plain-ID providers (OpenAI) already fetched their catalogue; selecting a
+        // model and calling fetchModelMetadata() must NOT re-request /models.
+        const int callsBefore = nam.requestedUrls.size();
+        client.fetchModelMetadata(Provider::OpenAI, u"gpt-5"_s);
+        QCoreApplication::processEvents();
+        QCOMPARE(nam.requestedUrls.size(), callsBefore);
+
+        // Changing the OpenAI key invalidates the fetched flag so metadata/catalogue
+        // can be re-fetched for the new credentials.
+        s.openaiApiKey = u"sk-openai-new"_s;
+        client.setSettings(s);
+        client.fetchModelMetadata(Provider::OpenAI, u"gpt-5"_s);
+        QTRY_COMPARE(nam.requestedUrls.size(), callsBefore + 1);
+
+        ModelProfiles::clearRegisteredModels(Provider::OpenRouter);
+        ModelProfiles::clearRegisteredModels(Provider::OpenAI);
     }
 };
 
