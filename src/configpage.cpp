@@ -500,6 +500,40 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     connect(m_deepseekUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_openaiCompatibleUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_claudeCompatibleUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_openaiCompatibleUrl, &QLineEdit::editingFinished, this, [this]() {
+        const QString url = m_openaiCompatibleUrl->text().trimmed();
+        const QString key = m_openaiCompatibleKey->text().trimmed();
+        if (m_modelFetcher && (!key.isEmpty() || LlmClient::isLocalLoopbackUrl(url))) {
+            Settings s = m_plugin->settings();
+            s.provider = Provider::OpenAICompatible;
+            s.openaiCompatibleUrl = url;
+            s.openaiCompatibleApiKey = key;
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::OpenAICompatible);
+        }
+    });
+    connect(m_claudeCompatibleUrl, &QLineEdit::editingFinished, this, [this]() {
+        const QString key = m_claudeCompatibleKey->text().trimmed();
+        if (m_modelFetcher && !key.isEmpty()) {
+            Settings s = m_plugin->settings();
+            s.provider = Provider::ClaudeCompatible;
+            s.claudeCompatibleUrl = m_claudeCompatibleUrl->text().trimmed();
+            s.claudeCompatibleApiKey = key;
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::ClaudeCompatible);
+        }
+    });
+    connect(m_deepseekUrl, &QLineEdit::editingFinished, this, [this]() {
+        const QString key = m_deepseekKey->text().trimmed();
+        if (m_modelFetcher && !key.isEmpty()) {
+            Settings s = m_plugin->settings();
+            s.provider = Provider::DeepSeek;
+            s.deepseekUrl = m_deepseekUrl->text().trimmed();
+            s.deepseekApiKey = key;
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::DeepSeek);
+        }
+    });
     connect(m_acpUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_acpCommand, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_acpArgs, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
@@ -536,12 +570,15 @@ QWidget *KateAiConfigPage::buildProvidersTab()
                         break;
                     case Provider::DeepSeek:
                         s.deepseekApiKey = key;
+                        s.deepseekUrl = m_deepseekUrl->text().trimmed();
                         break;
                     case Provider::OpenAICompatible:
                         s.openaiCompatibleApiKey = key;
+                        s.openaiCompatibleUrl = m_openaiCompatibleUrl->text().trimmed();
                         break;
                     case Provider::ClaudeCompatible:
                         s.claudeCompatibleApiKey = key;
+                        s.claudeCompatibleUrl = m_claudeCompatibleUrl->text().trimmed();
                         break;
                     case Provider::OpenCode:
                         s.opencodeApiKey = key;
@@ -1098,13 +1135,14 @@ QWidget *KateAiConfigPage::buildAgentTab()
 
     m_reasoningEffort = new QComboBox(agentWidget);
     m_reasoningEffort->addItem(i18n("Auto (provider default)"), QString());
+    m_reasoningEffort->addItem(i18n("Off / None"), u"none"_s);
     m_reasoningEffort->addItem(i18n("Minimal"), u"minimal"_s);
     m_reasoningEffort->addItem(i18n("Low"), u"low"_s);
     m_reasoningEffort->addItem(i18n("Medium"), u"medium"_s);
     m_reasoningEffort->addItem(i18n("High"), u"high"_s);
     m_reasoningEffort->addItem(i18n("Extra high"), u"xhigh"_s);
     m_reasoningEffort->addItem(i18n("Max"), u"max"_s);
-    m_reasoningEffort->setToolTip(i18n("Sent as reasoning_effort. OpenCode models advertise which levels they accept; unsupported levels are not sent."));
+    m_reasoningEffort->setToolTip(i18n("Dynamic thinking effort adapted per provider and model (OpenAI, Anthropic, Gemini, OpenRouter, Kilo, DeepSeek, Grok, OpenCode, and local servers)."));
     agentForm->addRow(i18n("Reasoning effort:"), m_reasoningEffort);
 
     m_selfCritique = new QCheckBox(i18n("Ask model to self-critique before finishing"), agentWidget);
@@ -3046,6 +3084,8 @@ void KateAiConfigPage::resetProvidersTab()
         fetchIfKey(Provider::DeepSeek, s.deepseekApiKey);
         fetchIfKey(Provider::OpenAICompatible, s.openaiCompatibleApiKey);
         fetchIfKey(Provider::ClaudeCompatible, s.claudeCompatibleApiKey);
+        fetchIfKey(Provider::Kilo, s.kiloApiKey);
+        fetchIfKey(Provider::OpenCode, s.opencodeApiKey);
         // ACP has no catalogue; keep the typed default model as-is.
     }
 }

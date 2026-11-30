@@ -434,18 +434,34 @@ AgentLoop::AgentLoop(QObject *parent)
         m_currentThinking += kept;
         Q_EMIT thinkingDelta(kept);
     });
+    connect(&m_client, &LlmClient::thinkingSignatureDelta, this, [this](const QString &delta) {
+        constexpr qsizetype kMaxSignatureChars = 65536;
+        const qsizetype room = kMaxSignatureChars - m_currentThinkingSignature.size();
+        if (room > 0) {
+            m_currentThinkingSignature += delta.size() > room ? delta.left(room) : delta;
+        }
+    });
     connect(&m_client, &LlmClient::textReset, this, [this]() {
         // A retry replaces the answer that was streamed so far, including the
         // reasoning that belonged to the failed attempt. Keeping it would
         // concatenate two attempts and replay the mixture later.
         m_currentAssistant.clear();
         m_currentThinking.clear();
+        m_currentThinkingSignature.clear();
         Q_EMIT assistantReset();
     });
     connect(&m_client, &LlmClient::finished, this, &AgentLoop::onFinished);
     connect(&m_client, &LlmClient::failed, this, &AgentLoop::onFailed);
     connect(&m_client, &LlmClient::modelsReceived, this, &AgentLoop::modelsReceived);
     connect(&m_client, &LlmClient::modelsFailed, this, &AgentLoop::modelsFailed);
+    connect(&m_client, &LlmClient::modelMetadataUpdated, this, [this](Provider provider) {
+        if (provider == m_settings.provider) {
+            const QString model = modelFor(m_settings);
+            const ModelProfile profile = ModelProfiles::resolve(provider, model);
+            m_tokenCalibrator = Tokens::Calibrator(profile.tokenFactor);
+        }
+        Q_EMIT modelMetadataUpdated(provider);
+    });
     connect(&m_client, &LlmClient::usageReceived, this,
             [this](int inputTokens, int outputTokens, int cachedInputTokens,
                    int cacheWriteTokens) {
@@ -4630,6 +4646,7 @@ void AgentLoop::sendToModel()
     ++m_modelRequests;
     m_currentAssistant.clear();
     m_currentThinking.clear();
+    m_currentThinkingSignature.clear();
     m_thinkingFinishedEmitted = false;
     if (!m_orchestration.enabled) {
         // The plan checklist belongs to the executor across planner handoffs;
@@ -4795,6 +4812,7 @@ void AgentLoop::onAcpPromptFinished(const QString &stopReason, const QString &te
     assistant.authorRole = orchestrationRoleId(m_activeRole);
     assistant.content = text;
     assistant.thinking = m_currentThinking;
+    assistant.thinkingSignature = m_currentThinkingSignature;
     assistant.plan = m_currentPlan;
     assistant.toolCalls = toolCalls;
     appendMessage(assistant);
@@ -5457,6 +5475,13 @@ void AgentLoop::onFailed(const QString &error)
         || lower.contains(u"maximum context length"_s)
         || lower.contains(u"context window exceeded"_s)
         || lower.contains(u"prompt too large"_s)
+        || lower.contains(u"prompt is too long"_s)
+        || lower.contains(u"input is too long"_s)
+        || lower.contains(u"exceeds the maximum"_s)
+        || lower.contains(u"exceeds the context"_s)
+        || lower.contains(u"maximum number of tokens"_s)
+        || lower.contains(u"reduce the length of the messages"_s)
+        || lower.contains(u"request too large"_s)
         || lower.contains(u"too many tokens"_s)
         || lower.contains(u"payload too large"_s);
     if (overflow && !usesAcpNative(m_settings) && m_busy && m_contextOverflowRetries < 6) {
@@ -5516,6 +5541,9 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
             obj.insert(u"id"_s, call.id);
             obj.insert(u"type"_s, u"function"_s);
             obj.insert(u"function"_s, fn);
+            if (!call.thoughtSignature.isEmpty()) {
+                obj.insert(u"thoughtSignature"_s, call.thoughtSignature);
+            }
             encoded.append(obj);
         }
         assistant.toolCalls = encoded;
@@ -8357,6 +8385,11 @@ void AgentLoop::resolvePermission(PermissionDecision decision, const QString &to
 void AgentLoop::fetchModels(Provider provider)
 {
     m_client.fetchModels(provider);
+}
+
+void AgentLoop::fetchModelMetadata(Provider provider, const QString &model)
+{
+    m_client.fetchModelMetadata(provider, model);
 }
 
 void AgentLoop::fetchAcpModels()

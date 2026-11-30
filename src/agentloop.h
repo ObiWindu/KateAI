@@ -170,6 +170,7 @@ public:
     // while a turn is running or when there is nothing worth compacting.
     bool compactContext();
     void fetchModels(Provider provider);
+    void fetchModelMetadata(Provider provider, const QString &model);
     void fetchAcpModels();
 
     // --- Modes ----------------------------------------------------------------
@@ -417,6 +418,7 @@ Q_SIGNALS:
     void turnFinished();
     void modelsReceived(Provider provider, const QStringList &models);
     void modelsFailed(Provider provider, const QString &error);
+    void modelMetadataUpdated(Provider provider);
     // Effort/thought levels the live ACP agent advertised for its session.
     void effortsReceived(const QStringList &efforts);
     void modesChanged();
@@ -827,6 +829,7 @@ LlmClient m_client;
 
     // Hidden reasoning and structured plan for the current turn.
     QString m_currentThinking;
+    QString m_currentThinkingSignature;
     QJsonArray m_currentPlan;
     bool m_planShown = false;
     bool m_thinkingFinishedEmitted = false;

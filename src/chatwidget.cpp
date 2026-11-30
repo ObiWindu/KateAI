@@ -23,6 +23,7 @@
 #include "todowidget.h"
 #include "edittracker.h"
 #include "harness/models.h"
+#include "llmclient.h"
 #include "harness/retainedcost.h"
 #include "tools.h"
 #include "transcriptlayout.h"
@@ -2181,6 +2182,14 @@ ChatWidget::ChatWidget(QWidget *parent)
         m_acpEfforts = efforts;
         m_acpCurrentEffort = m_agent.acpClient() ? m_agent.acpClient()->currentEffortId() : QString();
         updateReasoningEffortButton();
+    });
+
+    connect(&m_agent, &AgentLoop::modelMetadataUpdated, this, [this](Provider provider) {
+        if (provider == m_settings.provider) {
+            updateModelSelectorLabel();
+            updateTokenDisplay();
+            updateReasoningEffortButton();
+        }
     });
 
     // One pass installs every theme-derived stylesheet; restylePanel() is the
@@ -4569,8 +4578,13 @@ void ChatWidget::setSettings(const Settings &settings)
     for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode}) {
         Settings providerSettings = settings;
         providerSettings.provider = provider;
-        // Only fetch from providers that both have a key and expose a catalogue.
-        if (!apiKeyFor(providerSettings).trimmed().isEmpty() && providerSupportsModelListing(provider) && !m_modelCatalog.contains(provider)) {
+        const bool keylessLocalActive = provider == Provider::OpenAICompatible
+            && settings.provider == Provider::OpenAICompatible
+            && LlmClient::isLocalLoopbackUrl(providerBaseUrl(providerSettings));
+        // Fetch from providers that have a key (or an active local loopback server)
+        // and expose a catalogue.
+        if ((!apiKeyFor(providerSettings).trimmed().isEmpty() || keylessLocalActive)
+            && providerSupportsModelListing(provider) && !m_modelCatalog.contains(provider)) {
             m_agent.fetchModels(provider);
         }
     }
@@ -4664,6 +4678,9 @@ void ChatWidget::refreshModels()
             case Provider::OpenCode:
                 m_settings.opencodeModel = selectedModel;
                 break;
+            case Provider::Kilo:
+                m_settings.kiloModel = selectedModel;
+                break;
             case Provider::Acp:
                 m_settings.acpModel = selectedModel;
                 break;
@@ -4727,6 +4744,15 @@ void ChatWidget::updateModelSelectorLabel()
     QStringList parts{providerLabel(m_settings.provider)};
     if (!model.isEmpty()) {
         parts.append(model);
+    }
+    const int ctxWindow = m_settings.contextWindow > 0
+        ? m_settings.contextWindow
+        : ContextManager::contextWindowFor(m_settings.provider, model);
+    if (ctxWindow > 0) {
+        const QString ctxLabel = ctxWindow >= 1000000
+            ? QStringLiteral("%1M ctx").arg(QString::number(ctxWindow / 1000000.0, 'f', ctxWindow % 1000000 == 0 ? 0 : 1))
+            : QStringLiteral("%1k ctx").arg(ctxWindow / 1000);
+        parts.append(ctxLabel);
     }
     if (!m_settings.reasoningEffort.isEmpty()) {
         parts.append(i18n("Reasoning: %1", m_settings.reasoningEffort));
@@ -4844,7 +4870,20 @@ void ChatWidget::updateReasoningEffortButton()
         }
     } else if (m_settings.reasoningEffort.isEmpty()) {
         text = QStringLiteral("Auto");
-        toolTip = supports ? i18n("Reasoning effort: Auto (provider default)") : i18n("Reasoning effort: not supported by this model");
+        const ModelProfile activeProfile = ModelProfiles::resolve(m_settings.provider, modelFor(m_settings));
+        if (supports) {
+            toolTip = i18n("Reasoning effort: Auto (provider default)");
+        } else if (activeProfile.known && activeProfile.supportsReasoning) {
+            toolTip = i18n("Reasoning is built-in for this model (effort level is not configurable)");
+        } else {
+            toolTip = i18n("Reasoning effort: not supported by this model");
+        }
+    } else if (m_settings.reasoningEffort == u"none"_s || m_settings.reasoningEffort == u"off"_s) {
+        text = i18n("Off");
+        toolTip = i18n("Reasoning effort: Off");
+    } else if (m_settings.reasoningEffort == u"on"_s) {
+        text = i18n("On");
+        toolTip = i18n("Reasoning effort: On");
     } else if (m_settings.reasoningEffort == u"minimal"_s) {
         text = i18n("Minimal");
         toolTip = i18n("Reasoning effort: Minimal");
@@ -4871,9 +4910,15 @@ void ChatWidget::updateReasoningEffortButton()
     const QString configuredEffort = m_settings.reasoningEffort.trimmed();
     const QStringList supportedEfforts = ModelProfiles::reasoningEfforts(
         m_settings.provider, modelFor(m_settings));
-    if (!configuredEffort.isEmpty() && !supportedEfforts.isEmpty()
+    if (!usesAcpNative(m_settings) && !configuredEffort.isEmpty() && !supportedEfforts.isEmpty()
         && !supportedEfforts.contains(configuredEffort)) {
-        toolTip += i18n(" — not offered by this model, so it is not sent");
+        const QString resolved = ModelProfiles::resolveReasoningEffort(
+            m_settings.provider, modelFor(m_settings), configuredEffort);
+        if (resolved.isEmpty()) {
+            toolTip += i18n(" — not offered by this model, so it is not sent");
+        } else {
+            toolTip += i18n(" — mapped to %1 for this model", resolved);
+        }
     }
 
     m_reasoningEffort->setText(text);
@@ -4941,12 +4986,13 @@ bool ChatWidget::modelSupportsReasoningEffort() const
     const QString model = modelFor(m_settings).toLower();
     const Provider provider = m_settings.provider;
 
-    // The provider's catalogue can publish exact capabilities. A model that
-    // advertises reasoning there (OpenCode Console does, with explicit effort
-    // levels) gets the control even when its name contains no hint.
+    // The provider's catalogue or family resolver publishes the exact effort
+    // levels the active model accepts. Models with built-in non-configurable
+    // reasoning (e.g. grok-4 on xAI or deepseek-reasoner on DeepSeek) return an
+    // empty effort list so we do not offer levels the provider would reject.
     const ModelProfile profile = ModelProfiles::resolve(provider, modelFor(m_settings));
-    if (profile.known && profile.supportsReasoning) {
-        return true;
+    if (profile.known) {
+        return !ModelProfiles::reasoningEfforts(provider, modelFor(m_settings)).isEmpty();
     }
 
     // Model names are no longer matched against a hard-coded list. The only
@@ -5007,6 +5053,12 @@ void ChatWidget::showReasoningEffortMenu()
         levels.prepend(configured);
     }
     auto levelLabel = [](const QString &level) {
+        if (level == u"none"_s || level == u"off"_s) {
+            return i18n("Off");
+        }
+        if (level == u"on"_s) {
+            return i18n("On");
+        }
         if (level == u"minimal"_s) {
             return i18n("Minimal");
         }
@@ -5799,6 +5851,9 @@ void ChatWidget::selectModel(Provider provider, const QString &model)
     applyProviderToCombos();
     updateReasoningEffortButton();
     m_agent.setSettings(m_settings);
+    if (provider != Provider::Acp && !model.trimmed().isEmpty()) {
+        m_agent.fetchModelMetadata(provider, model);
+    }
     Q_EMIT settingsChanged(m_settings);
     if (m_modelPopup) {
         m_modelPopup->close();

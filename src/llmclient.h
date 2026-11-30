@@ -145,6 +145,7 @@ Q_SIGNALS:
     // in front of the retried answer.
     void textReset();
     void thinkingDelta(const QString &delta);
+    void thinkingSignatureDelta(const QString &delta);
     void finished(const QString &fullText, const QList<ToolCall> &toolCalls);
     void failed(const QString &error);
     void modelsReceived(Provider provider, const QStringList &models);
@@ -188,6 +189,7 @@ private:
     static QList<ToolCall> drainToolAccumulator(QHash<int, ToolCall> *acc);
     
     // API format handling
+    QJsonArray messagesToOpenAIJson(const QList<ChatMessage> &messages, const QString &model) const;
     QJsonObject buildOpenAIRequest(const QList<ChatMessage> &messages, const QString &model);
     QJsonObject buildAnthropicRequest(const QList<ChatMessage> &messages, const QString &model);
     QJsonObject buildAcpNativeRequest(const QList<ChatMessage> &messages, const QString &model);
@@ -303,6 +305,7 @@ private:
     QHash<int, ToolCall> m_toolAcc;
     QList<ToolCall> m_completedTools;
     QString m_completionError;
+    bool m_sawThinking = false;
     bool m_sawDone = false;
     bool m_finishEmitted = false;
     bool m_abortRequested = false;
