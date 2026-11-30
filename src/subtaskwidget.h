@@ -63,10 +63,10 @@ public:
 
     void reflowNow();
     // Caps the card's height in px; <= 0 lifts the cap. The intent dock sets
-    // this to a quarter of the chat panel, so a chatty sub-agent scrolls its
-    // body inside the card instead of growing the strip over the composer.
-    // The cap is lifted again when the card retires into the transcript,
-    // where it may be as tall as its content.
+    // this to a fraction of the chat panel (a third, with a 220px floor), so a
+    // chatty sub-agent scrolls its body inside the card instead of growing the
+    // strip over the composer. The cap is lifted again when the card retires
+    // into the transcript, where it may be as tall as its content.
     void setHeightBudget(int px);
     int heightBudget() const
     {

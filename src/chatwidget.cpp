@@ -3548,7 +3548,7 @@ void ChatWidget::resizeEvent(QResizeEvent *event)
     updateScrollButtonPosition();
     updateIndicatorsPosition();
     reflowTranscriptMedia();
-    // The docked sub-agent cards are capped to a quarter of the panel, so the
+    // The docked sub-agent cards are capped to a fraction of the panel, so the
     // cap follows the panel.
     applySubtaskHeightBudget();
 }

@@ -58,7 +58,10 @@ public:
         : QPushButton(text, parent)
     {
         setCursor(Qt::PointingHandCursor);
-        QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        // Preferred, not Fixed: a Fixed vertical policy tells the layout the
+        // height is sizeHint().height(), which clamps heightForWidth() back to
+        // one line and defeats the wrapping this button exists for.
+        QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Preferred);
         policy.setHeightForWidth(true);
         setSizePolicy(policy);
     }

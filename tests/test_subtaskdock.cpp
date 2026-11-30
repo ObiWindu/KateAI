@@ -9,8 +9,8 @@
  *
  *  1. Only one sub-agent card is on screen at a time; the tabs above the card
  *     pick which, and a single card costs no tabs at all.
- *  2. A docked card is capped (a quarter of the chat panel) and scrolls inside
- *     that cap, so its content cannot grow the strip without bound.
+ *  2. A docked card is capped (a fraction of the chat panel) and scrolls
+ *     inside that cap, so its content cannot grow the strip without bound.
  */
 
 #include "chattheme.h"
@@ -248,12 +248,14 @@ private Q_SLOTS:
         SubtaskDock dock;
         auto *card = new SubtaskWidget(u"task-early"_s, &dock);
         card->appendMessageDelta(u"Early streamed finding"_s);
-        card->setPartialOutput(u"Scanning files..."_s);
+        card->setPartialOutput(u"Scanning files...\n"_s);
         card->startAgent(u"Scout"_s, u"ask"_s, u"Map the repository"_s);
         dock.addCard(card);
         dock.resize(520, 260);
         dock.show();
-        QApplication::processEvents();
+        // Both replays go through the card's coalescing timers (80 ms), so
+        // give them a chance to render before inspecting the documents.
+        QTest::qWait(150);
 
         auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
         QVERIFY(body != nullptr);
