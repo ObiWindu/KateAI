@@ -205,6 +205,12 @@ Settings makeSettings(int port)
     settings.maxToolCalls = 0;
     settings.maxModelRequests = 0;
     settings.checkpointsEnabled = false;
+    // These tests exercise AgentLoop recovery and repeat-guard behaviour, not
+    // sandbox isolation. Running bash under the default Workspace profile
+    // depends on bubblewrap being able to create namespaces, which is not true
+    // inside every CI container, so the shell call would fail for reasons
+    // unrelated to the logic under test.
+    settings.sandbox = SandboxProfile::Off;
     settings.permissionMode = PermissionMode::AlwaysApprove;
     settings.structuredThinking = false;
     settings.structuredPlanning = false;
