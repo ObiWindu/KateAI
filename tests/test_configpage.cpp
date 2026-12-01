@@ -227,6 +227,29 @@ private Q_SLOTS:
         QCOMPARE(after.voiceProvider, before.voiceProvider);
         QCOMPARE(after.maxToolCalls, before.maxToolCalls);
     }
+
+    void resetProvidersTabPreservesCustomUrlsAndProviderSelection()
+    {
+        StubPlugin plugin;
+        Settings stored = plugin.settings();
+        stored.provider = Provider::OpenAICompatible;
+        stored.openaiCompatibleUrl = u"https://generativelanguage.googleapis.com/v1beta/openai"_s;
+        stored.openaiCompatibleModel = u"gemini-2.5-pro"_s;
+        stored.deepseekUrl = u"https://custom.deepseek.local/v1"_s;
+        stored.claudeCompatibleUrl = u"https://custom.anthropic.local/v1"_s;
+        plugin.setSettings(stored);
+
+        KateAiConfigPage page(nullptr, &plugin);
+        page.reset();
+        page.apply();
+
+        const Settings after = plugin.settings();
+        QCOMPARE(after.provider, Provider::OpenAICompatible);
+        QCOMPARE(after.openaiCompatibleUrl, stored.openaiCompatibleUrl);
+        QCOMPARE(after.openaiCompatibleModel, stored.openaiCompatibleModel);
+        QCOMPARE(after.deepseekUrl, stored.deepseekUrl);
+        QCOMPARE(after.claudeCompatibleUrl, stored.claudeCompatibleUrl);
+    }
 };
 
 } // namespace KateAi

@@ -51,11 +51,51 @@ bool providerSupportsStreamUsage(Provider provider)
     case Provider::OpenRouter:
     case Provider::DeepSeek:
     case Provider::Grok:
+    case Provider::Kilo:
     case Provider::OpenCode:
         return true;
     default:
         return false;
     }
+}
+
+QString bareModelId(const QString &model)
+{
+    QString bare = model.trimmed().toLower();
+    const qsizetype slash = bare.lastIndexOf(u'/');
+    if (slash >= 0) {
+        bare = bare.mid(slash + 1);
+    }
+    const qsizetype colon = bare.indexOf(u':');
+    if (colon >= 0) {
+        bare = bare.left(colon);
+    }
+    return bare;
+}
+
+bool isOpenAiReasoningModel(const QString &bare)
+{
+    return bare.startsWith(u"o1"_s) || bare.startsWith(u"o3"_s) || bare.startsWith(u"o4"_s)
+        || bare.startsWith(u"gpt-5"_s) || bare.startsWith(u"gpt-6"_s)
+        || bare.startsWith(u"codex"_s) || bare.contains(u"codex"_s);
+}
+
+bool isOpenAiOSeriesModel(const QString &bare)
+{
+    return bare.startsWith(u"o1"_s) || bare.startsWith(u"o3"_s) || bare.startsWith(u"o4"_s);
+}
+
+QJsonArray sanitizeOpenAiToolCalls(const QJsonArray &toolCalls)
+{
+    QJsonArray cleaned;
+    for (const QJsonValue &value : toolCalls) {
+        QJsonObject obj = value.toObject();
+        // Strip provider-internal metadata (e.g. Gemini thoughtSignature) so
+        // strict OpenAI-compatible gateways never reject unknown fields.
+        obj.remove(u"thoughtSignature"_s);
+        cleaned.append(obj);
+    }
+    return cleaned;
 }
 
 // A known hosted family publishes a real output limit; cap the configured
@@ -306,11 +346,40 @@ QNetworkAccessManager *LlmClient::ensureNam()
 LlmClient::~LlmClient()
 {
     abort();
+    abortModelFetches();
     m_retryTimer.stop();
+}
+
+void LlmClient::setSettings(Settings settings)
+{
+    auto providerConfigChanged = [&](Provider provider) {
+        Settings oldP = m_settings;
+        oldP.provider = provider;
+        Settings newP = settings;
+        newP.provider = provider;
+        if (apiKeyFor(oldP).trimmed() != apiKeyFor(newP).trimmed()
+            || providerBaseUrl(oldP).trimmed() != providerBaseUrl(newP).trimmed()) {
+            return true;
+        }
+        if (provider == Provider::OpenCode && m_settings.opencodePlan != settings.opencodePlan) {
+            return true;
+        }
+        return false;
+    };
+    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
+                              Provider::DeepSeek, Provider::OpenAICompatible,
+                              Provider::ClaudeCompatible, Provider::Kilo,
+                              Provider::OpenCode}) {
+        if (providerConfigChanged(provider)) {
+            m_catalogFetched.remove(provider);
+        }
+    }
+    m_settings = std::move(settings);
 }
 
 void LlmClient::abortModelFetches()
 {
+    m_catalogReplies.clear();
     const auto replies = m_modelReplies;
     m_modelReplies.clear();
     for (const QPointer<QNetworkReply> &reply : replies) {
@@ -344,7 +413,7 @@ QJsonArray LlmClient::messagesToJson(const QList<ChatMessage> &messages)
             // 400 when reasoning_content is present in an input message, and
             // strict OpenAI-compatible gateways reject unknown message fields.
             if (!msg.toolCalls.isEmpty()) {
-                obj.insert(u"tool_calls"_s, msg.toolCalls);
+                obj.insert(u"tool_calls"_s, sanitizeOpenAiToolCalls(msg.toolCalls));
             }
             break;
         case ChatMessage::Role::Tool:
@@ -357,6 +426,43 @@ QJsonArray LlmClient::messagesToJson(const QList<ChatMessage> &messages)
             break;
         }
         out.append(obj);
+    }
+    return out;
+}
+
+QJsonArray LlmClient::messagesToOpenAIJson(const QList<ChatMessage> &messages, const QString &model) const
+{
+    QJsonArray out = messagesToJson(messages);
+    if (m_settings.provider != Provider::DeepSeek) {
+        return out;
+    }
+
+    // DeepSeek V3.2 / deepseek-reasoner require echoing reasoning_content on
+    // assistant tool-call turns within the current user turn (after the latest
+    // non-transient user message), while stripping it from earlier turns.
+    const QString bare = bareModelId(model);
+    const QString effort = ModelProfiles::resolveReasoningEffort(
+        m_settings.provider, model, m_settings.reasoningEffort);
+    const bool deepSeekThinking = bare.contains(u"reasoner"_s) || bare.contains(u"r1"_s)
+        || effort == u"on"_s;
+    if (!deepSeekThinking) {
+        return out;
+    }
+
+    int lastUserIndex = -1;
+    for (int i = messages.size() - 1; i >= 0; --i) {
+        if (messages.at(i).role == ChatMessage::Role::User && !messages.at(i).transient) {
+            lastUserIndex = i;
+            break;
+        }
+    }
+    for (int i = lastUserIndex + 1; i < messages.size() && i < out.size(); ++i) {
+        const ChatMessage &msg = messages.at(i);
+        if (msg.role == ChatMessage::Role::Assistant && !msg.toolCalls.isEmpty()) {
+            QJsonObject obj = out.at(i).toObject();
+            obj.insert(u"reasoning_content"_s, msg.thinking);
+            out.replace(i, obj);
+        }
     }
     return out;
 }
@@ -455,11 +561,20 @@ static int slotForIndexLessDelta(const QHash<int, ToolCall> &acc, const QJsonObj
 void LlmClient::applyAuthHeaders(QNetworkRequest &request, ApiFormat format, const QString &key)
 {
     if (format == ApiFormat::AnthropicCompatible) {
-        request.setRawHeader("x-api-key", key.toUtf8());
+        if (!key.isEmpty()) {
+            request.setRawHeader("x-api-key", key.toUtf8());
+        }
         request.setRawHeader("anthropic-version", "2023-06-01");
         return;
     }
-    request.setRawHeader("Authorization", QString(u"Bearer "_s + key).toUtf8());
+    if (!key.isEmpty()) {
+        request.setRawHeader("Authorization", QString(u"Bearer "_s + key).toUtf8());
+    }
+}
+
+bool LlmClient::isLocalLoopbackUrl(const QString &urlText)
+{
+    return KateAi::isLocalLoopbackUrl(urlText);
 }
 
 bool LlmClient::usesGeminiNativeTransport(const Settings &settings)
@@ -585,9 +700,10 @@ CompletionChunk LlmClient::parseSseLine(const QByteArray &line, QHash<int, ToolC
             } else if (kind == u"thinking_delta"_s) {
                 chunk.thinkingDelta = delta.value(u"thinking"_s).toString();
             } else if (kind == u"signature_delta"_s) {
-                // A signature is a cryptographic blob, not prose. Showing it as
-                // reasoning would put noise in the transcript and store it as
-                // the assistant's thinking.
+                // A signature is a cryptographic blob, not prose. Keep it out of
+                // thinkingDelta so it never pollutes the transcript, while
+                // preserving it for Anthropic tool-use turn replay.
+                chunk.thinkingSignatureDelta = delta.value(u"signature"_s).toString();
             } else if (kind == u"input_json_delta"_s && acc) {
                 // Tool arguments are streamed as JSON fragments; keep them raw
                 // so drainToolAccumulator() can parse the assembled object.
@@ -693,6 +809,11 @@ CompletionChunk LlmClient::parseSseLine(const QByteArray &line, QHash<int, ToolC
                             tool.arguments = parsed.object();
                         }
                     }
+                    QString signature = part.value(u"thoughtSignature"_s).toString();
+                    if (signature.isEmpty()) {
+                        signature = part.value(u"thought_signature"_s).toString();
+                    }
+                    tool.thoughtSignature = signature;
                     if (!tool.name.isEmpty()) {
                         chunk.completedTools.append(tool);
                     }
@@ -901,6 +1022,7 @@ void LlmClient::resetCompletionState()
     m_toolAcc.clear();
     m_completedTools.clear();
     m_completionError.clear();
+    m_sawThinking = false;
     m_sawDone = false;
     m_finishEmitted = false;
     m_usageEmitted = false;
@@ -955,7 +1077,9 @@ void LlmClient::doComplete(const QList<ChatMessage> &messages)
     resetCompletionState();
 
     const QString key = apiKeyFor(m_settings).trimmed();
-    if (key.isEmpty()) {
+    const bool allowKeylessLocal = m_settings.provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(m_settings));
+    if (key.isEmpty() && !allowKeylessLocal) {
         Q_EMIT failed(u"No API key configured for %1."_s.arg(providerLabel(m_settings.provider)));
         clearStoredRequest();
         return;
@@ -1146,58 +1270,99 @@ QJsonArray LlmClient::advertisedTools() const
 QJsonObject LlmClient::buildOpenAIRequest(const QList<ChatMessage> &messages, const QString &model)
 {
     const ModelProfile profile = ModelProfiles::resolve(m_settings.provider, model);
+    const QString bare = bareModelId(model);
+    const QJsonArray tools = advertisedTools();
+
     QJsonObject body;
     body.insert(u"model"_s, model);
-    body.insert(u"messages"_s, messagesToJson(messages));
-    body.insert(u"tools"_s, advertisedTools());
-    // "none" is not "no parallelism": it forbids tool calls altogether, so the
-    // agent could not act at all when the user turned batching off. Batching is
-    // controlled by parallel_tool_calls instead.
-    if (profile.supportsToolChoice) {
-        body.insert(u"tool_choice"_s, u"auto"_s);
+    body.insert(u"messages"_s, messagesToOpenAIJson(messages, model));
+    if (!tools.isEmpty()) {
+        body.insert(u"tools"_s, tools);
+        // "none" is not "no parallelism": it forbids tool calls altogether, so the
+        // agent could not act at all when the user turned batching off. Batching is
+        // controlled by parallel_tool_calls instead.
+        if (profile.supportsToolChoice) {
+            body.insert(u"tool_choice"_s, u"auto"_s);
+        }
+        body.insert(u"parallel_tool_calls"_s,
+                    m_settings.parallelToolCalls && profile.supportsParallelToolCalls);
     }
-    body.insert(u"parallel_tool_calls"_s,
-                m_settings.parallelToolCalls && profile.supportsParallelToolCalls);
     body.insert(u"stream"_s, true);
     if (providerSupportsStreamUsage(m_settings.provider)) {
         body.insert(u"stream_options"_s,
                     QJsonObject{{u"include_usage"_s, true}});
     }
-    body.insert(u"temperature"_s, m_settings.temperature);
-    body.insert(u"top_p"_s, m_settings.topP);
+
+    const QString resolvedEffort = ModelProfiles::resolveReasoningEffort(
+        m_settings.provider, model, m_settings.reasoningEffort);
+
+    const bool openAiDirect = m_settings.provider == Provider::OpenAI;
+    const bool openAiReasoning = openAiDirect && isOpenAiReasoningModel(bare);
+    const bool openAiOSeries = openAiDirect && isOpenAiOSeriesModel(bare);
+    const bool deepSeekReasoner = m_settings.provider == Provider::DeepSeek
+        && (bare.contains(u"reasoner"_s) || bare.contains(u"r1"_s));
+
+    // OpenAI o1/o3/o4, GPT-5 (with reasoning active), and DeepSeek reasoner
+    // reject sampling parameters such as temperature/top_p/penalties with HTTP 400.
+    const bool omitSampling = openAiOSeries
+        || (openAiReasoning && resolvedEffort != u"none"_s)
+        || deepSeekReasoner;
+    if (!omitSampling) {
+        body.insert(u"temperature"_s, m_settings.temperature);
+        body.insert(u"top_p"_s, m_settings.topP);
+        if (m_settings.frequencyPenalty != 0.0) {
+            body.insert(u"frequency_penalty"_s, m_settings.frequencyPenalty);
+        }
+        if (m_settings.presencePenalty != 0.0) {
+            body.insert(u"presence_penalty"_s, m_settings.presencePenalty);
+        }
+    }
+
     if (m_settings.maxTokens > 0) {
-        body.insert(u"max_tokens"_s,
-                    effectiveMaxOutputTokens(profile, m_settings.maxTokens));
+        const int maxOut = effectiveMaxOutputTokens(profile, m_settings.maxTokens);
+        // OpenAI o1/o3/o4/gpt-5/codex require max_completion_tokens instead of max_tokens.
+        body.insert(openAiReasoning ? u"max_completion_tokens"_s : u"max_tokens"_s, maxOut);
     }
-    if (m_settings.frequencyPenalty != 0.0) {
-        body.insert(u"frequency_penalty"_s, m_settings.frequencyPenalty);
-    }
-    if (m_settings.presencePenalty != 0.0) {
-        body.insert(u"presence_penalty"_s, m_settings.presencePenalty);
-    }
-    const QString reasoningEffort = m_settings.reasoningEffort.trimmed();
-    if (!reasoningEffort.isEmpty()) {
-        // A catalogue can publish the exact levels a model accepts. Do not
-        // send a level the model did not advertise: an unknown value is
-        // rejected by some gateways and silently coerced by others, which
-        // makes the setting look applied when it is not. Other providers keep
-        // the previous pass-through behaviour.
-        const bool constrained = m_settings.provider == Provider::OpenCode
-            && profile.supportsReasoning && !profile.reasoningEfforts.isEmpty();
-        if (!constrained || profile.reasoningEfforts.contains(reasoningEffort)) {
-            body.insert(u"reasoning_effort"_s, reasoningEffort);
+
+    // Provider-specific dynamic thinking effort wire encoding.
+    if (m_settings.provider == Provider::DeepSeek) {
+        // DeepSeek V3.2 (deepseek-chat) toggles thinking via thinking.type;
+        // deepseek-reasoner has always-on reasoning and rejects reasoning_effort.
+        if (!deepSeekReasoner) {
+            if (resolvedEffort == u"on"_s) {
+                body.insert(u"thinking"_s, QJsonObject{{u"type"_s, u"enabled"_s}});
+            } else if (resolvedEffort == u"off"_s) {
+                body.insert(u"thinking"_s, QJsonObject{{u"type"_s, u"disabled"_s}});
+            }
         }
-    }
-    // Enhanced intelligence parameters. These are OpenRouter extensions, not
-    // part of the OpenAI schema: sending them to OpenAI, DeepSeek or a local
-    // server can be rejected as an unknown request field.
-    if (m_settings.provider == Provider::OpenRouter) {
-        if (m_settings.structuredThinking) {
-            body.insert(u"include_reasoning"_s, true);
+    } else if (m_settings.provider == Provider::OpenRouter || m_settings.provider == Provider::Kilo) {
+        // OpenRouter and Kilo accept the unified "reasoning" object when the
+        // model supports reasoning; omit it when the live catalogue says it
+        // does not so non-reasoning models are never rejected.
+        const bool canReason = !profile.known || profile.supportsReasoning;
+        if (canReason) {
+            QJsonObject reasoningObj;
+            if (!resolvedEffort.isEmpty()) {
+                if (resolvedEffort == u"none"_s || resolvedEffort == u"off"_s) {
+                    reasoningObj.insert(u"enabled"_s, false);
+                } else {
+                    reasoningObj.insert(u"effort"_s, resolvedEffort);
+                }
+            } else if (m_settings.provider == Provider::OpenRouter
+                       && m_settings.structuredThinking && m_settings.maxThinkingTokens > 0) {
+                reasoningObj.insert(u"max_tokens"_s, m_settings.maxThinkingTokens);
+            }
+            if (!reasoningObj.isEmpty()) {
+                body.insert(u"reasoning"_s, reasoningObj);
+            } else if (m_settings.provider == Provider::OpenRouter && m_settings.structuredThinking) {
+                body.insert(u"include_reasoning"_s, true);
+            }
         }
-        if (m_settings.maxThinkingTokens > 0) {
-            body.insert(u"max_reasoning_tokens"_s, m_settings.maxThinkingTokens);
-        }
+    } else if (!resolvedEffort.isEmpty()) {
+        // OpenAI, Grok (grok-3-mini), OpenCode, and OpenAI-compatible servers.
+        // resolveReasoningEffort() has already validated against explicit
+        // catalogue levels and family constraints (e.g. grok-4/gpt-4o return empty).
+        body.insert(u"reasoning_effort"_s, resolvedEffort);
     }
     return body;
 }
@@ -1205,6 +1370,7 @@ QJsonObject LlmClient::buildOpenAIRequest(const QList<ChatMessage> &messages, co
 QJsonObject LlmClient::buildAnthropicRequest(const QList<ChatMessage> &messages, const QString &model)
 {
     const ModelProfile profile = ModelProfiles::resolve(m_settings.provider, model);
+    const QString bare = bareModelId(model);
     const bool cache = profile.cacheStyle == CacheStyle::Anthropic;
 
     QJsonObject body;
@@ -1232,11 +1398,9 @@ QJsonObject LlmClient::buildAnthropicRequest(const QList<ChatMessage> &messages,
     body.insert(u"stream"_s, true);
     // max_tokens is required by the Messages API; fall back to a sane default.
     const int maxTokens = effectiveMaxOutputTokens(
-        profile, m_settings.maxTokens > 0 ? m_settings.maxTokens : 4096);
+        profile, m_settings.maxTokens > 0 ? m_settings.maxTokens : 8192);
     body.insert(u"max_tokens"_s, maxTokens);
 
-    // Extended thinking is the Messages API counterpart of the OpenAI
-    // include_reasoning/max_reasoning_tokens pair; without it the thinking
     // Tools must be in Anthropic's {name, input_schema} shape, not OpenAI's.
     // Anthropic has no parallel_tool_calls flag; it always decides on its own
     // which tools to batch, and "none" would forbid tool calls entirely.
@@ -1250,30 +1414,78 @@ QJsonObject LlmClient::buildAnthropicRequest(const QList<ChatMessage> &messages,
         tools.replace(tools.size() - 1, last);
     }
 
-    // Extended thinking blocks must be replayed with their signatures when a
-    // tool_use turn is sent back. Kate does not retain those signatures, so
-    // enabling thinking on a tool-using turn would make the follow-up request
-    // fail with "Expected thinking ... but found tool_use". Keep thinking for
-    // plain chat turns, where no replay is required, and disable it whenever
-    // tools are advertised or the budget cannot satisfy budget < max_tokens.
-    const bool thinkingEnabled = tools.isEmpty() && m_settings.structuredThinking
-        && m_settings.maxThinkingTokens > 0 && maxTokens > 1024;
+    const QString resolvedEffort = ModelProfiles::resolveReasoningEffort(
+        m_settings.provider, model, m_settings.reasoningEffort);
+    const bool supportsAdaptiveEffort =
+        bare.contains(u"4-6"_s) || bare.contains(u"4.6"_s)
+        || bare.contains(u"opus-4-5"_s) || bare.contains(u"opus-4.5"_s)
+        || bare.contains(u"claude-5"_s) || bare.contains(u"sonnet-5"_s)
+        || bare.contains(u"opus-5"_s) || !profile.reasoningEfforts.isEmpty();
+
+    // Extended/adaptive thinking requires every assistant tool_use turn after
+    // the latest user message to replay its signed thinking block. If we are
+    // continuing a restored session whose tool_use turn predates signature
+    // capture, skip enabling thinking on this step so Anthropic does not reject
+    // the request with "Expected thinking ... but found tool_use".
+    int lastUserIndex = -1;
+    for (int i = messages.size() - 1; i >= 0; --i) {
+        if (messages.at(i).role == ChatMessage::Role::User && !messages.at(i).transient) {
+            lastUserIndex = i;
+            break;
+        }
+    }
+    bool missingReplaySignature = false;
+    for (int i = lastUserIndex + 1; i < messages.size(); ++i) {
+        const ChatMessage &msg = messages.at(i);
+        if (msg.role == ChatMessage::Role::Assistant && !msg.toolCalls.isEmpty()
+            && msg.thinkingSignature.isEmpty()) {
+            missingReplaySignature = true;
+            break;
+        }
+    }
+
+    bool thinkingEnabled = false;
+    if (profile.supportsReasoning && !missingReplaySignature) {
+        if (supportsAdaptiveEffort && !resolvedEffort.isEmpty()) {
+            // Claude 4.5/4.6 adaptive thinking + dynamic output_config.effort.
+            body.insert(u"output_config"_s, QJsonObject{{u"effort"_s, resolvedEffort}});
+            body.insert(u"thinking"_s, QJsonObject{{u"type"_s, u"adaptive"_s}});
+            thinkingEnabled = true;
+        } else if (maxTokens > 1024 && (m_settings.structuredThinking || !resolvedEffort.isEmpty())) {
+            int budget = m_settings.maxThinkingTokens;
+            if (resolvedEffort == u"low"_s) {
+                budget = 2048;
+            } else if (resolvedEffort == u"medium"_s) {
+                budget = 8192;
+            } else if (resolvedEffort == u"high"_s) {
+                budget = 16384;
+            } else if (resolvedEffort == u"max"_s) {
+                budget = 32768;
+            }
+            if (budget > 0) {
+                QJsonObject thinking;
+                thinking.insert(u"type"_s, u"enabled"_s);
+                const int ceiling = maxTokens - 1;
+                thinking.insert(u"budget_tokens"_s, qBound(1024, budget, ceiling));
+                body.insert(u"thinking"_s, thinking);
+                thinkingEnabled = true;
+            }
+        }
+    } else if (supportsAdaptiveEffort && !resolvedEffort.isEmpty()) {
+        // output_config.effort works even when thinking blocks cannot be replayed.
+        body.insert(u"output_config"_s, QJsonObject{{u"effort"_s, resolvedEffort}});
+    }
+
+    // Anthropic requires temperature=1.0 when thinking is enabled, and Claude
+    // 4.5/4.6 reject specifying both temperature and top_p together.
     body.insert(u"temperature"_s, thinkingEnabled ? 1.0 : qBound(0.0, m_settings.temperature, 1.0));
-    if (!thinkingEnabled && m_settings.topP > 0.0) {
-        body.insert(u"top_p"_s, qBound(0.0, m_settings.topP, 1.0));
-    }
-    if (thinkingEnabled) {
-        QJsonObject thinking;
-        thinking.insert(u"type"_s, u"enabled"_s);
-        const int ceiling = maxTokens - 1;
-        thinking.insert(u"budget_tokens"_s, qBound(1024, m_settings.maxThinkingTokens, ceiling));
-        body.insert(u"thinking"_s, thinking);
-    }
 
     if (!tools.isEmpty()) {
         body.insert(u"tools"_s, tools);
         if (profile.supportsToolChoice) {
-            body.insert(u"tool_choice"_s, u"auto"_s);
+            // The Messages API requires tool_choice to be an object ({type: "auto"}),
+            // not a bare string.
+            body.insert(u"tool_choice"_s, QJsonObject{{u"type"_s, u"auto"_s}});
         }
     }
     return body;
@@ -1336,9 +1548,14 @@ QJsonArray LlmClient::messagesToGeminiJson(const QList<ChatMessage> &messages,
                         args = parsed.object();
                     }
                 }
-                parts.append(QJsonObject{
+                QJsonObject callPart{
                     {u"functionCall"_s,
-                     QJsonObject{{u"name"_s, name}, {u"args"_s, args}}}});
+                     QJsonObject{{u"name"_s, name}, {u"args"_s, args}}}};
+                const QString thoughtSignature = object.value(u"thoughtSignature"_s).toString();
+                if (!thoughtSignature.isEmpty()) {
+                    callPart.insert(u"thoughtSignature"_s, thoughtSignature);
+                }
+                parts.append(callPart);
             }
             appendContent(u"model"_s, parts);
             break;
@@ -1359,6 +1576,7 @@ QJsonObject LlmClient::buildGeminiRequest(const QList<ChatMessage> &messages,
                                           const QString &cachedContent)
 {
     const ModelProfile profile = ModelProfiles::resolve(m_settings.provider, model);
+    const QString bare = bareModelId(model);
     QJsonObject body;
     QString systemInstruction;
     QJsonArray contents = messagesToGeminiJson(messages, &systemInstruction);
@@ -1394,6 +1612,49 @@ QJsonObject LlmClient::buildGeminiRequest(const QList<ChatMessage> &messages,
         generation.insert(u"maxOutputTokens"_s,
                           effectiveMaxOutputTokens(profile, m_settings.maxTokens));
     }
+
+    // Dynamic Gemini thinking configuration: Gemini 3+ uses thinkingLevel;
+    // Gemini 2.5 uses thinkingBudget.
+    if (profile.supportsReasoning) {
+        const QString resolvedEffort = ModelProfiles::resolveReasoningEffort(
+            m_settings.provider, model, m_settings.reasoningEffort);
+        QJsonObject thinkingConfig;
+        if (bare.contains(u"gemini-3"_s)) {
+            if (!resolvedEffort.isEmpty()) {
+                thinkingConfig.insert(u"thinkingLevel"_s, resolvedEffort.toUpper());
+                thinkingConfig.insert(u"includeThoughts"_s, true);
+            } else if (m_settings.structuredThinking) {
+                thinkingConfig.insert(u"includeThoughts"_s, true);
+            }
+        } else {
+            if (!resolvedEffort.isEmpty()) {
+                int budget = 8192;
+                if (resolvedEffort == u"none"_s || resolvedEffort == u"off"_s) {
+                    budget = 0;
+                } else if (resolvedEffort == u"minimal"_s) {
+                    budget = 1024;
+                } else if (resolvedEffort == u"low"_s) {
+                    budget = 2048;
+                } else if (resolvedEffort == u"medium"_s) {
+                    budget = 8192;
+                } else if (resolvedEffort == u"high"_s || resolvedEffort == u"xhigh"_s
+                           || resolvedEffort == u"max"_s) {
+                    budget = 24576;
+                }
+                thinkingConfig.insert(u"thinkingBudget"_s, budget);
+                thinkingConfig.insert(u"includeThoughts"_s, budget != 0);
+            } else if (m_settings.structuredThinking) {
+                thinkingConfig.insert(u"includeThoughts"_s, true);
+                if (m_settings.maxThinkingTokens > 0) {
+                    thinkingConfig.insert(u"thinkingBudget"_s, m_settings.maxThinkingTokens);
+                }
+            }
+        }
+        if (!thinkingConfig.isEmpty()) {
+            generation.insert(u"thinkingConfig"_s, thinkingConfig);
+        }
+    }
+
     body.insert(u"generationConfig"_s, generation);
     return body;
 }
@@ -1724,9 +1985,16 @@ QJsonArray LlmClient::messagesToAnthropicJson(const QList<ChatMessage> &messages
                 break;
             }
             ensureTurn(u"assistant"_s);
-            // Hidden reasoning is intentionally dropped: Anthropic requires
-            // thinking blocks to round-trip with a signature, which we do not
-            // retain, so replaying them would be rejected.
+            // Replay Anthropic thinking blocks only when we have their exact
+            // cryptographic signature, which enables extended and adaptive
+            // thinking across multi-step tool-use loops.
+            if (!message.thinking.isEmpty() && !message.thinkingSignature.isEmpty()) {
+                QJsonObject block;
+                block.insert(u"type"_s, u"thinking"_s);
+                block.insert(u"thinking"_s, message.thinking);
+                block.insert(u"signature"_s, message.thinkingSignature);
+                appendBlock(block);
+            }
             if (!message.content.trimmed().isEmpty()) {
                 QJsonObject block;
                 block.insert(u"type"_s, u"text"_s);
@@ -1740,10 +2008,15 @@ QJsonArray LlmClient::messagesToAnthropicJson(const QList<ChatMessage> &messages
                 block.insert(u"type"_s, u"tool_use"_s);
                 block.insert(u"id"_s, call.value(u"id"_s).toString());
                 block.insert(u"name"_s, fn.value(u"name"_s).toString());
-                QJsonParseError parseError;
-                const QJsonDocument argsDoc = QJsonDocument::fromJson(fn.value(u"arguments"_s).toString().toUtf8(), &parseError);
-                block.insert(u"input"_s, parseError.error == QJsonParseError::NoError && argsDoc.isObject()
-                        ? QJsonValue(argsDoc.object()) : QJsonValue(QJsonObject()));
+                const QJsonValue rawArgs = fn.value(u"arguments"_s);
+                if (rawArgs.isObject()) {
+                    block.insert(u"input"_s, rawArgs.toObject());
+                } else {
+                    QJsonParseError parseError;
+                    const QJsonDocument argsDoc = QJsonDocument::fromJson(rawArgs.toString().toUtf8(), &parseError);
+                    block.insert(u"input"_s, parseError.error == QJsonParseError::NoError && argsDoc.isObject()
+                            ? QJsonValue(argsDoc.object()) : QJsonValue(QJsonObject()));
+                }
                 appendBlock(block);
             }
             break;
@@ -1811,7 +2084,9 @@ void LlmClient::fetchModels(Provider provider)
     Settings providerSettings = m_settings;
     providerSettings.provider = provider;
     const QString key = apiKeyFor(providerSettings).trimmed();
-    if (key.isEmpty()) {
+    const bool allowKeylessLocal = provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings));
+    if (key.isEmpty() && !allowKeylessLocal) {
         Q_EMIT modelsFailed(provider, u"No API key configured."_s);
         return;
     }
@@ -1877,11 +2152,24 @@ void LlmClient::fetchModels(Provider provider)
         request.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
     }
 
+    // Replace any stale in-flight catalogue fetch for this provider so a newer
+    // key/URL change always wins, without disturbing other providers' fetches.
+    if (QPointer<QNetworkReply> previous = m_catalogReplies.take(provider)) {
+        m_modelReplies.removeAll(previous);
+        previous->disconnect(this);
+        previous->abort();
+        previous->deleteLater();
+    }
+
     QNetworkReply *reply = ensureNam()->get(request);
     reply->setParent(this);
     m_modelReplies.append(reply);
+    m_catalogReplies.insert(provider, reply);
     connect(reply, &QNetworkReply::finished, this, [this, reply, provider]() {
         m_modelReplies.removeAll(reply);
+        if (m_catalogReplies.value(provider) == reply) {
+            m_catalogReplies.remove(provider);
+        }
         handleModelsFinished(reply, provider);
     });
 }
@@ -1890,7 +2178,11 @@ void LlmClient::abort()
 {
     m_retryTimer.stop();
     m_retryScheduled = false;
-    abortModelFetches();
+    // Do NOT abort background model-catalogue / metadata fetches here:
+    // abort() is called on session restore at startup, New Chat, switching
+    // conversations, Stop, and turn failures. Killing m_modelReplies here
+    // left API-key provider model menus empty and context windows stuck on
+    // the 32k fallback. ~LlmClient() cleans up all in-flight model fetches.
 
     if (m_geminiCacheReply) {
         m_geminiCacheReply->disconnect(this);
@@ -1967,6 +2259,276 @@ void LlmClient::emitCompletedOnce()
     Q_EMIT finished(m_text, m_completedTools);
 }
 
+bool LlmClient::ingestModelListPayload(Provider provider, const QByteArray &body,
+                                       QStringList *modelsOut,
+                                       bool *metadataRegisteredOut,
+                                       QString *errorOut)
+{
+    if (metadataRegisteredOut) {
+        *metadataRegisteredOut = false;
+    }
+    QJsonParseError parseError;
+    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
+        if (errorOut) {
+            *errorOut = u"The response was not valid JSON."_s;
+        }
+        return false;
+    }
+
+    const QJsonObject root = document.object();
+    const QJsonValue apiError = root.value(u"error"_s);
+    if (!apiError.isUndefined() && !apiError.isNull()) {
+        if (errorOut) {
+            const QString message = apiError.isObject()
+                ? apiError.toObject().value(u"message"_s).toString()
+                : apiError.toString();
+            *errorOut = message.isEmpty() ? u"The provider rejected the API key."_s : message;
+        }
+        return false;
+    }
+
+    QStringList models;
+    QJsonArray entries = root.value(u"data"_s).toArray();
+    const bool fromData = !entries.isEmpty();
+    if (!fromData) {
+        entries = root.value(u"models"_s).toArray();
+    }
+
+    for (const QJsonValue &value : entries) {
+        const QJsonObject obj = value.toObject();
+        // Gemini native lists embedding/aqa/imagen models alongside chat models;
+        // exclude non-generateContent models when methods are advertised.
+        if (obj.contains(u"supportedGenerationMethods"_s)) {
+            const QJsonArray methods = obj.value(u"supportedGenerationMethods"_s).toArray();
+            if (!methods.isEmpty()) {
+                bool supportsChat = false;
+                for (const QJsonValue &m : methods) {
+                    if (m.toString() == u"generateContent"_s) {
+                        supportsChat = true;
+                        break;
+                    }
+                }
+                if (!supportsChat) {
+                    continue;
+                }
+            }
+        }
+        QString id = obj.value(u"id"_s).toString().trimmed();
+        if (id.isEmpty()) {
+            id = obj.value(u"name"_s).toString().trimmed();
+            if (id.startsWith(u"models/"_s)) {
+                id = id.mid(7);
+            }
+        }
+        if (id.isEmpty()) {
+            id = obj.value(u"model"_s).toString().trimmed();
+        }
+        if (!id.isEmpty() && !models.contains(id)) {
+            models.append(id);
+        }
+    }
+
+    // Any catalogue entry carrying limits, pricing, or capabilities teaches the
+    // resolver the live context window, output limit, pricing and thinking
+    // effort levels. A plain {"id": ...} list carries none of that and must not
+    // turn unknown models into "known" fallbacks.
+    bool hasMetadata = false;
+    for (const QJsonValue &value : entries) {
+        if (ModelProfiles::hasCatalogMetadata(value.toObject())) {
+            hasMetadata = true;
+            break;
+        }
+    }
+    if (hasMetadata) {
+        ModelProfiles::registerModels(provider, entries);
+        if (metadataRegisteredOut) {
+            *metadataRegisteredOut = true;
+        }
+    }
+
+    models.sort(Qt::CaseInsensitive);
+    if (modelsOut) {
+        *modelsOut = models;
+    }
+    return true;
+}
+
+void LlmClient::fetchModelMetadata(Provider provider, const QString &model)
+{
+    Settings providerSettings = m_settings;
+    providerSettings.provider = provider;
+    const QString key = apiKeyFor(providerSettings).trimmed();
+    const bool allowKeylessLocal = provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings));
+
+    if (provider == Provider::Grok) {
+        if (!key.isEmpty() && !ModelProfiles::hasRegisteredModels(Provider::Grok)) {
+            fetchGrokLanguageModels(providerSettings, key);
+        }
+        return;
+    }
+
+    if (provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(providerSettings))) {
+        fetchLocalServerMetadata(providerSettings, model);
+        return;
+    }
+
+    if (providerSupportsModelListing(provider)
+        && !ModelProfiles::hasRegisteredModels(provider)
+        && !m_catalogFetched.contains(provider)
+        && !m_catalogReplies.contains(provider)
+        && (!key.isEmpty() || allowKeylessLocal)) {
+        fetchModels(provider);
+    }
+}
+
+void LlmClient::fetchGrokLanguageModels(const Settings &providerSettings, const QString &key)
+{
+    if (key.isEmpty()) {
+        return;
+    }
+    const QString url = joinApiEndpoint(providerBaseUrl(providerSettings), u"/language-models"_s);
+    QNetworkRequest request{QUrl(url)};
+    applyAuthHeaders(request, ApiFormat::OpenAICompatible, key);
+    request.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+    request.setTransferTimeout(kRequestIdleTimeoutMs);
+
+    QNetworkReply *reply = ensureNam()->get(request);
+    reply->setParent(this);
+    m_modelReplies.append(reply);
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        m_modelReplies.removeAll(reply);
+        constexpr qint64 kMaxMetaBytes = 4 * 1024 * 1024;
+        const bool ok = reply->error() == QNetworkReply::NoError
+            && replyBodyWithinLimit(reply, kMaxMetaBytes);
+        const QByteArray body = ok ? reply->readAll() : QByteArray();
+        reply->deleteLater();
+        if (!ok || body.isEmpty()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(body);
+        if (!doc.isObject()) {
+            return;
+        }
+        QJsonArray entries = doc.object().value(u"models"_s).toArray();
+        if (entries.isEmpty()) {
+            entries = doc.object().value(u"data"_s).toArray();
+        }
+        bool updated = false;
+        for (const QJsonValue &v : entries) {
+            const QJsonObject obj = v.toObject();
+            if (ModelProfiles::hasCatalogMetadata(obj)) {
+                updated = ModelProfiles::mergeModel(Provider::Grok, obj) || updated;
+            }
+        }
+        if (updated) {
+            Q_EMIT modelMetadataUpdated(Provider::Grok);
+        }
+    });
+}
+
+void LlmClient::fetchLocalServerMetadata(const Settings &providerSettings, const QString &model)
+{
+    const QUrl baseUrl(providerBaseUrl(providerSettings));
+    if (!baseUrl.isValid() || baseUrl.host().isEmpty()) {
+        return;
+    }
+    QUrl origin;
+    origin.setScheme(baseUrl.scheme());
+    origin.setHost(baseUrl.host());
+    if (baseUrl.port() > 0) {
+        origin.setPort(baseUrl.port());
+    }
+    const QString key = apiKeyFor(providerSettings).trimmed();
+
+    // 1. Ollama /api/show returns exact context_length (in model_info) and
+    // capabilities (["completion", "tools", "thinking"]) for the active model.
+    const QString trimmedModel = model.trimmed();
+    if (!trimmedModel.isEmpty()) {
+        QUrl showUrl = origin;
+        showUrl.setPath(u"/api/show"_s);
+        QNetworkRequest showReq{showUrl};
+        showReq.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+        showReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+        showReq.setTransferTimeout(15000);
+        if (!key.isEmpty()) {
+            applyAuthHeaders(showReq, ApiFormat::OpenAICompatible, key);
+        }
+        const QByteArray payload = QJsonDocument(QJsonObject{{u"name"_s, trimmedModel}})
+            .toJson(QJsonDocument::Compact);
+        QNetworkReply *showReply = ensureNam()->post(showReq, payload);
+        showReply->setParent(this);
+        m_modelReplies.append(showReply);
+        connect(showReply, &QNetworkReply::finished, this, [this, showReply, trimmedModel]() {
+            m_modelReplies.removeAll(showReply);
+            constexpr qint64 kMaxShowBytes = 2 * 1024 * 1024;
+            const bool ok = showReply->error() == QNetworkReply::NoError
+                && replyBodyWithinLimit(showReply, kMaxShowBytes);
+            const QByteArray body = ok ? showReply->readAll() : QByteArray();
+            showReply->deleteLater();
+            if (!ok || body.isEmpty()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(body);
+            if (!doc.isObject()) {
+                return;
+            }
+            QJsonObject entry = doc.object();
+            if (!ModelProfiles::hasCatalogMetadata(entry)) {
+                return;
+            }
+            entry.insert(u"id"_s, trimmedModel);
+            if (ModelProfiles::mergeModel(Provider::OpenAICompatible, entry)) {
+                Q_EMIT modelMetadataUpdated(Provider::OpenAICompatible);
+            }
+        });
+    }
+
+    // 2. LM Studio /api/v0/models returns max_context_length and
+    // loaded_context_length for every served model.
+    if (!ModelProfiles::hasRegisteredModels(Provider::OpenAICompatible)) {
+        QUrl lmsUrl = origin;
+        lmsUrl.setPath(u"/api/v0/models"_s);
+        QNetworkRequest lmsReq{lmsUrl};
+        lmsReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
+        lmsReq.setTransferTimeout(15000);
+        if (!key.isEmpty()) {
+            applyAuthHeaders(lmsReq, ApiFormat::OpenAICompatible, key);
+        }
+        QNetworkReply *lmsReply = ensureNam()->get(lmsReq);
+        lmsReply->setParent(this);
+        m_modelReplies.append(lmsReply);
+        connect(lmsReply, &QNetworkReply::finished, this, [this, lmsReply]() {
+            m_modelReplies.removeAll(lmsReply);
+            constexpr qint64 kMaxMetaBytes = 4 * 1024 * 1024;
+            const bool ok = lmsReply->error() == QNetworkReply::NoError
+                && replyBodyWithinLimit(lmsReply, kMaxMetaBytes);
+            const QByteArray body = ok ? lmsReply->readAll() : QByteArray();
+            lmsReply->deleteLater();
+            if (!ok || body.isEmpty()) {
+                return;
+            }
+            const QJsonDocument doc = QJsonDocument::fromJson(body);
+            if (!doc.isObject()) {
+                return;
+            }
+            const QJsonArray entries = doc.object().value(u"data"_s).toArray();
+            bool updated = false;
+            for (const QJsonValue &v : entries) {
+                const QJsonObject obj = v.toObject();
+                if (ModelProfiles::hasCatalogMetadata(obj)) {
+                    updated = ModelProfiles::mergeModel(Provider::OpenAICompatible, obj) || updated;
+                }
+            }
+            if (updated) {
+                Q_EMIT modelMetadataUpdated(Provider::OpenAICompatible);
+            }
+        });
+    }
+}
+
 void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)
 {
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -1983,99 +2545,43 @@ void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)
     const QByteArray body = reply->readAll();
     reply->deleteLater();
 
-    QJsonParseError parseError;
-    const QJsonDocument document = QJsonDocument::fromJson(body, &parseError);
-    if (!ok || parseError.error != QJsonParseError::NoError || !document.isObject()) {
-        const QString detail = !ok ? networkError : u"The response was not valid JSON."_s;
-        Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(detail));
-        return;
-    }
-
-    const QJsonObject root = document.object();
-    const QJsonValue apiError = root.value(u"error"_s);
-    if (!apiError.isUndefined() && !apiError.isNull()) {
-        const QString message = apiError.isObject() ? apiError.toObject().value(u"message"_s).toString() : apiError.toString();
-        Q_EMIT modelsFailed(provider, message.isEmpty() ? u"The provider rejected the API key."_s : message);
+    if (!ok) {
+        Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(networkError));
         return;
     }
 
     QStringList models;
-    
-    // Determine API format for parsing models response
-    ApiFormat apiFormat = ApiFormat::OpenAICompatible;
-    if (provider == Provider::Acp) {
-        apiFormat = m_settings.apiFormat;
-    } else if (provider == Provider::ClaudeCompatible) {
-        apiFormat = ApiFormat::AnthropicCompatible;
+    bool metadataRegistered = false;
+    QString parseError;
+    if (!ingestModelListPayload(provider, body, &models, &metadataRegistered, &parseError)) {
+        const QString detail = parseError.isEmpty() ? u"The response was not valid JSON."_s : parseError;
+        if (detail == u"The response was not valid JSON."_s) {
+            Q_EMIT modelsFailed(provider, u"Could not load models (HTTP %1): %2"_s.arg(status).arg(detail));
+        } else {
+            Q_EMIT modelsFailed(provider, detail);
+        }
+        return;
     }
 
-    switch (apiFormat) {
-    case ApiFormat::AnthropicCompatible:
-        // Anthropic returns models in a different format
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    case ApiFormat::AcpNative:
-        // ACP Native format - similar to OpenAI
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    case ApiFormat::OpenAICompatible:
-    default:
-        // OpenAI format
-        for (const QJsonValue &value : root.value(u"data"_s).toArray()) {
-            const QString id = value.toObject().value(u"id"_s).toString().trimmed();
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-        break;
-    }
-
-    // Gemini's native catalogue uses {"models":[{"name":"models/gemini-…"}]}
-    // instead of the OpenAI {"data":[…]} envelope.
-    if (models.isEmpty()) {
-        for (const QJsonValue &value : root.value(u"models"_s).toArray()) {
-            QString id = value.toObject().value(u"name"_s).toString().trimmed();
-            if (id.startsWith(u"models/"_s)) {
-                id = id.mid(7);
-            }
-            if (!id.isEmpty() && !models.contains(id)) {
-                models.append(id);
-            }
-        }
-    }
-
-    // A catalogue that carries models.dev metadata (OpenCode Console does)
-    // teaches the resolver the real window, prices, cache support and thinking
-    // levels. A plain OpenAI-style {"id": ...} list carries none of that and
-    // must not turn unknown models into "known" fallbacks.
-    const QJsonArray entries = root.value(u"data"_s).toArray();
-    bool hasMetadata = false;
-    for (const QJsonValue &value : entries) {
-        const QJsonObject entry = value.toObject();
-        if (entry.contains(u"limit"_s) || entry.contains(u"cost"_s)
-            || entry.contains(u"capabilities"_s) || entry.contains(u"family"_s)) {
-            hasMetadata = true;
-            break;
-        }
-    }
-    if (hasMetadata) {
-        ModelProfiles::registerModels(provider, entries);
-    }
-
-    models.sort(Qt::CaseInsensitive);
     if (models.isEmpty()) {
         Q_EMIT modelsFailed(provider, u"The provider did not return any available models."_s);
         return;
+    }
+    m_catalogFetched.insert(provider);
+    if (metadataRegistered) {
+        Q_EMIT modelMetadataUpdated(provider);
+    } else {
+        // Providers whose /models endpoint only returns ids (xAI /v1/models,
+        // Ollama /v1/models, LM Studio /v1/models) expose richer metadata on a
+        // companion endpoint. Probe it asynchronously without delaying the list.
+        Settings providerSettings = m_settings;
+        providerSettings.provider = provider;
+        if (provider == Provider::Grok) {
+            fetchGrokLanguageModels(providerSettings, apiKeyFor(providerSettings).trimmed());
+        } else if (provider == Provider::OpenAICompatible
+                   && isLocalLoopbackUrl(providerBaseUrl(providerSettings))) {
+            fetchLocalServerMetadata(providerSettings, modelFor(providerSettings));
+        }
     }
     Q_EMIT modelsReceived(provider, models);
 }
@@ -2144,7 +2650,11 @@ bool LlmClient::applySseChunk(const CompletionChunk &chunk)
         Q_EMIT textDelta(chunk.contentDelta);
     }
     if (!chunk.thinkingDelta.isEmpty()) {
+        m_sawThinking = true;
         Q_EMIT thinkingDelta(chunk.thinkingDelta);
+    }
+    if (!chunk.thinkingSignatureDelta.isEmpty()) {
+        Q_EMIT thinkingSignatureDelta(chunk.thinkingSignatureDelta);
     }
     if (!chunk.completedTools.isEmpty()) {
         m_completedTools.append(chunk.completedTools);
@@ -2466,10 +2976,14 @@ void LlmClient::handleFinished()
             return;
         }
         if (m_sawDone) {
-            // The provider closed the stream without saying anything. Completing
-            // here would end the turn with a blank reply, which looks like the
-            // agent lost the answer rather than that the provider failed.
-            finalError = u"The provider returned an empty response."_s;
+            if (m_sawThinking) {
+                finalError = u"The model spent its output token budget on reasoning without producing a final response. Try increasing Max Tokens or lowering Reasoning Effort."_s;
+            } else {
+                // The provider closed the stream without saying anything. Completing
+                // here would end the turn with a blank reply, which looks like the
+                // agent lost the answer rather than that the provider failed.
+                finalError = u"The provider returned an empty response."_s;
+            }
         }
     }
     if (finalError.isEmpty()) {
@@ -2517,7 +3031,67 @@ void LlmClient::handleFinished()
                         emitCompletedOnce();
                         return;
                     }
-                    finalError = u"The provider returned an unexpected response format."_s;
+                    // Non-streaming Anthropic JSON fallback (proxies that buffer SSE)
+                    const QJsonArray anthropicContent = root.value(u"content"_s).toArray();
+                    if (!anthropicContent.isEmpty() && root.value(u"type"_s).toString() == u"message"_s) {
+                        QString textOut;
+                        QList<ToolCall> tools;
+                        for (const QJsonValue &v : anthropicContent) {
+                            const QJsonObject block = v.toObject();
+                            const QString btype = block.value(u"type"_s).toString();
+                            if (btype == u"text"_s) {
+                                textOut += block.value(u"text"_s).toString();
+                            } else if (btype == u"thinking"_s) {
+                                const QString t = block.value(u"thinking"_s).toString();
+                                if (!t.isEmpty()) {
+                                    m_sawThinking = true;
+                                    Q_EMIT thinkingDelta(t);
+                                }
+                                const QString sig = block.value(u"signature"_s).toString();
+                                if (!sig.isEmpty()) {
+                                    Q_EMIT thinkingSignatureDelta(sig);
+                                }
+                            } else if (btype == u"tool_use"_s) {
+                                ToolCall tool;
+                                tool.id = block.value(u"id"_s).toString();
+                                tool.name = block.value(u"name"_s).toString();
+                                if (block.value(u"input"_s).isObject()) {
+                                    tool.arguments = block.value(u"input"_s).toObject();
+                                    tool.argumentsJson = QString::fromUtf8(
+                                        QJsonDocument(tool.arguments).toJson(QJsonDocument::Compact));
+                                }
+                                if (!tool.name.isEmpty()) {
+                                    tools.append(tool);
+                                }
+                            }
+                        }
+                        if (!textOut.isEmpty()) {
+                            m_text = textOut;
+                            Q_EMIT textDelta(textOut);
+                        }
+                        if (!textOut.isEmpty() || !tools.isEmpty()) {
+                            m_completedTools = tools;
+                            emitCompletedOnce();
+                            return;
+                        }
+                    }
+                    // Non-streaming Gemini JSON fallback
+                    if (!root.value(u"candidates"_s).toArray().isEmpty()) {
+                        QHash<int, ToolCall> acc;
+                        const CompletionChunk chunk = parseSseLine(m_responseBody, &acc);
+                        if (chunk.error.isEmpty()) {
+                            applySseChunk(chunk);
+                            if (!m_text.isEmpty() || !m_completedTools.isEmpty()) {
+                                emitCompletedOnce();
+                                return;
+                            }
+                        } else {
+                            finalError = chunk.error;
+                        }
+                    }
+                    if (finalError.isEmpty()) {
+                        finalError = u"The provider returned an unexpected response format."_s;
+                    }
                 }
             } else {
                 finalError = u"The provider returned an invalid response."_s;

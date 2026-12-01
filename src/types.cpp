@@ -14,6 +14,7 @@
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QUrl>
 #include <KLocalizedString>
 
 #include <algorithm>
@@ -969,6 +970,17 @@ bool providerRequiresApiKey(const Settings &settings, Provider provider)
     return true;
 }
 
+bool isLocalLoopbackUrl(const QString &urlText)
+{
+    const QUrl url(urlText.trimmed());
+    if (!url.isValid()) {
+        return false;
+    }
+    const QString host = url.host().trimmed().toLower();
+    return host == u"localhost"_s || host == u"127.0.0.1"_s
+        || host == u"::1"_s || host == u"[::1]"_s;
+}
+
 bool providerIsSelectable(const Settings &settings, Provider provider)
 {
     if (provider == Provider::Acp) {
@@ -976,7 +988,19 @@ bool providerIsSelectable(const Settings &settings, Provider provider)
     }
     Settings copy = settings;
     copy.provider = provider;
-    return !apiKeyFor(copy).trimmed().isEmpty();
+    if (!apiKeyFor(copy).trimmed().isEmpty()) {
+        return true;
+    }
+    // Local loopback OpenAI-compatible servers (Ollama, LM Studio, llama.cpp,
+    // vLLM) work without an API key once the user selects the provider or
+    // configures a model for it.
+    if (provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(copy))
+        && (settings.provider == Provider::OpenAICompatible
+            || !settings.openaiCompatibleModel.trimmed().isEmpty())) {
+        return true;
+    }
+    return false;
 }
 
 QString permissionModeId(PermissionMode mode)

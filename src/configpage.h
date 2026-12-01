@@ -111,6 +111,8 @@ private:
     QWidget *buildVoiceTab();
 
     void resetProvidersTab();
+    Settings currentProviderSettings(Provider provider) const;
+    static bool canFetchProviderModels(const Settings &settings, Provider provider);
     void resetSecurityTab();
     void resetAgentTab();
     void resetModesTab();

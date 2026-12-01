@@ -192,6 +192,9 @@ struct ChatMessage {
     // Hidden reasoning emitted by the model before the visible answer. Kept
     // separate so it can be collapsed in the transcript without losing context.
     QString thinking;
+    // Opaque signature attached to an Anthropic thinking block so extended or
+    // adaptive thinking can be replayed across multi-step tool-use turns.
+    QString thinkingSignature;
     // Optional structured plan attached to an assistant message. Rendered as a
     // checklist that is checked off as each step is completed.
     QJsonArray plan;
@@ -215,11 +218,15 @@ struct ToolCall {
     QString name;
     QString argumentsJson;
     QJsonObject arguments;
+    // Opaque Gemini 2.5/3 thought signature attached to a functionCall part;
+    // must be echoed back when replaying the assistant tool call turn.
+    QString thoughtSignature;
 };
 
 struct CompletionChunk {
     QString contentDelta;
     QString thinkingDelta;
+    QString thinkingSignatureDelta;
     QList<ToolCall> completedTools;
     bool finished = false;
     QString finishReason;
@@ -642,6 +649,9 @@ bool providerSupportsModelListing(Provider provider);
 // True when Kate talks to an ACP agent over stdio JSON-RPC.
 bool usesAcpNative(const Settings &settings);
 // False for ACP native: agents typically authenticate through their own CLI login.
+// True when the URL targets a loopback host (localhost, 127.0.0.1, ::1) where
+// local servers such as Ollama, LM Studio, or vLLM run without an API key.
+bool isLocalLoopbackUrl(const QString &urlText);
 bool providerRequiresApiKey(const Settings &settings, Provider provider);
 bool providerIsSelectable(const Settings &settings, Provider provider);
 

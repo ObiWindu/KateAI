@@ -3,10 +3,15 @@
 #include "modes.h"
 #include "types.h"
 
+#include <QCoreApplication>
 #include <QHash>
 #include <QJsonDocument>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QTest>
+#include <QTimer>
+#include <cstring>
 
 using namespace Qt::Literals::StringLiterals;
 using namespace KateAi;
@@ -32,6 +37,10 @@ public:
     QJsonObject openAiBody(const QList<ChatMessage> &messages, const QString &model)
     {
         return buildOpenAIRequest(messages, model);
+    }
+    QJsonObject anthropicBody(const QList<ChatMessage> &messages, const QString &model)
+    {
+        return buildAnthropicRequest(messages, model);
     }
 };
 } // namespace KateAi
@@ -719,6 +728,374 @@ private Q_SLOTS:
         // 0 means "no trimming" and must never collapse the history.
         const QList<ChatMessage> untouched = compressMessageHistory(messages, 0, 1000000, true);
         QCOMPARE(untouched.size(), messages.size());
+    }
+
+    void openAiReasoningUsesMaxCompletionTokensAndOmitsSampling()
+    {
+        TestableLlmClient client;
+        Settings settings;
+        settings.provider = Provider::OpenAI;
+        settings.maxTokens = 16000;
+        settings.reasoningEffort = u"minimal"_s;
+        client.setSettings(settings);
+
+        QList<ChatMessage> messages;
+        ChatMessage user;
+        user.role = ChatMessage::Role::User;
+        user.content = u"Solve this"_s;
+        messages.append(user);
+
+        const QJsonObject o3Body = client.openAiBody(messages, u"o3"_s);
+        QCOMPARE(o3Body.value(u"max_completion_tokens"_s).toInt(), 16000);
+        QVERIFY(!o3Body.contains(u"max_tokens"_s));
+        QVERIFY(!o3Body.contains(u"temperature"_s));
+        QVERIFY(!o3Body.contains(u"top_p"_s));
+        QCOMPARE(o3Body.value(u"reasoning_effort"_s).toString(), u"low"_s);
+
+        settings.reasoningEffort = u"high"_s;
+        client.setSettings(settings);
+        const QJsonObject gpt41Body = client.openAiBody(messages, u"gpt-4.1"_s);
+        QCOMPARE(gpt41Body.value(u"max_tokens"_s).toInt(), 16000);
+        QVERIFY(!gpt41Body.contains(u"max_completion_tokens"_s));
+        QVERIFY(gpt41Body.contains(u"temperature"_s));
+        QVERIFY(!gpt41Body.contains(u"reasoning_effort"_s));
+    }
+
+    void anthropicUsesObjectToolChoiceAndAdaptiveEffort()
+    {
+        TestableLlmClient client;
+        Settings settings;
+        settings.provider = Provider::ClaudeCompatible;
+        settings.reasoningEffort = u"high"_s;
+        client.setSettings(settings);
+
+        QList<ChatMessage> messages;
+        ChatMessage user;
+        user.role = ChatMessage::Role::User;
+        user.content = u"Inspect main.cpp"_s;
+        messages.append(user);
+
+        const QJsonObject body = client.anthropicBody(messages, u"claude-opus-4-6"_s);
+        QVERIFY(body.value(u"tool_choice"_s).isObject());
+        QCOMPARE(body.value(u"tool_choice"_s).toObject().value(u"type"_s).toString(), u"auto"_s);
+        QCOMPARE(body.value(u"output_config"_s).toObject().value(u"effort"_s).toString(), u"high"_s);
+        QCOMPARE(body.value(u"thinking"_s).toObject().value(u"type"_s).toString(), u"adaptive"_s);
+        QCOMPARE(body.value(u"temperature"_s).toDouble(), 1.0);
+        QVERIFY(!body.contains(u"top_p"_s));
+
+        // Signature delta is parsed separately from thinkingDelta and replayed on assistant turns.
+        QHash<int, ToolCall> acc;
+        const CompletionChunk sigChunk = LlmClient::parseSseLine(
+            QByteArray("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc123\"}}"),
+            &acc);
+        QVERIFY(sigChunk.thinkingDelta.isEmpty());
+        QCOMPARE(sigChunk.thinkingSignatureDelta, u"sig_abc123"_s);
+
+        ChatMessage assistant;
+        assistant.role = ChatMessage::Role::Assistant;
+        assistant.thinking = u"checking file"_s;
+        assistant.thinkingSignature = u"sig_abc123"_s;
+        assistant.toolCalls = QJsonArray{QJsonObject{
+            {u"id"_s, u"toolu_1"_s},
+            {u"type"_s, u"function"_s},
+            {u"function"_s, QJsonObject{{u"name"_s, u"read_file"_s}, {u"arguments"_s, u"{\"path\":\"main.cpp\"}"_s}}}}};
+        messages.append(assistant);
+        ChatMessage toolResult;
+        toolResult.role = ChatMessage::Role::Tool;
+        toolResult.toolCallId = u"toolu_1"_s;
+        toolResult.name = u"read_file"_s;
+        toolResult.content = u"int main() {}"_s;
+        messages.append(toolResult);
+
+        const QJsonObject followUp = client.anthropicBody(messages, u"claude-opus-4-6"_s);
+        const QJsonArray turns = followUp.value(u"messages"_s).toArray();
+        QCOMPARE(turns.size(), 3);
+        const QJsonArray assistantBlocks = turns.at(1).toObject().value(u"content"_s).toArray();
+        QCOMPARE(assistantBlocks.first().toObject().value(u"type"_s).toString(), u"thinking"_s);
+        QCOMPARE(assistantBlocks.first().toObject().value(u"signature"_s).toString(), u"sig_abc123"_s);
+    }
+
+    void geminiDynamicThinkingConfigAndThoughtSignatureRoundTrip()
+    {
+        TestableLlmClient client;
+        Settings settings;
+        settings.provider = Provider::OpenAICompatible;
+        settings.openaiCompatibleUrl = u"https://generativelanguage.googleapis.com/v1beta/openai"_s;
+        settings.reasoningEffort = u"high"_s;
+        client.setSettings(settings);
+
+        QList<ChatMessage> messages;
+        ChatMessage user;
+        user.role = ChatMessage::Role::User;
+        user.content = u"Check main.cpp"_s;
+        messages.append(user);
+
+        const QJsonObject gem3Body = client.geminiBody(messages, u"gemini-3-pro"_s, QString());
+        const QJsonObject gem3Thinking = gem3Body.value(u"generationConfig"_s).toObject()
+                                             .value(u"thinkingConfig"_s).toObject();
+        QCOMPARE(gem3Thinking.value(u"thinkingLevel"_s).toString(), u"HIGH"_s);
+        QVERIFY(gem3Thinking.value(u"includeThoughts"_s).toBool());
+
+        settings.reasoningEffort = u"none"_s;
+        client.setSettings(settings);
+        const QJsonObject gem25Flash = client.geminiBody(messages, u"gemini-2.5-flash"_s, QString());
+        const QJsonObject flashThinking = gem25Flash.value(u"generationConfig"_s).toObject()
+                                              .value(u"thinkingConfig"_s).toObject();
+        QCOMPARE(flashThinking.value(u"thinkingBudget"_s).toInt(), 0);
+        QVERIFY(!flashThinking.value(u"includeThoughts"_s).toBool());
+
+        // thoughtSignature is parsed on functionCall and echoed on replay.
+        QHash<int, ToolCall> acc;
+        const CompletionChunk fcChunk = LlmClient::parseSseLine(
+            QByteArray("data: {\"candidates\":[{\"content\":{\"role\":\"model\","
+                       "\"parts\":[{\"functionCall\":{\"name\":\"read_file\","
+                       "\"args\":{\"path\":\"main.cpp\"}},\"thoughtSignature\":\"tsig_xyz\"}]},"
+                       "\"finishReason\":\"STOP\"}]}"),
+            &acc);
+        QCOMPARE(fcChunk.completedTools.size(), 1);
+        QCOMPARE(fcChunk.completedTools.first().thoughtSignature, u"tsig_xyz"_s);
+
+        ChatMessage assistant;
+        assistant.role = ChatMessage::Role::Assistant;
+        assistant.toolCalls = QJsonArray{QJsonObject{
+            {u"id"_s, u"call_1"_s},
+            {u"type"_s, u"function"_s},
+            {u"thoughtSignature"_s, u"tsig_xyz"_s},
+            {u"function"_s, QJsonObject{{u"name"_s, u"read_file"_s}, {u"arguments"_s, u"{\"path\":\"main.cpp\"}"_s}}}}};
+        messages.append(assistant);
+        const QJsonObject replay = client.geminiBody(messages, u"gemini-3-pro"_s, QString());
+        const QJsonArray contents = replay.value(u"contents"_s).toArray();
+        const QJsonObject callPart = contents.at(1).toObject().value(u"parts"_s).toArray().first().toObject();
+        QCOMPARE(callPart.value(u"thoughtSignature"_s).toString(), u"tsig_xyz"_s);
+    }
+
+    void deepSeekThinkingToggleAndReasoningContentReplay()
+    {
+        TestableLlmClient client;
+        Settings settings;
+        settings.provider = Provider::DeepSeek;
+        settings.reasoningEffort = u"high"_s;
+        client.setSettings(settings);
+
+        QList<ChatMessage> messages;
+        ChatMessage oldUser;
+        oldUser.role = ChatMessage::Role::User;
+        oldUser.content = u"First question"_s;
+        messages.append(oldUser);
+        ChatMessage oldAssistant;
+        oldAssistant.role = ChatMessage::Role::Assistant;
+        oldAssistant.thinking = u"old reasoning"_s;
+        oldAssistant.content = u"First answer"_s;
+        messages.append(oldAssistant);
+
+        ChatMessage currentUser;
+        currentUser.role = ChatMessage::Role::User;
+        currentUser.content = u"Read main.cpp"_s;
+        messages.append(currentUser);
+        ChatMessage currentAssistant;
+        currentAssistant.role = ChatMessage::Role::Assistant;
+        currentAssistant.thinking = u"active turn reasoning"_s;
+        currentAssistant.toolCalls = QJsonArray{QJsonObject{
+            {u"id"_s, u"call_1"_s},
+            {u"type"_s, u"function"_s},
+            {u"function"_s, QJsonObject{{u"name"_s, u"read_file"_s}, {u"arguments"_s, u"{\"path\":\"main.cpp\"}"_s}}}}};
+        messages.append(currentAssistant);
+        ChatMessage toolMsg;
+        toolMsg.role = ChatMessage::Role::Tool;
+        toolMsg.toolCallId = u"call_1"_s;
+        toolMsg.name = u"read_file"_s;
+        toolMsg.content = u"ok"_s;
+        messages.append(toolMsg);
+
+        const QJsonObject chatBody = client.openAiBody(messages, u"deepseek-chat"_s);
+        QCOMPARE(chatBody.value(u"thinking"_s).toObject().value(u"type"_s).toString(), u"enabled"_s);
+        QVERIFY(!chatBody.contains(u"reasoning_effort"_s));
+
+        const QJsonObject reasonerBody = client.openAiBody(messages, u"deepseek-reasoner"_s);
+        QVERIFY(!reasonerBody.contains(u"temperature"_s));
+        QVERIFY(!reasonerBody.contains(u"reasoning_effort"_s));
+        const QJsonArray encoded = reasonerBody.value(u"messages"_s).toArray();
+        QVERIFY(!encoded.at(1).toObject().contains(u"reasoning_content"_s));
+        QCOMPARE(encoded.at(3).toObject().value(u"reasoning_content"_s).toString(),
+                 u"active turn reasoning"_s);
+    }
+
+    void openRouterKiloCatalogIngestionAndLocalLoopback()
+    {
+        QStringList models;
+        bool registered = false;
+        const QByteArray openRouterPayload =
+            "{\"data\":[{\"id\":\"vendor/think-1\",\"context_length\":262144,"
+            "\"supported_parameters\":[\"tools\",\"reasoning\"]},"
+            "{\"id\":\"vendor/no-think\",\"context_length\":32000,"
+            "\"supported_parameters\":[\"tools\"]}]}";
+        QVERIFY(LlmClient::ingestModelListPayload(
+            Provider::OpenRouter, openRouterPayload, &models, &registered));
+        QVERIFY(registered);
+        QCOMPARE(models, (QStringList{u"vendor/no-think"_s, u"vendor/think-1"_s}));
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"vendor/think-1"_s), 262144);
+
+        TestableLlmClient client;
+        Settings settings;
+        settings.provider = Provider::OpenRouter;
+        settings.reasoningEffort = u"high"_s;
+        client.setSettings(settings);
+        QList<ChatMessage> messages;
+        ChatMessage user;
+        user.role = ChatMessage::Role::User;
+        user.content = u"Hi"_s;
+        messages.append(user);
+
+        const QJsonObject thinkBody = client.openAiBody(messages, u"vendor/think-1"_s);
+        QCOMPARE(thinkBody.value(u"reasoning"_s).toObject().value(u"effort"_s).toString(), u"high"_s);
+        const QJsonObject plainBody = client.openAiBody(messages, u"vendor/no-think"_s);
+        QVERIFY(!plainBody.contains(u"reasoning"_s));
+        QVERIFY(!plainBody.contains(u"reasoning_effort"_s));
+
+        settings.provider = Provider::Kilo;
+        client.setSettings(settings);
+        const QJsonObject kiloBody = client.openAiBody(messages, u"claude-sonnet-4"_s);
+        QVERIFY(kiloBody.value(u"stream_options"_s).toObject().value(u"include_usage"_s).toBool());
+
+        QVERIFY(LlmClient::isLocalLoopbackUrl(u"http://localhost:11434/v1"_s));
+        QVERIFY(LlmClient::isLocalLoopbackUrl(u"http://127.0.0.1:1234/v1"_s));
+        QVERIFY(!LlmClient::isLocalLoopbackUrl(u"https://api.openai.com/v1"_s));
+
+        ModelProfiles::clearRegisteredModels(Provider::OpenRouter);
+    }
+
+    void modelFetchesSurviveAbortAndAvoidRedundantMetadataRefetches()
+    {
+        class MockReply : public QNetworkReply
+        {
+        public:
+            MockReply(const QNetworkRequest &req, const QByteArray &body, QObject *parent = nullptr)
+                : QNetworkReply(parent)
+                , m_body(body)
+            {
+                setRequest(req);
+                setUrl(req.url());
+                setOperation(QNetworkAccessManager::GetOperation);
+                setAttribute(QNetworkRequest::HttpStatusCodeAttribute, 200);
+                setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+                setOpenMode(QIODevice::ReadOnly);
+                QTimer::singleShot(0, this, [this]() {
+                    if (m_aborted) {
+                        return;
+                    }
+                    setFinished(true);
+                    Q_EMIT readyRead();
+                    Q_EMIT finished();
+                });
+            }
+
+            void abort() override
+            {
+                m_aborted = true;
+            }
+
+            qint64 bytesAvailable() const override
+            {
+                return m_body.size() - m_offset + QIODevice::bytesAvailable();
+            }
+
+        protected:
+            qint64 readData(char *data, qint64 maxSize) override
+            {
+                if (m_offset >= m_body.size()) {
+                    return -1;
+                }
+                const qint64 n = qMin<qint64>(maxSize, m_body.size() - m_offset);
+                std::memcpy(data, m_body.constData() + m_offset, static_cast<size_t>(n));
+                m_offset += n;
+                return n;
+            }
+
+        private:
+            QByteArray m_body;
+            qint64 m_offset = 0;
+            bool m_aborted = false;
+        };
+
+        class MockNam : public QNetworkAccessManager
+        {
+        public:
+            QHash<QString, QByteArray> responses;
+            QStringList requestedUrls;
+
+        protected:
+            QNetworkReply *createRequest(Operation op, const QNetworkRequest &request,
+                                         QIODevice *outgoingData = nullptr) override
+            {
+                Q_UNUSED(op)
+                Q_UNUSED(outgoingData)
+                const QString url = request.url().toString();
+                requestedUrls.append(url);
+                return new MockReply(request, responses.value(url), this);
+            }
+        };
+
+        MockNam nam;
+        nam.responses.insert(
+            u"https://openrouter.ai/api/v1/models"_s,
+            R"({"data":[{"id":"acme/big-context","context_length":262144}]})");
+        nam.responses.insert(
+            u"https://api.openai.com/v1/models"_s,
+            R"({"data":[{"id":"gpt-5"},{"id":"gpt-4.1"}]})");
+
+        LlmClient client;
+        client.setNetworkManager(&nam);
+        Settings s;
+        s.openrouterApiKey = u"sk-or-test"_s;
+        s.openaiApiKey = u"sk-openai-test"_s;
+        client.setSettings(s);
+
+        QHash<Provider, QStringList> received;
+        int metaUpdates = 0;
+        QObject::connect(&client, &LlmClient::modelsReceived, &client,
+                         [&received](Provider provider, const QStringList &models) {
+                             received.insert(provider, models);
+                         });
+        QObject::connect(&client, &LlmClient::modelMetadataUpdated, &client,
+                         [&metaUpdates](Provider) {
+                             ++metaUpdates;
+                         });
+
+        // Simulate startup: fetchModels() runs, then restoreSession() calls abort()
+        // synchronously before the event loop ticks. Model fetches must survive!
+        client.fetchModels(Provider::OpenRouter);
+        client.fetchModels(Provider::OpenAI);
+        QVERIFY(client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(client.isFetchingModels(Provider::OpenAI));
+
+        client.abort();
+        QVERIFY(client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(client.isFetchingModels(Provider::OpenAI));
+
+        QTRY_COMPARE(received.size(), 2);
+        QVERIFY(!client.isFetchingModels(Provider::OpenRouter));
+        QVERIFY(!client.isFetchingModels(Provider::OpenAI));
+        QCOMPARE(received.value(Provider::OpenRouter), (QStringList{u"acme/big-context"_s}));
+        QCOMPARE(received.value(Provider::OpenAI), (QStringList{u"gpt-4.1"_s, u"gpt-5"_s}));
+        QCOMPARE(metaUpdates, 1);
+        QCOMPARE(ModelProfiles::contextWindow(Provider::OpenRouter, u"acme/big-context"_s), 262144);
+
+        // Plain-ID providers (OpenAI) already fetched their catalogue; selecting a
+        // model and calling fetchModelMetadata() must NOT re-request /models.
+        const int callsBefore = nam.requestedUrls.size();
+        client.fetchModelMetadata(Provider::OpenAI, u"gpt-5"_s);
+        QCoreApplication::processEvents();
+        QCOMPARE(nam.requestedUrls.size(), callsBefore);
+
+        // Changing the OpenAI key invalidates the fetched flag so metadata/catalogue
+        // can be re-fetched for the new credentials.
+        s.openaiApiKey = u"sk-openai-new"_s;
+        client.setSettings(s);
+        client.fetchModelMetadata(Provider::OpenAI, u"gpt-5"_s);
+        QTRY_COMPARE(nam.requestedUrls.size(), callsBefore + 1);
+
+        ModelProfiles::clearRegisteredModels(Provider::OpenRouter);
+        ModelProfiles::clearRegisteredModels(Provider::OpenAI);
     }
 };
 

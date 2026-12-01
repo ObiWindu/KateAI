@@ -434,18 +434,34 @@ AgentLoop::AgentLoop(QObject *parent)
         m_currentThinking += kept;
         Q_EMIT thinkingDelta(kept);
     });
+    connect(&m_client, &LlmClient::thinkingSignatureDelta, this, [this](const QString &delta) {
+        constexpr qsizetype kMaxSignatureChars = 65536;
+        const qsizetype room = kMaxSignatureChars - m_currentThinkingSignature.size();
+        if (room > 0) {
+            m_currentThinkingSignature += delta.size() > room ? delta.left(room) : delta;
+        }
+    });
     connect(&m_client, &LlmClient::textReset, this, [this]() {
         // A retry replaces the answer that was streamed so far, including the
         // reasoning that belonged to the failed attempt. Keeping it would
         // concatenate two attempts and replay the mixture later.
         m_currentAssistant.clear();
         m_currentThinking.clear();
+        m_currentThinkingSignature.clear();
         Q_EMIT assistantReset();
     });
     connect(&m_client, &LlmClient::finished, this, &AgentLoop::onFinished);
     connect(&m_client, &LlmClient::failed, this, &AgentLoop::onFailed);
     connect(&m_client, &LlmClient::modelsReceived, this, &AgentLoop::modelsReceived);
     connect(&m_client, &LlmClient::modelsFailed, this, &AgentLoop::modelsFailed);
+    connect(&m_client, &LlmClient::modelMetadataUpdated, this, [this](Provider provider) {
+        if (provider == m_settings.provider) {
+            const QString model = modelFor(m_settings);
+            const ModelProfile profile = ModelProfiles::resolve(provider, model);
+            m_tokenCalibrator = Tokens::Calibrator(profile.tokenFactor);
+        }
+        Q_EMIT modelMetadataUpdated(provider);
+    });
     connect(&m_client, &LlmClient::usageReceived, this,
             [this](int inputTokens, int outputTokens, int cachedInputTokens,
                    int cacheWriteTokens) {
@@ -2716,16 +2732,28 @@ void AgentLoop::clearCheckpointWait()
     m_pendingAcpPrompt.clear();
 }
 
-void AgentLoop::markActionExecuted(const QString &signature)
+void AgentLoop::markActionExecuted(const ToolCall &call, const QString &signature)
 {
     m_actionsThisModelTurn.insert(signature);
-    // Bound the cross-turn repeat table. It is normally cleared by every
-    // mutation; a read-only turn can still accumulate one entry per call.
+    // Bound the cross-turn repeat tables. They are normally cleared by every
+    // state-advancing mutation; a read-only turn can still accumulate entries.
     constexpr int kMaxRepeatEntries = 4096;
     if (m_actionRepeatCounts.size() >= kMaxRepeatEntries) {
         m_actionRepeatCounts.clear();
+        m_actionLastStep.clear();
+        m_actionLastCompaction.clear();
+        m_readSignaturesByPath.clear();
     }
-    m_actionRepeatCounts.insert(QString::number(m_stateEpoch) + u"|"_s + signature, 1);
+    const QString stateSignature = QString::number(m_stateEpoch) + u"|"_s + signature;
+    m_actionRepeatCounts.insert(stateSignature, 1);
+    m_actionLastStep.insert(stateSignature, m_stepNumber);
+    m_actionLastCompaction.insert(stateSignature, m_compactionCount);
+    if (call.name == u"read_file"_s) {
+        const QString path = primaryPathForCall(call);
+        if (!path.isEmpty()) {
+            m_readSignaturesByPath[lockKeyForPath(path)].insert(stateSignature);
+        }
+    }
 }
 
 void AgentLoop::updateProjectGraph(const QString &filePath, const QString &content)
@@ -2967,11 +2995,11 @@ QString AgentLoop::systemPrompt() const
               u"2. Work incrementally: make the smallest coherent change, then observe the result before choosing another action.\n"_s
               u"3. Never assume an edit worked merely because the tool returned; use the tool output as evidence.\n"_s
               u"4. After any mutation, verify the affected file or behavior with a focused read, test, build, lint, or equivalent check.\n"_s
-              u"5. When verification fails, diagnose the actual failure and make a targeted repair; do not repeat the same failing action unchanged.\n"_s
+              u"5. When a tool or verification fails, diagnose the exact root cause and adapt your strategy (for example, re-read the target lines before retrying an edit, switch from edit_file to write_file if matching drifts, or run a narrower diagnostic command). Never repeat the same failing action unchanged.\n"_s
               u"6. Every successful tool result is an observation. Use it before choosing the next action; do not rerun a command just to obtain the same output.\n"_s
               u"6a. If output is truncated, do not rerun the same unbounded command or switch through equivalent commands. Request a specific file range, offset, search pattern, or output filter, then continue from the returned excerpt.\n"_s
               u"7. Do not repeat an identical tool action while the project state is unchanged. Prefer one purposeful tool step over speculative exploration.\n"_s
-              u"8. Treat permission denials, sandbox failures, and tool errors as real constraints. Choose a safe alternative rather than looping.\n"_s
+              u"8. Treat permission denials, sandbox failures, and tool errors as real constraints. Keep iterating with alternative approaches until the user's goal is achieved and verified; never stop mid-task because a step failed. Only stop early or use the question tool when genuinely blocked on missing external input or a user decision.\n"_s
               u"9. Before each tool batch, briefly tell the user in natural language what you are about to inspect, change, or verify (one short sentence; do not mention tool names, APIs, or internal controller mechanics).\n"_s
               u"10. After each tool batch, briefly explain what you learned or changed and what you will do next. Keep it conversational and useful; do not narrate every individual file operation.\n"_s
               u"10a. Do not silently jump from the user's request into tool calls. A useful progress turn sounds like: 'I’ll inspect the relevant code first, then I’ll make the smallest fix and run a focused check.'\n"_s
@@ -3102,10 +3130,8 @@ void AgentLoop::resetConversation()
     m_allowanceUsd = 0.0;
     m_billingSource.clear();
     m_stateEpoch = 0;
-    m_actionRepeatCounts.clear();
-    m_actionsThisModelTurn.clear();
-    m_recoveryPromptCount = 0;
-    m_repeatedTruncatedObservationCount = 0;
+    m_compactionCount = 0;
+    resetRecoveryTracking();
     m_changedPaths.clear();
     m_changesNeedVerification = false;
     m_verificationAttempted = false;
@@ -3376,6 +3402,7 @@ void AgentLoop::abort()
 
     m_queue.clear();
     m_pendingResults.clear();
+    m_pendingControllerMessages.clear();
 
     // Cancel all subtasks synchronously to avoid use-after-free
     const QList<AgentLoop *> children = m_activeSubtasks.values();
@@ -3504,20 +3531,18 @@ void AgentLoop::start(const QString &userText)
     m_modelRequests = 0;
     m_toolCalls = 0;
     m_stateEpoch = 0;
+    m_compactionCount = 0;
     m_queue.clear();
     m_pendingResults.clear();
     m_waitingCall = {};
     m_waitingRequest = {};
     m_currentAssistant.clear();
-    m_actionRepeatCounts.clear();
-    m_actionsThisModelTurn.clear();
+    resetRecoveryTracking();
     if (m_tools) {
         // A new turn must not compare a write against a read from an earlier
         // turn that the user may have edited in between.
         m_tools->resetReadLedger();
     }
-    m_recoveryPromptCount = 0;
-    m_repeatedTruncatedObservationCount = 0;
     // The verification bookkeeping belongs to a turn. Without this reset the
     // next turn would ask for a verification of the previous turn's changes,
     // and once the counter had reached its limit no turn would ever ask
@@ -4446,6 +4471,7 @@ void AgentLoop::maybeCompactStoredHistory(const QList<ChatMessage> &requestMessa
                                  {u"beforeMessages"_s, m_messages.size()},
                                  {u"afterMessages"_s, persistent.size()}});
     m_messages = persistent;
+    ++m_compactionCount;
     recomputeMessageChars();
     // The display transcript is intentionally left untouched by compaction.
     // From now on it has to be persisted separately.
@@ -4630,6 +4656,7 @@ void AgentLoop::sendToModel()
     ++m_modelRequests;
     m_currentAssistant.clear();
     m_currentThinking.clear();
+    m_currentThinkingSignature.clear();
     m_thinkingFinishedEmitted = false;
     if (!m_orchestration.enabled) {
         // The plan checklist belongs to the executor across planner handoffs;
@@ -4795,6 +4822,7 @@ void AgentLoop::onAcpPromptFinished(const QString &stopReason, const QString &te
     assistant.authorRole = orchestrationRoleId(m_activeRole);
     assistant.content = text;
     assistant.thinking = m_currentThinking;
+    assistant.thinkingSignature = m_currentThinkingSignature;
     assistant.plan = m_currentPlan;
     assistant.toolCalls = toolCalls;
     appendMessage(assistant);
@@ -4939,10 +4967,359 @@ QStringList AgentLoop::mutationPathsForCall(const ToolCall &call) const
 
 bool AgentLoop::isRepeatSensitiveTool(const QString &toolName) const
 {
-    // Any identical call can become a hot loop if the model ignores its prior
-    // observation. The state epoch lets a read/search be repeated after a
-    // successful mutation changes the project.
-    return !toolName.isEmpty();
+    const QString canonical = canonicalToolName(toolName);
+    if (canonical.isEmpty()) {
+        return false;
+    }
+    // Bookkeeping, reasoning, discovery, and orchestration control tools should
+    // never trip the repeat-action blocker across steps.
+    if (canonical == u"todo_write"_s || canonical == u"todo_read"_s
+        || canonical == u"think"_s || canonical == u"question"_s
+        || canonical == u"suggest"_s || canonical == u"tool_search"_s
+        || canonical == u"tool_describe"_s || canonical == u"read_tool_result"_s
+        || canonical == u"exit_plan_mode"_s || canonical == u"submit_plan"_s
+        || canonical == u"request_replan"_s || canonical == u"submit_review"_s) {
+        return false;
+    }
+    return true;
+}
+
+QString AgentLoop::primaryPathForCall(const ToolCall &call) const
+{
+    const QJsonObject args = effectiveArgs(call);
+    for (const QString &key : {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"TargetFile"_s, u"directory"_s}) {
+        const QString value = args.value(key).toString().trimmed();
+        if (!value.isEmpty()) {
+            return value;
+        }
+    }
+    return {};
+}
+
+QString AgentLoop::toolTargetKey(const ToolCall &call) const
+{
+    const QString name = canonicalToolName(call.name);
+    const QJsonObject args = effectiveArgs(call);
+    if (name == u"bash"_s) {
+        const QString cmd = args.value(u"command"_s).toString().simplified();
+        // Group variations of the same failing command prefix (e.g. cmake --build ...)
+        const QStringList tokens = cmd.split(u' ', Qt::SkipEmptyParts);
+        const QString prefix = tokens.mid(0, qMin<qsizetype>(3, tokens.size())).join(u' ');
+        return name + u"|"_s + prefix.left(80);
+    }
+    const QString path = primaryPathForCall(call);
+    if (!path.isEmpty()) {
+        return name + u"|"_s + lockKeyForPath(path);
+    }
+    const QString query = args.value(u"pattern"_s).toString().isEmpty()
+        ? args.value(u"query"_s).toString()
+        : args.value(u"pattern"_s).toString();
+    if (!query.isEmpty()) {
+        return name + u"|"_s + query.simplified().left(80);
+    }
+    return name;
+}
+
+bool AgentLoop::isTruncatedObservationText(const QString &output)
+{
+    // Match KateAI's actual truncation markers instead of arbitrary source code
+    // that happens to contain the word "truncated".
+    return output.contains(u"... truncated "_s)
+        || output.contains(u"[tool output truncated:"_s)
+        || output.contains(u"[Listing truncated;"_s)
+        || output.contains(u"... (diff truncated)"_s)
+        || output.contains(u"... (memory note truncated)"_s)
+        || output.endsWith(u"... truncated"_s)
+        || output.contains(u"\n... truncated\n"_s);
+}
+
+bool AgentLoop::isBoundedReadCall(const ToolCall &call, const QJsonObject &args)
+{
+    const QString name = canonicalToolName(call.name);
+    if (name == u"read_tool_result"_s) {
+        return true;
+    }
+    if (name == u"read_file"_s) {
+        return args.contains(u"start_line"_s) || args.contains(u"end_line"_s)
+            || args.contains(u"offset"_s) || args.contains(u"limit"_s)
+            || args.contains(u"startLine"_s) || args.contains(u"endLine"_s);
+    }
+    return false;
+}
+
+bool AgentLoop::isPureReadOnlyBashCommand(const QString &command)
+{
+    const QString trimmed = command.trimmed();
+    if (trimmed.isEmpty()) {
+        return false;
+    }
+    // Redirections, command chaining, subshells, and in-place flags may mutate
+    // workspace state, so treat them as potentially state-changing.
+    if (trimmed.contains(u'>') || trimmed.contains(u"&&"_s) || trimmed.contains(u"||"_s)
+        || trimmed.contains(u';') || trimmed.contains(u'`') || trimmed.contains(u"$("_s)
+        || trimmed.contains(u"| tee"_s) || trimmed.contains(u"|tee"_s)) {
+        return false;
+    }
+    const QString firstStage = trimmed.section(u'|', 0, 0).trimmed();
+    const QStringList tokens = firstStage.split(u' ', Qt::SkipEmptyParts);
+    qsizetype idx = 0;
+    while (idx < tokens.size() && (tokens.at(idx).contains(u'=') || tokens.at(idx) == u"env"_s || tokens.at(idx) == u"command"_s)) {
+        ++idx;
+    }
+    if (idx >= tokens.size()) {
+        return false;
+    }
+    const QString bin = QFileInfo(tokens.at(idx)).fileName();
+    static const QSet<QString> readOnlyBins = {
+        u"ls"_s, u"pwd"_s, u"cat"_s, u"head"_s, u"tail"_s, u"wc"_s, u"stat"_s,
+        u"file"_s, u"which"_s, u"type"_s, u"echo"_s, u"printenv"_s, u"uname"_s,
+        u"whoami"_s, u"id"_s, u"find"_s, u"rg"_s, u"grep"_s, u"egrep"_s, u"fgrep"_s,
+        u"tree"_s, u"du"_s, u"df"_s, u"diff"_s, u"nl"_s,
+    };
+    if (readOnlyBins.contains(bin)) {
+        return true;
+    }
+    if (bin == u"git"_s) {
+        ++idx;
+        while (idx < tokens.size() && tokens.at(idx).startsWith(u'-')) {
+            const QString flag = tokens.at(idx);
+            ++idx;
+            if ((flag == u"-C"_s || flag == u"-c"_s || flag == u"--git-dir"_s || flag == u"--work-tree"_s)
+                && idx < tokens.size()) {
+                ++idx;
+            }
+        }
+        if (idx >= tokens.size()) {
+            return true;
+        }
+        static const QSet<QString> readOnlyGit = {
+            u"status"_s, u"diff"_s, u"log"_s, u"show"_s, u"blame"_s,
+            u"ls-files"_s, u"rev-parse"_s, u"describe"_s, u"grep"_s,
+            u"shortlog"_s, u"cat-file"_s, u"ls-tree"_s,
+        };
+        return readOnlyGit.contains(tokens.at(idx));
+    }
+    return false;
+}
+
+bool AgentLoop::isTransientRetryableTool(const QString &toolName)
+{
+    const QString canonical = canonicalToolName(toolName);
+    return canonical == u"web_search"_s || canonical == u"web_fetch"_s || isMcpToolName(canonical);
+}
+
+void AgentLoop::resetRecoveryTracking()
+{
+    m_actionRepeatCounts.clear();
+    m_actionLastStep.clear();
+    m_actionLastCompaction.clear();
+    m_readSignaturesByPath.clear();
+    m_toolTargetFailureCounts.clear();
+    m_toolTargetLastError.clear();
+    m_lastSucceededBashSignature.clear();
+    m_pendingControllerMessages.clear();
+    m_actionsThisModelTurn.clear();
+    m_recoveryPromptCount = 0;
+    m_repeatedTruncatedObservationCount = 0;
+    m_batchSucceededCount = 0;
+    m_batchFailedCount = 0;
+    m_batchBlockedCount = 0;
+    m_consecutiveFailureSteps = 0;
+    m_consecutiveBlockedSteps = 0;
+    m_strategyPivotCount = 0;
+    m_emptyResponseNudges = 0;
+    m_incompleteGoalNudges = 0;
+    m_transientFailureRetries = 0;
+    m_batchPivotQueued = false;
+}
+
+void AgentLoop::advanceStateEpoch(bool clearFailureStreaks)
+{
+    if (m_stateEpoch == std::numeric_limits<quint64>::max()) {
+        m_stateEpoch = 0;
+    } else {
+        ++m_stateEpoch;
+    }
+    m_actionRepeatCounts.clear();
+    m_actionLastStep.clear();
+    m_actionLastCompaction.clear();
+    m_readSignaturesByPath.clear();
+    if (clearFailureStreaks) {
+        m_recoveryPromptCount = 0;
+        m_repeatedTruncatedObservationCount = 0;
+        m_toolTargetFailureCounts.clear();
+        m_toolTargetLastError.clear();
+        m_consecutiveFailureSteps = 0;
+        m_consecutiveBlockedSteps = 0;
+        m_strategyPivotCount = 0;
+        m_lastSucceededBashSignature.clear();
+    }
+}
+
+void AgentLoop::unlockReadsForPaths(const QStringList &paths)
+{
+    for (const QString &path : paths) {
+        if (path.trimmed().isEmpty()) {
+            continue;
+        }
+        const QString key = lockKeyForPath(path);
+        const QSet<QString> signatures = m_readSignaturesByPath.take(key);
+        for (const QString &stateSig : signatures) {
+            m_actionRepeatCounts.remove(stateSig);
+            m_actionLastStep.remove(stateSig);
+            m_actionLastCompaction.remove(stateSig);
+        }
+    }
+}
+
+void AgentLoop::queueControllerMessage(const QString &content)
+{
+    const QString trimmed = content.trimmed();
+    if (!trimmed.isEmpty() && !m_pendingControllerMessages.contains(trimmed)) {
+        m_pendingControllerMessages.append(trimmed);
+    }
+}
+
+void AgentLoop::flushControllerMessages()
+{
+    if (m_pendingControllerMessages.isEmpty()) {
+        return;
+    }
+    const QStringList queued = m_pendingControllerMessages;
+    m_pendingControllerMessages.clear();
+    for (const QString &message : queued) {
+        appendControllerMessage(message);
+    }
+}
+
+QString AgentLoop::diagnosticGuidanceForFailure(const ToolCall &call, const QString &errorOutput,
+                                                int failureCount) const
+{
+    const QString name = canonicalToolName(call.name);
+    const QString lower = errorOutput.toLower();
+    const QString path = primaryPathForCall(call);
+
+    if (lower.contains(u"tool rejected:"_s) || lower.contains(u"tool denied:"_s)
+        || lower.contains(u"user denied"_s)) {
+        return u"NEXT: Respect that restriction. Choose an allowed alternative from the active tools (%1), or ask the user via question if a permission or mode change is needed.\n"_s
+            .arg(accessList());
+    }
+
+    if (name == u"edit_file"_s || name == u"multi_edit_file"_s || name == u"apply_patch"_s) {
+        if (lower.contains(u"changed after it was read"_s) || lower.contains(u"changed or disappeared"_s)) {
+            return u"NEXT: Call read_file on %1 (re-reading is now unlocked) to load its latest content, then re-apply the edit.\n"_s
+                .arg(path.isEmpty() ? u"the file"_s : path);
+        }
+        if (lower.contains(u"multiple locations"_s) || lower.contains(u"must be unique"_s)) {
+            return u"NEXT: Include 3-5 surrounding lines of unique context in old_string so it matches one exact location, or set replace_all=true if every match should change.\n"_s;
+        }
+        if (failureCount >= 2) {
+            return u"NEXT: %1 failed %2 times on %3. Stop guessing snippets: call read_file on the exact line range (re-reading is unlocked) to inspect verbatim text/indentation, or use write_file with the complete updated content.\n"_s
+                .arg(name, QString::number(failureCount), path.isEmpty() ? u"this file"_s : path);
+        }
+        return u"NEXT: The target text did not match the file on disk. Call read_file around the target lines (re-reading this file is unlocked) and copy the exact text and whitespace before retrying.\n"_s;
+    }
+
+    if (name == u"write_file"_s) {
+        if (lower.contains(u"changed"_s) || lower.contains(u"re-read"_s)) {
+            return u"NEXT: Call read_file on %1 first (re-reading is now unlocked), merge your edit with the current content, then write.\n"_s
+                .arg(path.isEmpty() ? u"the file"_s : path);
+        }
+        return u"NEXT: Check the reported write error (workspace path, parent directory, or permissions) and adapt the target or approach.\n"_s;
+    }
+
+    if (name == u"read_file"_s) {
+        if (lower.contains(u"not found"_s) || lower.contains(u"does not exist"_s) || lower.contains(u"no such file"_s)) {
+            return u"NEXT: That path was not found. Use glob or list_dir to locate the real path before reading.\n"_s;
+        }
+        return u"NEXT: Inspect the read error and try a valid workspace path or bounded start_line/end_line range.\n"_s;
+    }
+
+    if (name == u"bash"_s) {
+        if (failureCount >= 2) {
+            return u"NEXT: This command has failed %1 times. Stop retrying the same failing command unchanged: read the exact stderr/compiler/test error above, inspect the relevant file with read_file/grep, fix the root cause, or run a narrower diagnostic command.\n"_s
+                .arg(failureCount);
+        }
+        return u"NEXT: Read the stderr and exit code above to diagnose the root cause. Fix the underlying issue or run a narrower diagnostic command rather than re-running the identical failing command.\n"_s;
+    }
+
+    if (name == u"grep"_s || name == u"glob"_s || name == u"list_dir"_s) {
+        return u"NEXT: Adjust the search pattern or directory path (use list_dir on the workspace root if unsure of the layout).\n"_s;
+    }
+
+    return u"NEXT: Diagnose the reported error and choose a concrete alternative step; do not repeat the identical failing call unchanged.\n"_s;
+}
+
+QString AgentLoop::strategyPivotMessage(const QString &toolName, const QString &targetLabel,
+                                        const QString &lastError, int repeatCount,
+                                        bool wasBlocked) const
+{
+    const QString name = canonicalToolName(toolName);
+    const QString briefError = lastError.simplified().left(240);
+    const QString target = targetLabel.isEmpty() ? name : (name + u" ("_s + targetLabel + u")"_s);
+
+    QString concreteAdvice;
+    if (name == u"edit_file"_s || name == u"multi_edit_file"_s || name == u"apply_patch"_s) {
+        concreteAdvice = u"Call read_file on the exact target lines (re-reading is unlocked) to inspect verbatim text and indentation, "
+                         u"or switch to write_file to write the updated file cleanly instead of retrying failed patch hunks."_s;
+    } else if (name == u"read_file"_s || name == u"grep"_s || name == u"glob"_s || name == u"list_dir"_s) {
+        concreteAdvice = u"Use the information you already observed, or narrow/broaden your query (pass explicit start_line/end_line to read_file, "
+                         u"try a different grep pattern, or list the parent directory with list_dir)."_s;
+    } else if (name == u"bash"_s) {
+        concreteAdvice = u"Stop repeating the failing shell command. Inspect the exact error location directly with read_file/grep, "
+                         u"fix the underlying code/config/environment issue, or run a smaller targeted diagnostic command to isolate the cause."_s;
+    } else {
+        concreteAdvice = u"Switch to a materially different tool or break the problem into smaller verifiable steps using the available tools ("_s
+            + accessList() + u")."_s;
+    }
+
+    const QString questionHint = activeToolAccess().allows(u"question"_s)
+        ? u" Only if you are genuinely blocked by missing external information, credentials, or an ambiguous user preference, ask the user via question."_s
+        : QString();
+
+    if (wasBlocked) {
+        return u"Strategy pivot: %1 was already run in this unchanged workspace state and was blocked (%2 repetitions). "
+               u"Do not issue the same call again until state changes. %3%4 "
+               u"Keep making concrete progress until the user's goal is reached."_s
+            .arg(target, QString::number(repeatCount), concreteAdvice, questionHint);
+    }
+
+    const QString errorPart = briefError.isEmpty()
+        ? QString()
+        : (u" (last error: "_s + briefError + u")"_s);
+    return u"Strategy pivot: %1 has failed %2 times in a row%3. "
+           u"Step back, reconsider your root-cause hypothesis, and switch strategy instead of repeating similar failing attempts. %4%5 "
+           u"Do not give up before reaching the user's goal."_s
+        .arg(target, QString::number(repeatCount), errorPart, concreteAdvice, questionHint);
+}
+
+bool AgentLoop::hasIncompleteTodos(QStringList *pendingSummaries) const
+{
+    if (!m_tools) {
+        return false;
+    }
+    const QJsonArray todos = m_tools->todos();
+    if (todos.isEmpty()) {
+        return false;
+    }
+    QStringList remaining;
+    for (const QJsonValue &value : todos) {
+        const QJsonObject item = value.toObject();
+        const QString status = item.value(u"status"_s).toString().trimmed().toLower();
+        if (status == u"completed"_s || status == u"done"_s || status == u"cancelled"_s) {
+            continue;
+        }
+        const QString content = item.value(u"content"_s).toString().simplified();
+        if (!content.isEmpty()) {
+            remaining.append(content.left(80));
+        } else {
+            remaining.append(u"(unnamed task)"_s);
+        }
+    }
+    if (pendingSummaries) {
+        *pendingSummaries = remaining;
+    }
+    return !remaining.isEmpty();
 }
 
 void AgentLoop::appendMessage(const ChatMessage &message)
@@ -5289,15 +5666,16 @@ QString AgentLoop::formatToolResult(const ToolCall &call, const ToolResult &resu
     out += u"\n"_s;
 
     if (!result.ok) {
-        out += u"NEXT: Diagnose the reported failure; do not repeat the identical action blindly.\n"_s;
+        const int failures = m_toolTargetFailureCounts.value(toolTargetKey(call), 1);
+        out += diagnosticGuidanceForFailure(call, result.output, failures);
     } else if (isQuestionTool(call.name)) {
         // The observation is the user's own words, so the model must treat it
         // as the answer to what it asked rather than as another tool result.
         out += u"NEXT: This is the user's answer to your question. Use it to choose the next action; do not ask the same question again.\n"_s;
     } else if (isMutationTool(call.name)) {
         out += u"NEXT: The mutation succeeded. Verify the changed behavior/file before declaring the task complete.\n"_s;
-    } else if (result.output.contains(u"truncated"_s, Qt::CaseInsensitive)) {
-        out += u"NEXT: Do not repeat the unbounded command. Use a specific file range, offset, search pattern, or output filter, then proceed from that excerpt.\n"_s;
+    } else if (isTruncatedObservationText(result.output)) {
+        out += u"NEXT: Output was truncated. Use read_tool_result (if a result id was given), request a specific start_line/end_line slice, or filter the command output, then proceed from that excerpt.\n"_s;
     } else if (isVerificationTool(call.name)) {
         out += u"NEXT: Treat this output as evidence and choose the next necessary action; stop when the task is verified complete.\n"_s;
     } else {
@@ -5323,6 +5701,7 @@ void AgentLoop::appendToolResult(const ToolCall &call, ToolResult result)
     const int resultBudget = m_harness.toolSearch
         ? m_toolRegistry.resultBudgetFor(call.name)
         : 40000;
+    bool storedByBudget = false;
     if (m_harness.resultBudget && call.name != u"read_tool_result"_s
         && result.output.size() > resultBudget) {
         const StoredToolResult stored = ToolResults::store(result.output,
@@ -5330,12 +5709,68 @@ void AgentLoop::appendToolResult(const ToolCall &call, ToolResult result)
                                                            qMax(500, resultBudget / 3));
         if (!stored.id.isEmpty()) {
             result.output = stored.preview;
+            storedByBudget = true;
         }
     }
 
-    if (result.ok && (call.name == u"bash"_s || call.name == u"read_file"_s)
-        && result.output.contains(u"truncated"_s, Qt::CaseInsensitive)) {
+    const QJsonObject args = effectiveArgs(call);
+    const bool truncatedOutput = storedByBudget || isTruncatedObservationText(result.output);
+    const bool boundedRead = isBoundedReadCall(call, args);
+    if (result.ok && (call.name == u"bash"_s || call.name == u"read_file"_s || call.name == u"list_dir"_s)
+        && truncatedOutput && !boundedRead) {
         ++m_repeatedTruncatedObservationCount;
+    } else if (result.ok && (!truncatedOutput || boundedRead)) {
+        m_repeatedTruncatedObservationCount = 0;
+    }
+
+    const QString targetKey = toolTargetKey(call);
+    const QString rawErrorBeforeFormat = result.output;
+    if (result.ok) {
+        ++m_batchSucceededCount;
+        m_toolTargetFailureCounts.remove(targetKey);
+        m_toolTargetLastError.remove(targetKey);
+        if (call.name != u"bash"_s) {
+            m_lastSucceededBashSignature.clear();
+        }
+    } else {
+        ++m_batchFailedCount;
+        constexpr int kMaxFailureKeys = 512;
+        if (m_toolTargetFailureCounts.size() >= kMaxFailureKeys
+            && !m_toolTargetFailureCounts.contains(targetKey)) {
+            m_toolTargetFailureCounts.clear();
+            m_toolTargetLastError.clear();
+        }
+        const bool alreadyBlockedMsg = rawErrorBeforeFormat.startsWith(u"REPEATED ACTION BLOCKED:"_s)
+            || rawErrorBeforeFormat.startsWith(u"DUPLICATE TOOL CALL:"_s);
+        const int failCount = ++m_toolTargetFailureCounts[targetKey];
+        if (!alreadyBlockedMsg) {
+            m_toolTargetLastError.insert(targetKey, rawErrorBeforeFormat.simplified().left(240));
+        }
+        // A failed mutation frequently tells the model to re-read the file to
+        // copy exact context or resolve a stale snapshot. Unlock read_file on
+        // the affected path(s) immediately so the repeat guard never traps the
+        // model when it follows that advice.
+        if (isMutationTool(call.name)) {
+            unlockReadsForPaths(mutationPathsForCall(call));
+        }
+        // Allow one clean retry for transient external tools (web/MCP) on their
+        // first failure before repeat-blocking kicks in.
+        if (isTransientRetryableTool(call.name) && failCount == 1) {
+            const QString stateSig = QString::number(m_stateEpoch) + u"|"_s + actionSignature(call);
+            m_actionRepeatCounts.remove(stateSig);
+            m_actionLastStep.remove(stateSig);
+            m_actionLastCompaction.remove(stateSig);
+        }
+        if (!alreadyBlockedMsg && !m_batchPivotQueued && failCount >= 3 && (failCount % 3 == 0)) {
+            ++m_recoveryPromptCount;
+            ++m_strategyPivotCount;
+            m_batchPivotQueued = true;
+            const QString targetLabel = primaryPathForCall(call).isEmpty()
+                ? args.value(u"command"_s).toString().simplified().left(60)
+                : primaryPathForCall(call);
+            queueControllerMessage(strategyPivotMessage(call.name, targetLabel,
+                                                        rawErrorBeforeFormat, failCount, false));
+        }
     }
 
     applyPostToolHooks(call, result);
@@ -5353,19 +5788,7 @@ void AgentLoop::appendToolResult(const ToolCall &call, ToolResult result)
     Q_EMIT toolFinished(result);
 
     if (result.ok && isMutationTool(call.name)) {
-        // Only a project mutation is definite progress. A successful read or
-        // command can still be part of an infinite retry loop, so it must not
-        // reset the repeated-call recovery/termination counter.
-        m_recoveryPromptCount = 0;
-        m_repeatedTruncatedObservationCount = 0;
-        // Prevent potential overflow (extremely unlikely in practice)
-        if (m_stateEpoch == std::numeric_limits<quint64>::max()) {
-            m_stateEpoch = 0;
-            m_actionRepeatCounts.clear();
-        } else {
-            ++m_stateEpoch;
-        }
-        m_actionRepeatCounts.clear();
+        advanceStateEpoch(true);
         for (const QString &path : mutationPathsForCall(call)) {
             const QString key = lockKeyForPath(path);
             // The set is a safety trail, not a complete audit log. Stop growing
@@ -5387,6 +5810,24 @@ void AgentLoop::appendToolResult(const ToolCall &call, ToolResult result)
             // The mutation changed the files the ledger remembers; force the
             // next write_file to re-read instead of comparing against them.
             m_tools->resetReadLedger();
+        }
+    } else if (result.ok && isSubtaskTool(call.name)) {
+        // Sub-agents can edit files or run commands in the workspace; advance
+        // the epoch so the parent can freshly inspect and verify their work.
+        advanceStateEpoch(true);
+    } else if (result.ok && call.name == u"bash"_s) {
+        const QString command = args.value(u"command"_s).toString();
+        const QString sig = actionSignature(call);
+        if (!isPureReadOnlyBashCommand(command) && sig != m_lastSucceededBashSignature) {
+            // A non-read-only shell command (build, installer, generator, git
+            // mutation, script) may have changed workspace files or build state.
+            advanceStateEpoch(false);
+            m_lastSucceededBashSignature = sig;
+            m_recoveryPromptCount = 0;
+            m_repeatedTruncatedObservationCount = 0;
+        }
+        if (isVerificationForChangedFiles(call)) {
+            m_verificationAttempted = true;
         }
     } else if (result.ok && isVerificationForChangedFiles(call)) {
         m_verificationAttempted = true;
@@ -5457,6 +5898,13 @@ void AgentLoop::onFailed(const QString &error)
         || lower.contains(u"maximum context length"_s)
         || lower.contains(u"context window exceeded"_s)
         || lower.contains(u"prompt too large"_s)
+        || lower.contains(u"prompt is too long"_s)
+        || lower.contains(u"input is too long"_s)
+        || lower.contains(u"exceeds the maximum"_s)
+        || lower.contains(u"exceeds the context"_s)
+        || lower.contains(u"maximum number of tokens"_s)
+        || lower.contains(u"reduce the length of the messages"_s)
+        || lower.contains(u"request too large"_s)
         || lower.contains(u"too many tokens"_s)
         || lower.contains(u"payload too large"_s);
     if (overflow && !usesAcpNative(m_settings) && m_busy && m_contextOverflowRetries < 6) {
@@ -5469,11 +5917,39 @@ void AgentLoop::onFailed(const QString &error)
         // results would otherwise be carried into the compacted request.
         m_queue.clear();
         m_pendingResults.clear();
+        m_pendingControllerMessages.clear();
         m_waitingCall = {};
         m_waitingRequest = {};
         m_state = State::WaitingForNextModel;
         Q_EMIT statusChanged(i18n("Compacting conversation to fit the context window…"));
         Q_EMIT activityUpdated(i18n("Context filled up; compacting earlier turns and continuing."));
+        scheduleNextModelStep();
+        return;
+    }
+    const bool reasoningBudgetExhausted = lower.contains(u"output token budget on reasoning"_s);
+    const bool emptyProviderReply = lower.contains(u"returned an empty response"_s);
+    if ((reasoningBudgetExhausted || emptyProviderReply)
+        && !usesAcpNative(m_settings) && m_busy && m_transientFailureRetries < 2) {
+        ++m_transientFailureRetries;
+        if (m_modelRequests > 0) {
+            --m_modelRequests;
+        }
+        m_queue.clear();
+        m_pendingResults.clear();
+        m_pendingControllerMessages.clear();
+        m_waitingCall = {};
+        m_waitingRequest = {};
+        if (reasoningBudgetExhausted) {
+            appendControllerMessage(u"Your previous step spent the entire output token budget on reasoning before emitting a response or tool call. "
+                                    u"Keep your reasoning brief and immediately emit the next tool call or concise final answer."_s);
+            Q_EMIT statusChanged(i18n("Retrying with a concise reasoning step…"));
+            Q_EMIT activityUpdated(i18n("The model ran out of reasoning tokens; retrying with a focused step."));
+        } else {
+            appendControllerMessage(u"The previous provider response was empty. Continue working toward the user's goal from the current state with the next tool call or final answer."_s);
+            Q_EMIT statusChanged(i18n("Retrying after an empty provider response…"));
+            Q_EMIT activityUpdated(i18n("The provider returned an empty response; continuing the task."));
+        }
+        m_state = State::WaitingForNextModel;
         scheduleNextModelStep();
         return;
     }
@@ -5516,6 +5992,9 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
             obj.insert(u"id"_s, call.id);
             obj.insert(u"type"_s, u"function"_s);
             obj.insert(u"function"_s, fn);
+            if (!call.thoughtSignature.isEmpty()) {
+                obj.insert(u"thoughtSignature"_s, call.thoughtSignature);
+            }
             encoded.append(obj);
         }
         assistant.toolCalls = encoded;
@@ -5573,6 +6052,11 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
         return;
     }
 
+    m_transientFailureRetries = 0;
+    if (!toolCalls.isEmpty() || !text.trimmed().isEmpty()) {
+        m_emptyResponseNudges = 0;
+    }
+
     // The model is responsible for natural progress narration. If it returned
     // tool calls without any user-facing text, provide a planned-work update
     // rather than exposing raw tool operations in the UI.
@@ -5580,6 +6064,11 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
         m_actionsThisModelTurn.clear();
         m_queue = bundleSimilarTools(toolCalls);
         m_pendingResults.clear();
+        m_pendingControllerMessages.clear();
+        m_batchSucceededCount = 0;
+        m_batchFailedCount = 0;
+        m_batchBlockedCount = 0;
+        m_batchPivotQueued = false;
         Q_EMIT activityUpdated(describePlannedWork(m_queue));
         m_state = State::ExecutingTools;
         setTurnState(TurnState::AwaitingTool);
@@ -5588,9 +6077,22 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
     }
 
     // A coding agent should not stop immediately after a successful mutation
-    // without at least one verification attempt. One controller turn is
-    // allowed to force the model back into the inspect/test loop.
+    // without at least one verification attempt, nor abandon a turn on a blank
+    // reply or unfinished task checklist.
     if (toolCalls.isEmpty()) {
+        const QString trimmedText = text.trimmed();
+        const bool withinRequestBudget = m_settings.maxModelRequests == 0
+            || m_modelRequests < m_settings.maxModelRequests;
+        const bool withinToolBudget = m_settings.maxToolCalls == 0
+            || m_toolCalls < m_settings.maxToolCalls;
+        if (trimmedText.isEmpty() && m_emptyResponseNudges < 2 && withinRequestBudget) {
+            ++m_emptyResponseNudges;
+            appendControllerMessage(u"Your previous response produced no visible answer and no tool calls. "
+                                    u"Continue working toward the user's goal by invoking the next needed tool or providing your final answer."_s);
+            m_state = State::WaitingForNextModel;
+            scheduleNextModelStep();
+            return;
+        }
         if (runStopHooks()) {
             return;
         }
@@ -5600,6 +6102,21 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
         if (m_settings.requireVerification && m_changesNeedVerification
             && !m_verificationAttempted && m_verificationPromptCount < 1) {
             requestVerificationTurn();
+            return;
+        }
+        QStringList remainingTodos;
+        if (!m_settings.planMode && !activeMode().readOnly && withinRequestBudget && withinToolBudget
+            && m_incompleteGoalNudges < 2 && !trimmedText.endsWith(u'?')
+            && hasIncompleteTodos(&remainingTodos)) {
+            ++m_incompleteGoalNudges;
+            appendControllerMessage(
+                u"You still have unfinished items in your task checklist (%1 remaining: %2). "
+                u"Continue executing the next step to reach the user's goal, or if those items are already complete, "
+                u"mark them completed with todo_write and provide your final summary."_s
+                    .arg(QString::number(remainingTodos.size()),
+                         remainingTodos.mid(0, 4).join(u"; "_s)));
+            m_state = State::WaitingForNextModel;
+            scheduleNextModelStep();
             return;
         }
         if (executorTurnNeedsReview()) {
@@ -5613,6 +6130,11 @@ void AgentLoop::onFinished(const QString &text, const QList<ToolCall> &toolCalls
     m_actionsThisModelTurn.clear();
     m_queue = bundleSimilarTools(toolCalls);
     m_pendingResults.clear();
+    m_pendingControllerMessages.clear();
+    m_batchSucceededCount = 0;
+    m_batchFailedCount = 0;
+    m_batchBlockedCount = 0;
+    m_batchPivotQueued = false;
     if (!text.trimmed().isEmpty()) {
         // The streamed assistant text already provides the user-facing update
         // for this model turn.
@@ -5628,6 +6150,11 @@ void AgentLoop::onPlannerFinished(const QString &text, const QList<ToolCall> &to
         m_actionsThisModelTurn.clear();
         m_queue = bundleSimilarTools(toolCalls);
         m_pendingResults.clear();
+        m_pendingControllerMessages.clear();
+        m_batchSucceededCount = 0;
+        m_batchFailedCount = 0;
+        m_batchBlockedCount = 0;
+        m_batchPivotQueued = false;
         Q_EMIT activityUpdated(describePlannedWork(m_queue));
         m_state = State::ExecutingTools;
         setTurnState(TurnState::AwaitingTool);
@@ -5682,6 +6209,11 @@ void AgentLoop::onReviewerFinished(const QString &text, const QList<ToolCall> &t
         m_actionsThisModelTurn.clear();
         m_queue = bundleSimilarTools(toolCalls);
         m_pendingResults.clear();
+        m_pendingControllerMessages.clear();
+        m_batchSucceededCount = 0;
+        m_batchFailedCount = 0;
+        m_batchBlockedCount = 0;
+        m_batchPivotQueued = false;
         m_state = State::ExecutingTools;
         setTurnState(TurnState::AwaitingTool);
         processQueue();
@@ -5720,6 +6252,7 @@ void AgentLoop::finishWithFailure(const QString &error)
     setTurnState(TurnState::Failed);
     m_queue.clear();
     m_pendingResults.clear();
+    m_pendingControllerMessages.clear();
     // In-flight read/search workers must not keep the failed turn's counter
     // alive; a late completion would otherwise leave the next turn waiting
     // forever, or inject its result into that turn.
@@ -5783,6 +6316,7 @@ void AgentLoop::finishTurn()
     endHarnessTurn(u"completed"_s);
     m_queue.clear();
     m_pendingResults.clear();
+    m_pendingControllerMessages.clear();
     m_waitingCall = {};
     m_waitingRequest = {};
     clearCheckpointWait();
@@ -5925,10 +6459,11 @@ bool AgentLoop::interceptOrchestrationCall(const ToolCall &call)
             return true;
         }
         if (m_orchestrationReplans >= m_orchestration.maxReplans) {
-            const QString exhausted = i18n("Replan budget exhausted after %1 handoffs.",
-                                           m_orchestrationReplans);
+            const QString exhausted = i18n("Replan budget reached after %1 handoffs. Continue directly as executor and resolve '%2' with your available tools, or explain the concrete blocker.",
+                                           m_orchestrationReplans, reason);
             settle(false, exhausted);
-            finishWithFailure(exhausted + u' ' + reason);
+            m_state = State::WaitingForNextModel;
+            scheduleNextModelStep();
             return true;
         }
         ++m_orchestrationReplans;
@@ -6019,10 +6554,63 @@ void AgentLoop::processQueue()
         }
         appendToolResultsToConversation();
         flushHookContext();
-        if (m_repeatedTruncatedObservationCount >= 4) {
-            finishWithFailure(u"Stopped after repeated successful tool calls returned truncated output. Use a bounded file range or focused search, then continue from that observation."_s);
-            return;
+
+        if (m_batchSucceededCount > 0) {
+            m_consecutiveFailureSteps = 0;
+            m_consecutiveBlockedSteps = 0;
+            if (m_batchBlockedCount == 0) {
+                m_strategyPivotCount = 0;
+            }
+        } else if (m_batchBlockedCount > 0 && m_batchBlockedCount == m_batchFailedCount) {
+            ++m_consecutiveBlockedSteps;
+            ++m_consecutiveFailureSteps;
+            if (m_consecutiveBlockedSteps == 6) {
+                // Self-healing reset: clear stale repeat blocks so the model can
+                // freshly inspect context and take a new path toward the goal.
+                m_actionRepeatCounts.clear();
+                m_actionLastStep.clear();
+                m_actionLastCompaction.clear();
+                m_readSignaturesByPath.clear();
+                queueControllerMessage(
+                    u"Strategy reset: several consecutive turns repeated already-blocked calls without progress. "
+                    u"Read locks have been cleared so you can inspect fresh context. Step back, re-evaluate the goal, "
+                    u"and take a completely different action (or ask the user via question if genuinely blocked)."_s);
+            } else if (m_consecutiveBlockedSteps >= 10) {
+                // Extreme unbreakable-loop safety net for stuck models: finish
+                // gracefully with a clear notice instead of aborting with a failure
+                // or looping indefinitely.
+                flushControllerMessages();
+                Q_EMIT noticeRaised(i18n("Paused because the model kept repeating the same blocked action without changing approach. Send a follow-up hint to continue."));
+                finishTurn();
+                return;
+            }
+        } else if (m_batchFailedCount > 0) {
+            ++m_consecutiveFailureSteps;
+            m_consecutiveBlockedSteps = 0;
+            if (!m_batchPivotQueued && m_consecutiveFailureSteps >= 3 && (m_consecutiveFailureSteps % 3 == 0)) {
+                ++m_recoveryPromptCount;
+                ++m_strategyPivotCount;
+                m_batchPivotQueued = true;
+                const QString questionHint = activeToolAccess().allows(u"question"_s)
+                    ? u" If you are genuinely blocked by missing external info or a user choice, ask via question."_s
+                    : QString();
+                queueControllerMessage(
+                    u"Strategy pivot: the last %1 tool steps failed without a successful action. "
+                    u"Pause and diagnose the root cause before issuing another similar call: inspect the exact error output, "
+                    u"re-read relevant files, switch to a different tool or simpler intermediate step, and keep working until the user's goal is achieved.%2"_s
+                        .arg(QString::number(m_consecutiveFailureSteps), questionHint));
+            }
         }
+
+        if (m_repeatedTruncatedObservationCount >= 3) {
+            m_repeatedTruncatedObservationCount = 0;
+            queueControllerMessage(
+                u"Several consecutive tool outputs were truncated. Switch to targeted inspection: pass explicit start_line/end_line to read_file, "
+                u"use grep to locate the exact symbol first, use read_tool_result with the stored result id, or filter command output (for example with head, tail, or a narrower test filter). "
+                u"Continue working toward the goal."_s);
+        }
+
+        flushControllerMessages();
         m_state = State::WaitingForNextModel;
         scheduleNextModelStep();
         return;
@@ -6097,9 +6685,9 @@ void AgentLoop::executeOne(const ToolCall &call)
         // the user actually wants at this point. The request budget still bounds
         // it, so a model that ignores the nudge cannot loop.
         Q_EMIT statusChanged(i18n("Tool budget reached — summarising."));
-        appendControllerMessage(i18n("The tool-call budget for this turn is now spent, so no further tools will run. "
-                                     "Summarise what you completed, what you did not, and what the user should do next. "
-                                     "Do not request any more tools."));
+        queueControllerMessage(i18n("The tool-call budget for this turn is now spent, so no further tools will run. "
+                                    "Summarise what you completed, what you did not, and what the user should do next. "
+                                    "Do not request any more tools."));
         // The queue was drained above, so processQueue() takes the empty-queue
         // exit and schedules the summarising request. Setting
         // WaitingForNextModel here instead would make that exit return at its
@@ -6224,6 +6812,7 @@ void AgentLoop::executeOne(const ToolCall &call)
     // deliberate re-check. The first copy executes; later identical copies get
     // a deterministic observation without consuming another tool execution.
     if (repeatSensitive && m_actionsThisModelTurn.contains(signature)) {
+        ++m_batchBlockedCount;
         ToolResult result;
         result.ok = false;
         result.output = u"DUPLICATE TOOL CALL: this identical action was already requested earlier in the same model turn. "
@@ -6236,47 +6825,49 @@ void AgentLoop::executeOne(const ToolCall &call)
 
     if (repeatSensitive) {
         // A repeated call is only blocked while the project remains in the same
-        // state. Successful mutations advance m_stateEpoch, allowing fresh
-        // observations of files changed by the agent.
+        // state. Successful mutations, sub-agents, and state-changing shell
+        // commands advance m_stateEpoch. For read-only inspection tools, also
+        // allow a fresh re-read once history compaction ran or enough steps
+        // elapsed that the earlier observation may no longer be in focus.
         const int priorCount = m_actionRepeatCounts.value(stateSignature, 0);
-        if (priorCount >= 1) {
+        const bool isReadInspection = call.name == u"read_file"_s || call.name == u"grep"_s
+            || call.name == u"glob"_s || call.name == u"list_dir"_s;
+        const bool readObservationStale = isReadInspection
+            && (m_compactionCount > m_actionLastCompaction.value(stateSignature, m_compactionCount)
+                || (m_stepNumber - m_actionLastStep.value(stateSignature, m_stepNumber)) >= 6);
+        if (priorCount >= 1 && !readObservationStale) {
+            ++m_batchBlockedCount;
+            const QString targetLabel = primaryPathForCall(call).isEmpty()
+                ? effectiveArgs(call).value(u"command"_s).toString().simplified().left(60)
+                : primaryPathForCall(call);
             ToolResult result;
             result.ok = false;
-            result.output = u"REPEATED ACTION BLOCKED: this exact %1 action was already executed without a project-state change. "
-                            u"Do not issue it again. Inspect the previous observation, choose a different action, or verify a different aspect of the task."_s.arg(call.name);
+            if (isReadInspection) {
+                result.output = u"REPEATED ACTION BLOCKED: this exact %1 call already ran recently while the project state was unchanged. "
+                                u"Reuse the earlier observation, or request a different start_line/end_line range or search pattern."_s
+                                    .arg(call.name);
+            } else if (isMutationTool(call.name)) {
+                unlockReadsForPaths(mutationPathsForCall(call));
+                result.output = u"REPEATED ACTION BLOCKED: this exact %1 call already ran without a project-state change. "
+                                u"Re-reading the file is unlocked: inspect the exact lines with read_file and fix the edit arguments, or switch to write_file."_s
+                                    .arg(call.name);
+            } else {
+                result.output = u"REPEATED ACTION BLOCKED: this exact %1 call already ran without a project-state change. "
+                                u"Change the underlying files or command arguments first, or choose a different diagnostic approach."_s
+                                    .arg(call.name);
+            }
             appendToolResult(call, result);
             const int repeats = ++m_actionRepeatCounts[stateSignature];
-            constexpr int MaxRecoveryPrompts = 3;
-            if (repeats >= 2) {
-                if (m_recoveryPromptCount < MaxRecoveryPrompts) {
-                    ++m_recoveryPromptCount;
-                    QString recoveryMessage;
-                    switch (m_recoveryPromptCount) {
-                    case 1:
-                        recoveryMessage = u"The model has repeated the same tool call after it was already blocked. "
-                                          u"Stop repeating it. Use the previous observation and take a materially different action. "
-                                          u"Do not call the same tool with the same arguments again unless the project state changes first."_s;
-                        break;
-                    case 2:
-                        recoveryMessage = u"This is the second warning: you have repeated the same blocked tool call again. "
-                                          u"You MUST choose a different tool or different arguments. "
-                                          u"Consider: reading a different file, searching for related code, running a test, or examining the error output from the previous attempt."_s;
-                        break;
-                    case 3:
-                        recoveryMessage = u"Final warning: you have ignored previous guidance and repeated the same blocked tool call. "
-                                          u"The next repetition will terminate this agent turn. "
-                                          u"You must now take a fundamentally different approach - try a different tool, explore a different file, or reconsider the task strategy."_s;
-                        break;
-                    default:
-                        recoveryMessage = u"Repeated the same blocked action. Choose a different action immediately."_s;
-                        break;
-                    }
-                    appendControllerMessage(recoveryMessage);
-                } else {
-                    appendToolResultsToConversation();
-                    finishWithFailure(QString(u"Stopped because the agent repeatedly issued the same action without making progress after %1 recovery prompts.").arg(MaxRecoveryPrompts));
-                    return;
-                }
+            if (repeats >= 2 && !m_batchPivotQueued) {
+                ++m_recoveryPromptCount;
+                ++m_strategyPivotCount;
+                m_batchPivotQueued = true;
+                queueControllerMessage(strategyPivotMessage(
+                    call.name,
+                    targetLabel,
+                    m_toolTargetLastError.value(toolTargetKey(call)),
+                    repeats,
+                    true));
             }
             processQueue();
             return;
@@ -6340,7 +6931,7 @@ void AgentLoop::executeOne(const ToolCall &call)
         return;
     }
 
-    markActionExecuted(signature);
+    markActionExecuted(call, signature);
 
     // The question tool is the one call whose result is the user's own words,
     // so the turn stops here until they answer. It never touches the sandbox:
@@ -8186,7 +8777,23 @@ void AgentLoop::answerQuestion(const QString &answer)
     // words as the next prompt instead: the agent sees them as the user's
     // reply after its current turn, which is the only ACP channel available.
     if (!m_acpToolQuestionId.isEmpty()) {
+        const QString toolId = m_acpToolQuestionId;
         m_acpToolQuestionId.clear();
+        // If a standard permission check for this same question tool is also
+        // parked in m_acp, unblock it so the ACP turn can finish and receive
+        // the user's follow-up answer instead of deadlocking.
+        if (m_acp.hasPendingPermission()
+            && m_state == State::WaitingForPermission
+            && (m_waitingRequest.toolCallId == toolId || isQuestionTool(m_waitingRequest.toolName))) {
+            const PermissionDecision decision = answer.trimmed().isEmpty()
+                ? PermissionDecision::Deny
+                : PermissionDecision::AllowOnce;
+            const QString permCallId = m_waitingRequest.toolCallId;
+            m_waitingCall = {};
+            m_waitingRequest = {};
+            m_state = State::WaitingForModel;
+            m_acp.resolvePermission(decision, permCallId);
+        }
         if (answer.trimmed().isEmpty()) {
             return;
         }
@@ -8221,7 +8828,7 @@ void AgentLoop::answerQuestion(const QString &answer)
     // toolStarted put in running state. Emitting here as well delivered the
     // same result to every consumer twice.
     appendToolResult(call, result);
-    markActionExecuted(actionSignature(call));
+    markActionExecuted(call, actionSignature(call));
     m_state = State::ExecutingTools;
     processQueue();
 }
@@ -8309,7 +8916,7 @@ void AgentLoop::resolvePermission(PermissionDecision decision, const QString &to
     Q_EMIT statusChanged(u"Working on the next step…"_s);
     // The user approved the call, so it counts as executed from here on; a
     // repeat of it is a duplicate, not a re-ask of a denied call.
-    markActionExecuted(actionSignature(call));
+    markActionExecuted(call, actionSignature(call));
     if (isAsyncTool(call.name) || call.name == u"bash"_s) {
         ++m_inFlight;
         // Enter ExecutingTools BEFORE dispatch. A tool that can finish inline
@@ -8357,6 +8964,16 @@ void AgentLoop::resolvePermission(PermissionDecision decision, const QString &to
 void AgentLoop::fetchModels(Provider provider)
 {
     m_client.fetchModels(provider);
+}
+
+bool AgentLoop::isFetchingModels(Provider provider) const
+{
+    return m_client.isFetchingModels(provider);
+}
+
+void AgentLoop::fetchModelMetadata(Provider provider, const QString &model)
+{
+    m_client.fetchModelMetadata(provider, model);
 }
 
 void AgentLoop::fetchAcpModels()
@@ -8511,7 +9128,8 @@ void AgentLoop::restoreSession(const SessionStore::SessionData &data)
 
     // Restore tracking state
     m_stateEpoch = data.stateEpoch;
-    m_actionRepeatCounts.clear();
+    m_compactionCount = 0;
+    resetRecoveryTracking();
     // Older payloads keyed repeat counts by the full action signature. Those
     // strings can be as large as the file the agent wrote. Keep only the new
     // fixed-size fingerprints; legacy entries are not needed after an upgrade.

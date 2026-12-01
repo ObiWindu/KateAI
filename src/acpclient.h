@@ -86,7 +86,7 @@ public:
     }
     bool hasPendingPermission() const
     {
-        return m_permissionRpcId.isUndefined() == false && !m_permissionRpcId.isNull();
+        return !m_permissionQuestion && !m_permissionRpcId.isUndefined() && !m_permissionRpcId.isNull();
     }
     QString sessionId() const
     {
@@ -424,7 +424,9 @@ private:
     // `elicitationProperty` names the schema property the single-line answer
     // fills when the request is an elicitation/create call.
     void askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
-                 bool elicitation = false, const QString &elicitationProperty = QString());
+                 bool elicitation = false, const QString &elicitationProperty = QString(),
+                 const QHash<QString, QString> &elicitationValueMap = {},
+                 bool elicitationIsBoolean = false);
     // Answers a parked ask-user RPC as cancelled and clears the state.
     void cancelPendingQuestion();
     void handleRequestPermission(const QJsonValue &id, const QJsonObject &params);
@@ -612,6 +614,7 @@ private:
     QJsonValue m_questionRpcId;
     PermissionRequest m_questionRequest;
     bool m_questionIsElicitation = false;
+    bool m_questionElicitationIsBoolean = false;
     QString m_questionElicitationProperty;
     QHash<QString, QString> m_questionElicitationValueMap;
 
