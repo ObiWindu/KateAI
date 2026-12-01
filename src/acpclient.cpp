@@ -426,76 +426,27 @@ static QStringList optionLabels(const QJsonValue &value)
 // [{label}]}]}; simpler agents send {question, options: ["a"]}; others use
 // prompt/message. The normalized form is also written back to the details JSON
 // so history restoration and the suggestion/question card parsers see it.
-static void normalizeQuestionMetadata(PermissionRequest &request, QJsonObject *args, const QString &title)
+static void normalizeQuestionMetadata(PermissionRequest &request, QJsonObject *args)
 {
-    QJsonObject source = *args;
-    const QJsonValue nested = args->value(u"questions"_s);
-    if (nested.isArray() && !nested.toArray().isEmpty()) {
-        const QJsonObject first = nested.toArray().first().toObject();
-        if (!first.isEmpty()) {
-            source = first;
-        }
+    request.questionText = questionTextFromToolArguments(*args);
+    request.questionOptions = questionOptionsFromToolArguments(*args);
+    request.allowFreeform = request.questionOptions.isEmpty()
+        || questionAllowFreeformFromToolArguments(*args, true);
+    if (!request.questionText.isEmpty()) {
+        request.summary = request.questionText.left(200);
+        args->insert(u"question"_s, request.questionText);
     }
-
-    QString text = questionTextFromToolArguments(*args);
-    if (text.isEmpty()) {
-        text = firstStringField(*args, {u"question"_s, u"prompt"_s, u"message"_s, u"text"_s, u"header"_s});
+    if (!request.questionOptions.isEmpty()) {
+        args->insert(u"options"_s, QJsonArray::fromStringList(request.questionOptions));
+        args->insert(u"allow_freeform"_s, request.allowFreeform);
     }
-    if (text.isEmpty() && !title.isEmpty() && title != request.originalToolName) {
-        text = title;
-    }
-    if (text.isEmpty() && request.summary != request.originalToolName && request.summary != request.toolName) {
-        text = request.summary;
-    }
-    if (text.isEmpty()) {
-        text = u"The agent is waiting for your answer."_s;
-    }
-
-    QStringList options = questionOptionsFromToolArguments(*args);
-    if (options.isEmpty()) {
-        options = optionLabels(source.value(u"options"_s));
-    }
-    if (options.isEmpty()) {
-        options = optionLabels(args->value(u"options"_s));
-    }
-
-    const QJsonValue freeform = source.contains(u"allow_freeform"_s)
-        ? source.value(u"allow_freeform"_s)
-        : source.value(u"allowFreeform"_s);
-    request.allowFreeform = questionAllowFreeformFromToolArguments(*args, boolishValue(freeform, true));
-    // A card with neither options nor a text box cannot be answered.
-    if (options.isEmpty()) {
-        request.allowFreeform = true;
-    }
-
-    request.questionText = text;
-    request.questionOptions = options;
-    if (!text.isEmpty()) {
-        request.summary = text.left(200);
-    }
-
-    args->insert(u"question"_s, text);
-    if (!options.isEmpty()) {
-        args->insert(u"options"_s, QJsonArray::fromStringList(options));
-    }
-    args->insert(u"allow_freeform"_s, request.allowFreeform);
 }
 
-static void normalizeSuggestionMetadata(PermissionRequest &request, QJsonObject *args, const QString &title)
+static void normalizeSuggestionMetadata(PermissionRequest &request, QJsonObject *args)
 {
-    QString text = suggestionTextFromToolArguments(*args);
-    if (text.isEmpty()) {
-        text = firstStringField(*args, {u"suggestion"_s, u"message"_s, u"text"_s, u"description"_s,
-                                        u"content"_s, u"advice"_s, u"recommendation"_s});
-    }
-    if (text.isEmpty() && !title.isEmpty() && title != request.originalToolName) {
-        text = title;
-    }
-    if (text.isEmpty() && request.summary != request.originalToolName && request.summary != request.toolName) {
-        text = request.summary;
-    }
-    if (text.isEmpty()) {
-        return;
+    const QString text = suggestionTextFromToolArguments(*args);
+    if (!text.isEmpty()) {
+        args->insert(u"suggestion"_s, text);
     }
 
     QString path = firstStringField(*args, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s,
@@ -511,7 +462,6 @@ static void normalizeSuggestionMetadata(PermissionRequest &request, QJsonObject 
         line = jsonIntValue(args->value(u"startLine"_s), 0);
     }
 
-    args->insert(u"suggestion"_s, text);
     if (!path.isEmpty()) {
         args->insert(u"path"_s, path);
         if (request.path.isEmpty()) {
@@ -630,6 +580,13 @@ static QString findExecutableInToolDirs(const QString &command)
     return {};
 }
 
+struct AcpLaunch {
+    QString command;
+    QStringList args;
+};
+
+static AcpLaunch agentLaunch(const Settings &settings);
+
 static QStringList argsWithoutModelFlag(const QStringList &args)
 {    QStringList out;
     for (int i = 0; i < args.size(); ++i) {
@@ -644,17 +601,17 @@ static QStringList argsWithoutModelFlag(const QStringList &args)
 
 void AcpClient::setSettings(const Settings &settings)
 {
-    const QString oldCommand = resolvedCommand(m_settings);
-    const QStringList oldArgs = agentArguments(m_settings);
+    if (m_state == State::Stopped || m_state == State::Failed) {
+        m_settings = settings;
+        return;
+    }
+    const AcpLaunch oldLaunch = agentLaunch(m_settings);
     const QString oldModel = m_settings.acpModel;
     const QString oldEffort = m_settings.acpEffort;
     m_settings = settings;
-    if (m_state == State::Stopped || m_state == State::Failed) {
-        return;
-    }
-    const QStringList newArgs = agentArguments(m_settings);
-    const bool commandChanged = oldCommand != resolvedCommand(m_settings);
-    if (commandChanged || argsWithoutModelFlag(oldArgs) != argsWithoutModelFlag(newArgs)) {
+    const AcpLaunch newLaunch = agentLaunch(m_settings);
+    if (oldLaunch.command != newLaunch.command
+        || argsWithoutModelFlag(oldLaunch.args) != argsWithoutModelFlag(newLaunch.args)) {
         stop();
         return;
     }
@@ -1222,178 +1179,244 @@ void AcpClient::sendSetEffortOption(const QString &effortId)
     });
 }
 
-static QString findNativeAgyExecutable()
-{
-    const QString found = QStandardPaths::findExecutable(u"agy"_s);
-    if (!found.isEmpty()) {
-        return found;
-    }
-    const QString toolDirFound = findExecutableInToolDirs(u"agy"_s);
-    if (!toolDirFound.isEmpty()) {
-        return toolDirFound;
-    }
-    const QString home = QDir::homePath();
-#ifdef Q_OS_WIN
-    const QStringList candidates = {
-        home + u"/.gemini/antigravity-cli/bin/agy.exe"_s,
-        home + u"/.local/bin/agy.exe"_s,
-    };
-#else
-    const QStringList candidates = {
-        home + u"/.gemini/antigravity-cli/bin/agy"_s,
-        home + u"/.local/bin/agy"_s,
-    };
-#endif
-    for (const QString &candidate : candidates) {
-        const QFileInfo info(candidate);
-        if (info.exists() && info.isFile() && info.isExecutable()) {
-            return info.absoluteFilePath();
-        }
-    }
-    return {};
-}
-
 static bool isLegacyAntigravityCommand(const QString &command)
 {
     return QFileInfo(command).fileName().toLower().contains(u"agy_acp_server"_s);
 }
 
-static bool isLaunchingLegacyAntigravityServer(const Settings &settings)
+static QString executableName(const QString &command)
 {
-    const QString launch = AcpClient::resolvedCommand(settings);
-    return isLegacyAntigravityCommand(launch.isEmpty() ? acpEffectiveCommand(settings) : launch);
+    QString name = QFileInfo(command).fileName();
+#ifdef Q_OS_WIN
+    const QString suffix = QFileInfo(name).suffix().toLower();
+    if (suffix == u"exe"_s || suffix == u"cmd"_s || suffix == u"bat"_s) {
+        name.chop(suffix.size() + 1);
+    }
+#endif
+    return name;
 }
 
-QString AcpClient::resolvedCommand(const Settings &settings)
+static QString findAgentExecutable(const QString &name)
+{
+    const QString found = QStandardPaths::findExecutable(name);
+    if (!found.isEmpty()) {
+        return found;
+    }
+    const QString toolDirFound = findExecutableInToolDirs(name);
+    if (!toolDirFound.isEmpty()) {
+        return toolDirFound;
+    }
+    const QString home = QDir::homePath();
+    const QString base = executableName(name).toLower();
+    QStringList directories;
+    if (base == u"grok"_s) {
+        directories.append(home + u"/.grok/bin"_s);
+    } else if (base == u"opencode"_s) {
+        directories.append(home + u"/.opencode/bin"_s);
+    } else if (base == u"mcode"_s) {
+        directories.append(home + u"/.minimax-code/bin"_s);
+    } else if (base == u"agy"_s) {
+        directories.append(home + u"/.gemini/antigravity-cli/bin"_s);
+    } else if (base == u"kilo"_s) {
+        // A saved Windows wrapper name may have been replaced by the native executable.
+        return name != base ? findAgentExecutable(base) : QString();
+    }
+    if (directories.isEmpty()) {
+        return {};
+    }
+    return QStandardPaths::findExecutable(name, directories);
+}
+
+static QJsonObject installedRegistryAgent(const Settings &settings)
+{
+    const QJsonArray agents = QJsonDocument::fromJson(settings.acpInstalledAgents.toUtf8()).array();
+    for (const QJsonValue &value : agents) {
+        const QJsonObject agent = value.toObject();
+        if (agent.value(u"id"_s).toString() == settings.acpAgentId) {
+            return agent;
+        }
+    }
+    return {};
+}
+
+static QStringList launchArguments(const QJsonArray &array)
+{
+    QStringList args;
+    args.reserve(array.size());
+    for (const QJsonValue &value : array) {
+        args.append(value.toString());
+    }
+    return args;
+}
+
+static QString npmPackageName(const QString &spec)
+{
+    // Only named packages identify a possible local executable. URL and path
+    // specs carry no executable name.
+    static const QRegularExpression pattern(u"^((?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(?:@[^/\\s]+)?$"_s);
+    return pattern.match(spec).captured(1);
+}
+
+static qsizetype npxPackageIndex(const QStringList &args)
+{
+    qsizetype index = 0;
+    if (args.value(index) == u"--yes"_s || args.value(index) == u"-y"_s) {
+        ++index;
+    }
+    if (args.value(index) == u"--"_s) {
+        ++index;
+    }
+    return npmPackageName(args.value(index)).isEmpty() ? -1 : index;
+}
+
+static QStringList registryNpmArgs(const QJsonObject &distribution, const QString &version)
+{
+    QString package = distribution.value(u"package"_s).toString();
+    if (npmPackageName(package).isEmpty()) {
+        return {};
+    }
+    if (package.lastIndexOf(u'@') <= 0 && !version.isEmpty()) {
+        package += u'@' + version;
+    }
+    return QStringList{u"--yes"_s, package} + launchArguments(distribution.value(u"args"_s).toArray());
+}
+
+static const QHash<QString, QString> &npmCliNames()
+{
+    static const QHash<QString, QString> names{
+        {u"@google/gemini-cli"_s, u"gemini"_s},
+        {u"@kilocode/cli"_s, u"kilo"_s},
+        {u"@minimax-ai/code"_s, u"mcode"_s},
+        {u"@minimax-ai/code-acp"_s, u"mcode"_s},
+        {u"@qoder-ai/qodercli"_s, u"qoder"_s},
+        {u"@qwen-code/qwen-code"_s, u"qwen"_s},
+    };
+    return names;
+}
+
+static AcpLaunch adjustAgentLaunch(const Settings &settings, AcpLaunch launch);
+
+static AcpLaunch npmAgentLaunch(const Settings &settings, const QStringList &npmArgs, qsizetype packageIndex)
+{
+    const QString npx = findAgentExecutable(u"npx"_s);
+    const QString npm = npx.isEmpty() ? findAgentExecutable(u"npm"_s) : QString();
+    const QString command = npm.isEmpty() ? (npx.isEmpty() ? u"npx"_s : npx) : npm;
+    AcpLaunch launch = adjustAgentLaunch(settings, {command, npmArgs.sliced(packageIndex + 1)});
+    const QStringList prefix = npm.isEmpty() ? npmArgs.first(packageIndex + 1)
+        : QStringList{u"exec"_s, u"--yes"_s, u"--"_s, npmArgs.at(packageIndex)};
+    launch.args = prefix + launch.args;
+    return launch;
+}
+
+static AcpLaunch agentLaunch(const Settings &settings)
 {
     const QString command = acpEffectiveCommand(settings);
     if (command.isEmpty()) {
         return {};
     }
+    const QJsonObject registry = installedRegistryAgent(settings);
+    const QString registryCommand = registry.value(u"command"_s).toString();
+    const bool registryLaunch = command == registryCommand;
+    const AcpAgentPreset preset = acpAgentPreset(settings.acpAgentId);
+    const bool presetLaunch = executableName(command) == preset.command && !QFileInfo(command).isAbsolute();
+    const QString rawArgs = acpEffectiveArgs(settings);
+    const auto savedArgs = registry.value(u"args"_s);
+    const QStringList registryArgs = launchArguments(savedArgs.toArray());
+    const bool useSavedArgs = registryLaunch && savedArgs.isArray()
+        && (rawArgs == acpAgentLaunchLine(settings, settings.acpAgentId).args
+            || rawArgs == registryArgs.join(u' ').trimmed()
+            || (presetLaunch && rawArgs == preset.args));
+    QStringList args = useSavedArgs ? registryArgs : QProcess::splitCommand(rawArgs);
+    const QJsonObject distribution = registry.value(u"distribution"_s).toObject();
+    const QJsonObject binary = distribution.value(u"binary"_s).toObject().value(acpCurrentPlatformKey()).toObject();
+    const QString binaryName = QFileInfo(binary.value(u"cmd"_s).toString()).fileName();
+    const QJsonObject npxDistribution = distribution.value(u"npx"_s).toObject();
+    const QString registryVersion = registry.value(u"version"_s).toString().trimmed();
 
-    // Antigravity: the ACP registry distributes the legacy standalone
-    // Python/C++ `agy_acp_server.par`, which proxies model calls through an
-    // embedded Python HTTP/1.1 urllib proxy that fails long/heavy reasoning
-    // turns at 60s with "502 Bad Gateway: Failed to connect to backend API"
-    // and requires the 4KB page shim on >4KB kernels. Prefer the modern native
-    // Go `agy` CLI (`agy acp`) whenever it is installed.
+    // The native Antigravity CLI uses a different ACP launch line from the archive.
     if (acpAgentIsLegacyAntigravityServer(settings)) {
-        const QString nativeAgy = findNativeAgyExecutable();
-        if (!nativeAgy.isEmpty()) {
-            return nativeAgy;
+        const QString native = findAgentExecutable(u"agy"_s);
+        if (!native.isEmpty()) {
+            return adjustAgentLaunch(settings, {native, args});
         }
     }
 
     const QFileInfo commandInfo(command);
-    if (commandInfo.isAbsolute()) {
-        return command;
-    }
-
-    // Binary registry agents record their executable relative to the unpacked
-    // archive ("./agy_acp_server.par"). Resolve it inside Kate's install
-    // directory before falling back to PATH or the raw recorded command.
-    const QString installedBinary = acpInstalledBinaryCommand(settings);
-    if (!installedBinary.isEmpty()
-        && commandInfo.fileName() == QFileInfo(installedBinary).fileName()) {
-        return installedBinary;
-    }
-
-    // MiniMax Code: prefer the standalone CLI the agent installs through its own
-    // installer (~/.minimax-code/bin/mcode). The ACP registry entry instead
-    // records the npm distribution (@minimax-ai/code), whose bundled native
-    // modules can fail to load on the current Node runtime; the process then
-    // exits with code 1 before the ACP handshake, which surfaces as "ACP agent
-    // exited (code 1)". The standalone binary speaks the same ACP server and is
-    // the one that actually works.
-    if (acpAgentIsMinimaxCode(settings)) {
-        const QString standalone = QDir::homePath() + u"/.minimax-code/bin/mcode"_s;
-        const QFileInfo standaloneInfo(standalone);
-        if (standaloneInfo.exists() && standaloneInfo.isExecutable()) {
-            return standalone;
-        }
-    }
-
-    // A bare name and the registry's "./<name>" form name the same binary.
-    // Resolve both the same way, so "./opencode" finds the executable the
-    // user's shell would run instead of depending on the process working
-    // directory, which is what QProcess uses for a relative path.
     const QString baseName = commandInfo.fileName();
     const bool relative = command.contains(u'/') || command.contains(u'\\');
-    const bool registryRelative = relative && !baseName.isEmpty()
-        && (command == u"./"_s + baseName || command == u".\\"_s + baseName);
-    if (!relative || registryRelative) {
-        const QString found = QStandardPaths::findExecutable(baseName);
-        if (!found.isEmpty()) {
-            return found;
+    const bool binaryRegistryLaunch = registryLaunch && acpAgentHasBinaryInstall(settings);
+    const bool searchPath = !relative || command == u"./"_s + baseName || command == u".\\"_s + baseName
+        || binaryRegistryLaunch;
+    if (executableName(command) == u"npx"_s && !relative && settings.acpAgentId != u"custom"_s) {
+        if (registryLaunch && args.isEmpty()) {
+            args = registryNpmArgs(npxDistribution, registryVersion);
         }
-        const QString toolDirFound = findExecutableInToolDirs(baseName);
-        if (!toolDirFound.isEmpty()) {
-            return toolDirFound;
-        }
-        const QString home = QDir::homePath();
-        QStringList fallbacks;
-        if (baseName == u"grok"_s) {
-            fallbacks.append(home + u"/.grok/bin/"_s + baseName);
-        }
-        if (baseName == u"opencode"_s) {
-            // opencode's installer puts the binary in ~/.opencode/bin and only
-            // adds that to the *shell* PATH; a Kate launched from the desktop
-            // never sees it, so the agent cannot be started at all from there.
-            fallbacks.append(home + u"/.opencode/bin/"_s + baseName);
-        }
-        // Kilo CLI uses the same installer layout as its upstream OpenCode: the
-        // standalone binary lives in ~/.kilo/bin and is not on the PATH a
-        // desktop-launched Kate inherits. Windows resolves/configured names
-        // carry an executable suffix, so match those too instead of only the
-        // bare Unix name.
-        const QString lowerBase = baseName.toLower();
-        if (lowerBase == u"kilo"_s || lowerBase == u"kilo.exe"_s
-            || lowerBase == u"kilo.cmd"_s || lowerBase == u"kilo.bat"_s) {
-            const QString installDir = home + u"/.kilo/bin/"_s;
-            fallbacks.append(installDir + baseName);
-            // A configured .cmd wrapper or a bare name may hide the standalone
-            // binary that is installed beside it; try the other spelling too.
-            if (lowerBase != u"kilo"_s) {
-                fallbacks.append(installDir + u"kilo"_s);
-            }
-            if (lowerBase != u"kilo.exe"_s) {
-                fallbacks.append(installDir + u"kilo.exe"_s);
-            }
-        }
-        if (baseName == u"agy"_s || baseName == u"agy.exe"_s) {
-            fallbacks.append(home + u"/.gemini/antigravity-cli/bin/"_s + baseName);
-        }
-        fallbacks.append(home + u"/.local/bin/"_s + baseName);
-        for (const QString &candidate : fallbacks) {
-            const QFileInfo info(candidate);
-            if (info.exists() && info.isExecutable()) {
-                return info.absoluteFilePath();
+        const qsizetype packageIndex = npxPackageIndex(args);
+        if (packageIndex >= 0) {
+            const QString package = npmPackageName(args.at(packageIndex));
+            const QString expected = npmPackageName(npxDistribution.value(u"package"_s).toString());
+            const QString presetPackage = preset.command == u"npx"_s
+                ? npmPackageName(QProcess::splitCommand(preset.args).value(1)) : QString();
+            const bool legacyPackage = (settings.acpAgentId == u"kilo"_s && package == u"@kilocode/cli"_s)
+                || (acpAgentIsMinimaxCode(settings) && npmCliNames().value(package) == u"mcode"_s);
+            if (package == expected || package == presetPackage || (registryLaunch && expected.isEmpty()) || legacyPackage) {
+                if (!binaryName.isEmpty() && package == expected && useSavedArgs) {
+                    const QString native = findAgentExecutable(binaryName);
+                    if (!native.isEmpty()) {
+                        return adjustAgentLaunch(settings, {native, launchArguments(binary.value(u"args"_s).toArray())});
+                    }
+                }
+                const QString cli = npmCliNames().value(package, package.section(u'/', -1));
+                const QString native = findAgentExecutable(cli);
+                if (!native.isEmpty()) {
+                    return adjustAgentLaunch(settings, {native, args.sliced(packageIndex + 1)});
+                }
+                return npmAgentLaunch(settings, args, packageIndex);
             }
         }
     }
-    if (!relative) {
-        // An unresolved bare name is kept so the launch failure still names the
-        // command the user configured.
-        return command;
+
+    if (searchPath) {
+        const QString native = findAgentExecutable(baseName);
+        if (!native.isEmpty()) {
+            return adjustAgentLaunch(settings, {native, args});
+        }
     }
-    // Letting QProcess interpret an unresolved relative path against the
-    // workspace could execute a project file that happens to share the name.
-    // A binary registry entry is staged by the installer, so its absence means
-    // the install is incomplete; every other relative path is the user's own
-    // launch line and is left to the working directory.
-    if (acpAgentHasBinaryInstall(settings)) {
-        return {};
+    if (binaryRegistryLaunch || (searchPath && executableName(registryCommand) == executableName(command))) {
+        const QString installed = acpInstalledBinaryCommand(settings);
+        if (!installed.isEmpty()) {
+            return adjustAgentLaunch(settings, {installed, args});
+        }
     }
-    return command;
+
+    if (binaryRegistryLaunch || (presetLaunch && searchPath)) {
+        const QStringList npmArgs = registryNpmArgs(npxDistribution, registryVersion);
+        if (!npmArgs.isEmpty()) {
+            return npmAgentLaunch(settings, npmArgs, 1);
+        }
+    }
+    if (presetLaunch && searchPath) {
+        // These built-in presets also have npm distributions in the ACP Registry.
+        // When an entry is saved above, use its version and launch arguments.
+        static const QHash<QString, QString> presetPackages{
+            {u"gemini"_s, u"@google/gemini-cli"_s},
+            {u"github-copilot-cli"_s, u"@github/copilot"_s},
+            {u"mcode"_s, u"@minimax-ai/code-acp"_s},
+        };
+        const QString package = presetPackages.value(settings.acpAgentId);
+        if (!package.isEmpty()) {
+            return npmAgentLaunch(settings, QStringList{u"--yes"_s, package} + args, 1);
+        }
+    }
+
+    // A missing registry archive should never resolve to a file in the workspace.
+    return adjustAgentLaunch(settings, {binaryRegistryLaunch ? QString() : command, args});
 }
 
-QStringList AcpClient::agentArguments(const Settings &settings)
+static AcpLaunch adjustAgentLaunch(const Settings &settings, AcpLaunch launch)
 {
-    const QString raw = acpEffectiveArgs(settings);
-    QStringList args = raw.isEmpty() ? QStringList() : QProcess::splitCommand(raw);
-    const QString command = acpEffectiveCommand(settings);
-    const QString launch = resolvedCommand(settings);
-    const QString effectiveCommand = launch.isEmpty() ? command : launch;
+    QStringList &args = launch.args;
+    const QString effectiveCommand = launch.command.isEmpty() ? acpEffectiveCommand(settings) : launch.command;
     const QString agentId = settings.acpAgentId;
     const QString model = settings.acpModel.trimmed();
     // Per-agent launch quirks, keyed by registry id and the resolved launch
@@ -1430,23 +1453,6 @@ QStringList AcpClient::agentArguments(const Settings &settings)
         }
         args = kept;
     }
-    if (quirks.stripNpmTokens) {
-        // npm-only tokens from a recorded npx line ("--yes", "@scope/pkg")
-        // are noise for the standalone mcode binary. When the launch command
-        // is still npx (the standalone binary is not installed), stripping the
-        // package would leave "npx acp" and run an unrelated package.
-        const bool standalone = QFileInfo(launch).fileName() == u"mcode"_s;
-        if (standalone) {
-            QStringList kept;
-            for (const QString &arg : args) {
-                if (arg == u"--yes"_s || arg.startsWith(u"@"_s)) {
-                    continue;
-                }
-                kept.append(arg);
-            }
-            args = kept;
-        }
-    }
     if (quirks.needsAcpSubcommand && !args.contains(u"acp"_s)) {
         // Without the "acp" subcommand these CLIs start their interactive TUI
         // instead of the ACP server and stall the handshake until timeout.
@@ -1481,7 +1487,8 @@ QStringList AcpClient::agentArguments(const Settings &settings)
         for (int i = transport; i < args.size(); ++i) {
             out.append(args.at(i));
         }
-        return out;
+        launch.args = out;
+        return launch;
     }
 
     // Model flag for every agent whose CLI accepts --model (the quirks table
@@ -1503,7 +1510,17 @@ QStringList AcpClient::agentArguments(const Settings &settings)
         }
     }
 
-    return args;
+    return launch;
+}
+
+QString AcpClient::resolvedCommand(const Settings &settings)
+{
+    return agentLaunch(settings).command;
+}
+
+QStringList AcpClient::agentArguments(const Settings &settings)
+{
+    return agentLaunch(settings).args;
 }
 
 void AcpClient::start()
@@ -2044,7 +2061,7 @@ void acpTightenMinimaxCredentials()
     }
 }
 
-void AcpClient::spawnProcess()
+void AcpClient::spawnProcess(bool probeModels)
 {
     if (m_process) {
         m_process->disconnect(this);
@@ -2091,7 +2108,20 @@ void AcpClient::spawnProcess()
     m_activeParked.reset();
     setState(State::Starting, u"Starting ACP agent…"_s);
 
+    const AcpLaunch launch = agentLaunch(m_settings);
+    if (launch.command.isEmpty()) {
+        const QString configured = acpEffectiveCommand(m_settings);
+        const QString message = configured.isEmpty()
+            ? u"ACP agent command is empty. Pick an agent in Settings or set a command."_s
+            : u"Could not find the ACP agent executable '%1'. Install it or fix the launch command in Settings."_s.arg(configured);
+        setState(State::Failed, message);
+        Q_EMIT failed(message);
+        return;
+    }
+
     m_process = new QProcess(this);
+    m_process->setProgram(launch.command);
+    m_process->setArguments(launch.args);
     m_process->setProcessChannelMode(QProcess::SeparateChannels);
     if (!m_workspace.trimmed().isEmpty() && QFileInfo(m_workspace).isDir()) {
         m_process->setWorkingDirectory(m_workspace);
@@ -2109,7 +2139,7 @@ void AcpClient::spawnProcess()
         if (m_shuttingDown) {
             return;
         }
-        const QString message = u"Could not start ACP agent '%1': %2"_s.arg(resolvedCommand(m_settings), m_process->errorString());
+        const QString message = u"Could not start ACP agent '%1': %2"_s.arg(m_process->program(), m_process->errorString());
         failAll(message);
         setState(State::Failed, message);
         Q_EMIT failed(message);
@@ -2171,28 +2201,17 @@ void AcpClient::spawnProcess()
         }
     });
 
-    const QString command = resolvedCommand(m_settings);
-    const QStringList args = agentArguments(m_settings);
-    if (command.isEmpty()) {
-        const QString configured = acpEffectiveCommand(m_settings);
-        const QString message = configured.isEmpty()
-            ? u"ACP agent command is empty. Pick an agent in Settings or set a command."_s
-            : u"Could not find the ACP agent executable '%1'. Install it or fix the launch command in Settings."_s.arg(configured);
-        setState(State::Failed, message);
-        Q_EMIT failed(message);
-        return;
-    }
     if (acpAgentIsMinimaxCode(m_settings)) {
         acpTightenMinimaxCredentials();
     }
-    m_process->start(command, args);
+    m_process->start();
     if (!m_process->waitForStarted(5000)) {
         // errorOccurred(FailedToStart) is delivered during waitForStarted and
         // already reported the failure. Do not report it a second time.
         if (m_state == State::Failed) {
             return;
         }
-        const QString message = u"Could not start ACP agent '%1': %2"_s.arg(command, m_process->errorString());
+        const QString message = u"Could not start ACP agent '%1': %2"_s.arg(launch.command, m_process->errorString());
         failAll(message);
         setState(State::Failed, message);
         Q_EMIT failed(message);
@@ -2212,8 +2231,7 @@ void AcpClient::spawnProcess()
     // browser OAuth flow. npx/uvx have to fetch and unpack a package on first
     // run, which can take longer than a plain local binary; give them room so
     // the first launch of a registry agent does not fail the handshake.
-    const QString startupCommand = acpEffectiveCommand(m_settings);
-    const QString startupBase = QFileInfo(startupCommand).fileName();
+    const QString startupBase = executableName(launch.command);
     const bool packageRunner = startupBase == u"npx"_s || startupBase == u"uvx"_s
         || startupBase == u"npm"_s || startupBase == u"pnpm"_s || startupBase == u"bunx"_s;
     int startupTimeoutMs = 60000;
@@ -2236,7 +2254,7 @@ void AcpClient::spawnProcess()
     });
     m_startupTimer->start();
 
-    sendInitialize(startupTimeoutMs);
+    sendInitialize(startupTimeoutMs, probeModels);
 }
 
 QProcessEnvironment AcpClient::processEnvironment() const
@@ -2311,7 +2329,7 @@ QProcessEnvironment AcpClient::processEnvironment() const
     // Only the legacy standalone C++/Chromium agy_acp_server binary needs the
     // 4KB page shim on >4KB hosts. The modern Go `agy` CLI runs natively and
     // must not get a spoofed sysconf(_SC_PAGESIZE).
-    if (isLaunchingLegacyAntigravityServer(m_settings) && acpNeedsPageShim()) {
+    if (m_process && isLegacyAntigravityCommand(m_process->program()) && acpNeedsPageShim()) {
         const QString shim = acpPageShimPath(m_settings.acpAgentId);
         if (!shim.isEmpty()) {
             const QString currentPreload = env.value(u"LD_PRELOAD"_s);
@@ -2325,7 +2343,7 @@ QProcessEnvironment AcpClient::processEnvironment() const
     return env;
 }
 
-void AcpClient::sendInitialize(int timeoutMs)
+void AcpClient::sendInitialize(int timeoutMs, bool probeModels)
 {
     QJsonObject fs;
     fs.insert(u"readTextFile"_s, true);
@@ -2367,8 +2385,7 @@ void AcpClient::sendInitialize(int timeoutMs)
     // to specific known clients. Pretend to be Zed for those agents so we
     // can discover the full model list. Keyed by registry id via the quirks
     // table, so other gated agents can be added there.
-    const QString launchCmd = resolvedCommand(m_settings);
-    if (acpAgentQuirks(m_settings.acpAgentId, launchCmd.isEmpty() ? acpEffectiveCommand(m_settings) : launchCmd).spoofZedClientInfo) {
+    if (acpAgentQuirks(m_settings.acpAgentId, m_process->program()).spoofZedClientInfo) {
         clientInfo.insert(u"name"_s, u"zed"_s);
         clientInfo.insert(u"title"_s, u"Zed"_s);
     } else {
@@ -2386,7 +2403,7 @@ void AcpClient::sendInitialize(int timeoutMs)
     params.insert(u"clientCapabilities"_s, capabilities);
     params.insert(u"clientInfo"_s, clientInfo);
 
-    sendRequest(u"initialize"_s, params, [this](const QJsonObject &result, const QString &error) {
+    sendRequest(u"initialize"_s, params, [this, probeModels](const QJsonObject &result, const QString &error) {
         if (m_shuttingDown) {
             return;
         }
@@ -2435,6 +2452,10 @@ void AcpClient::sendInitialize(int timeoutMs)
         }
         m_authMethods = result.value(u"authMethods"_s).toArray();
         m_authRetryDone = false;
+        if (probeModels && sessionCaps.value(u"options"_s).isObject()) {
+            sendSessionOptions();
+            return;
+        }
         maybeAuthenticate(m_authMethods);
     }, timeoutMs);
 }
@@ -2449,6 +2470,30 @@ void AcpClient::fetchModels()
         return;
     }
     start();
+}
+
+void AcpClient::probeModels()
+{
+    if (m_state == State::Stopped || m_state == State::Failed) {
+        spawnProcess(true);
+    }
+}
+
+void AcpClient::sendSessionOptions()
+{
+    sendRequest(u"session/options"_s, QJsonObject{{u"cwd"_s, sessionCwd()}},
+                [this](const QJsonObject &result, const QString &error) {
+        if (m_shuttingDown) {
+            return;
+        }
+        m_startupTimer->stop();
+        if (!error.isEmpty()) {
+            setState(State::Failed, error);
+            Q_EMIT failed(error);
+            return;
+        }
+        ingestSessionModels(result, false);
+    });
 }
 
 bool AcpClient::setModel(const QString &modelId)
@@ -2549,7 +2594,7 @@ void AcpClient::maybeAuthenticate(const QJsonArray &authMethods, bool force)
         || (acpAgentIsAntigravity(m_settings) && !env.value(u"GEMINI_API_KEY"_s).trimmed().isEmpty());
     const bool hasAnyApiKey = hasConfiguredKey || hasEnvKey;
 
-    if (!force && !hasConfiguredKey && !isLaunchingLegacyAntigravityServer(m_settings)) {
+    if (!force && !hasConfiguredKey && !(m_process && isLegacyAntigravityCommand(m_process->program()))) {
         openSession();
         return;
     }
@@ -2689,6 +2734,9 @@ void AcpClient::sendSessionNew()
             return;
         }
         ingestSessionModels(result, true);
+        if (m_shuttingDown) {
+            return;
+        }
         if (m_startupTimer) {
             m_startupTimer->stop();
         }
@@ -3771,10 +3819,22 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         if (!update.value(u"terminalId"_s).toString().isEmpty()) {
             linkToolTerminals(toolCallId, QJsonObject{{u"type"_s, u"terminal"_s}, {u"terminalId"_s, update.value(u"terminalId"_s)}});
         }
-        const PermissionRequest refreshed = permissionFromToolCall(update);
+        QJsonObject detailUpdate = update;
+        if (existing.toolName == u"question"_s || existing.toolName == u"suggest"_s) {
+            if (update.value(u"name"_s).toString().isEmpty()) {
+                detailUpdate.insert(u"name"_s, existing.toolName);
+            }
+            if (isTerminalToolStatus(status)) {
+                // Completion content is tool output. An update can still
+                // supply the question or suggestion through rawInput.
+                detailUpdate.remove(u"content"_s);
+            }
+        }
+        const PermissionRequest refreshed = permissionFromToolCall(detailUpdate);
         PermissionRequest merged = mergeToolCallDetails(existing, refreshed);
         const QString updatedTitle = update.value(u"title"_s).toString().trimmed();
-        if (!updatedTitle.isEmpty() && updatedTitle != merged.summary) {
+        if (!updatedTitle.isEmpty() && merged.toolName != u"question"_s && merged.toolName != u"suggest"_s
+            && updatedTitle != merged.summary) {
             merged.summary = updatedTitle;
         }
         if (merged.describeDiff != existing.describeDiff || merged.resolvedPath != existing.resolvedPath
@@ -3904,16 +3964,17 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     // Normalize ACP/varied tool names to canonical KateAI names
     request.toolName = canonicalToolName(request.toolName);
     const QString title = toolCall.value(u"title"_s).toString().trimmed();
-    // Registry agents keep inventing names for the same two UI-only calls.
-    // The alias map catches the common ones; the title is the last hint when
-    // the name itself is unknown ("other", "tool", ...).
-    if (request.toolName == request.originalToolName) {
-        const QString probe = (request.originalToolName + u' ' + title).toLower();
-        if (probe.contains(u"suggest"_s) || probe.contains(u"propose"_s) || probe.contains(u"advice"_s)) {
+    const QString kind = toolCall.value(u"kind"_s).toString();
+    // Some agents identify UI-only calls by title and a generic tool kind.
+    // Titles of named execution tools can contain arbitrary command text.
+    if ((request.toolName == u"tool"_s || request.toolName == u"other"_s)
+        && (kind.isEmpty() || kind == u"other"_s)) {
+        const QString probe = title.toLower();
+        if (probe.startsWith(u"suggest"_s) || probe.startsWith(u"propose"_s) || probe.startsWith(u"advice"_s)) {
             request.toolName = u"suggest"_s;
-        } else if (probe.contains(u"question"_s)
-                   || (probe.contains(u"ask"_s)
-                       && (probe.contains(u"user"_s) || probe.contains(u"human"_s)))) {
+        } else if (probe.startsWith(u"question"_s)
+                   || (probe.startsWith(u"ask"_s) && (probe.contains(u"question"_s)
+                       || probe.contains(u"user"_s) || probe.contains(u"human"_s)))) {
             request.toolName = u"question"_s;
         }
     }
@@ -3921,7 +3982,6 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     if (request.summary.isEmpty()) {
         request.summary = request.originalToolName.isEmpty() ? request.toolName : request.originalToolName;
     }
-    const QString kind = toolCall.value(u"kind"_s).toString();
     request.risk = riskForKind(kind, request.toolName);
     // These two tools only drive Kate's UI. A registry agent often labels them
     // "other", which riskForKind() maps to Execute and would turn into a
@@ -4070,11 +4130,21 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     // content block still gets it.
     if (request.toolName == u"question"_s || request.toolName == u"suggest"_s) {
         QJsonObject semanticArgs = normalizedArgs;
+        for (const QString &field : {u"arguments"_s, u"input"_s}) {
+            const QJsonValue value = normalizedArgs.value(field);
+            const QJsonObject wrapped = value.isString()
+                ? QJsonDocument::fromJson(value.toString().toUtf8()).object() : value.toObject();
+            for (auto it = wrapped.constBegin(); it != wrapped.constEnd(); ++it) {
+                if (!semanticArgs.contains(it.key())) {
+                    semanticArgs.insert(it.key(), it.value());
+                }
+            }
+        }
         if (semanticArgs.isEmpty() && !request.details.trimmed().isEmpty()) {
             const QJsonDocument doc = QJsonDocument::fromJson(request.details.toUtf8());
             if (doc.isObject()) {
                 semanticArgs = doc.object();
-            } else {
+            } else if (!request.details.trimmed().startsWith(u'{') && !request.details.trimmed().startsWith(u'[')) {
                 // The agent sent the advice/question as plain text rather than
                 // JSON; keep it as the text field so the card is not blank.
                 semanticArgs.insert(u"text"_s, request.details);
@@ -4084,9 +4154,9 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
             semanticArgs.insert(u"text"_s, contentText);
         }
         if (request.toolName == u"question"_s) {
-            normalizeQuestionMetadata(request, &semanticArgs, title);
+            normalizeQuestionMetadata(request, &semanticArgs);
         } else {
-            normalizeSuggestionMetadata(request, &semanticArgs, title);
+            normalizeSuggestionMetadata(request, &semanticArgs);
         }
         if (!semanticArgs.isEmpty()) {
             normalizedArgs = semanticArgs;
@@ -4362,6 +4432,32 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
         merged.questionOptions = other.questionOptions;
         merged.allowFreeform = other.allowFreeform;
     }
+    if (merged.toolName == other.toolName
+        && (merged.toolName == u"question"_s || merged.toolName == u"suggest"_s)) {
+        QJsonObject args = QJsonDocument::fromJson(merged.details.toUtf8()).object();
+        const auto extra = QJsonDocument::fromJson(other.details.toUtf8()).object();
+        for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) {
+            if (!args.contains(it.key())) {
+                args.insert(it.key(), it.value());
+            }
+        }
+        // The transcript uses the same semantic arguments as the live card.
+        if (merged.toolName == u"question"_s) {
+            if (!merged.questionText.isEmpty()) {
+                args.insert(u"question"_s, merged.questionText);
+                merged.summary = merged.questionText.left(200);
+            }
+            if (!merged.questionOptions.isEmpty()) {
+                args.insert(u"options"_s, QJsonArray::fromStringList(merged.questionOptions));
+                args.insert(u"allow_freeform"_s, merged.allowFreeform);
+            }
+        } else {
+            normalizeSuggestionMetadata(merged, &args);
+        }
+        if (!args.isEmpty()) {
+            merged.details = jsonText(args);
+        }
+    }
     if (merged.path.isEmpty()) {
         merged.path = other.path;
     }
@@ -4385,11 +4481,15 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
 
 void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject &params)
 {
-    const QJsonObject toolCall = params.value(u"toolCall"_s).toObject();
-    PermissionRequest request = permissionFromToolCall(toolCall);
+    QJsonObject toolCall = params.value(u"toolCall"_s).toObject();
     // The request usually repeats only part of the tool call the agent has
     // already announced. The announced call is the authority on what it is.
-    const PermissionRequest live = m_liveTools.value(request.toolCallId);
+    const PermissionRequest live = m_liveTools.value(toolCall.value(u"toolCallId"_s).toString());
+    if ((live.toolName == u"question"_s || live.toolName == u"suggest"_s)
+        && toolCall.value(u"name"_s).toString().isEmpty()) {
+        toolCall.insert(u"name"_s, live.toolName);
+    }
+    PermissionRequest request = permissionFromToolCall(toolCall);
     if (!live.toolCallId.isEmpty()) {
         request = mergeToolCallDetails(live, request);
     }
@@ -4420,18 +4520,13 @@ void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject 
     const QStringList answerChoices = optionLabels(m_permissionOptions);
     if (request.toolName == u"question"_s && !looksLikePermission && !answerChoices.isEmpty()) {
         m_permissionQuestion = true;
-        QString text = request.questionText;
-        if (text.isEmpty()) {
-            text = request.summary;
+        if (request.questionText.isEmpty()) {
+            request.questionText = questionTextFromToolArguments(params);
         }
-        if (text.isEmpty() || text == request.originalToolName || text == request.toolName) {
-            text = u"The agent is waiting for your answer."_s;
-        }
-        request.questionText = text;
         request.questionOptions = answerChoices;
         request.allowFreeform = false;
         request.risk = ToolRisk::Read;
-        request.summary = text.left(200);
+        request.summary = request.questionText.left(200);
         m_permissionRequest = request;
         Q_EMIT questionAsked(request);
         return;

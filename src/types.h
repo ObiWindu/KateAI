@@ -704,8 +704,6 @@ struct AcpAgentQuirks {
     // Append an "acp" subcommand when the recorded args have none (opencode and
     // friends start their TUI instead of the ACP server otherwise).
     bool needsAcpSubcommand = false;
-    // Drop npm-only tokens ("--yes", "@scope/pkg") from recorded args.
-    bool stripNpmTokens = false;
     // The agent accepts "--model <id>".
     bool modelFlag = false;
     // Always appended (e.g. antigravity's sanitizer-disabling flags).

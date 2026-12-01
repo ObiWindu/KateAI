@@ -112,6 +112,7 @@ static QHash<QString, QString> buildToolAliasMap()
     map[u"plan/write"_s] = u"write_plan_file"_s;
     map[u"project/query"_s] = u"query_project_graph"_s;
     map[u"suggest"_s] = u"suggest"_s;
+    map[u"_kateai/suggest"_s] = u"suggest"_s;
     map[u"suggestion"_s] = u"suggest"_s;
     map[u"suggest_change"_s] = u"suggest"_s;
     map[u"suggest_edit"_s] = u"suggest"_s;
@@ -121,6 +122,7 @@ static QHash<QString, QString> buildToolAliasMap()
     map[u"question"_s] = u"question"_s;
     // Agents ask the user under several names; all park the turn the same way.
     map[u"ask_user"_s] = u"question"_s;
+    map[u"_kateai/ask_user"_s] = u"question"_s;
     map[u"ask_user_question"_s] = u"question"_s;
     map[u"ask_question"_s] = u"question"_s;
     map[u"ask_user_input"_s] = u"question"_s;
@@ -320,11 +322,11 @@ QString firstStringToolArgument(const QJsonObject &args, const QStringList &keys
 QString questionTextFromToolArguments(const QJsonObject &args)
 {
     const QJsonObject source = questionSourceObject(args);
-    QString text = firstTextValue(source, {u"question"_s, u"prompt"_s, u"message"_s, u"text"_s,
-                                          u"header"_s, u"title"_s, u"description"_s});
+    const QStringList keys = {u"question"_s, u"questionText"_s, u"question_text"_s, u"prompt"_s,
+                              u"message"_s, u"text"_s, u"description"_s};
+    QString text = firstTextValue(source, keys);
     if (text.isEmpty()) {
-        text = firstTextValue(args, {u"question"_s, u"prompt"_s, u"message"_s, u"text"_s,
-                                    u"header"_s, u"title"_s, u"description"_s});
+        text = firstTextValue(args, keys);
     }
     return text;
 }
@@ -360,9 +362,9 @@ bool questionAllowFreeformFromToolArguments(const QJsonObject &args, bool fallba
 
 QString suggestionTextFromToolArguments(const QJsonObject &args)
 {
-    QString text = firstTextValue(args, {u"suggestion"_s, u"message"_s, u"text"_s, u"description"_s,
-                                        u"content"_s, u"advice"_s, u"recommendation"_s, u"title"_s,
-                                        u"prompt"_s});
+    const QString text = firstTextValue(args, {u"suggestion"_s, u"suggestionText"_s, u"suggestion_text"_s,
+                                              u"message"_s, u"text"_s, u"description"_s,
+                                              u"content"_s, u"advice"_s, u"recommendation"_s, u"prompt"_s});
     if (!text.isEmpty()) {
         return text;
     }
@@ -2366,8 +2368,7 @@ AcpAgentQuirks acpAgentQuirks(const QString &agentId, const QString &command)
     if (agentId == u"grok-build"_s || lowerBase == u"grok"_s) {
         // grok agent stdio --model <model> --always-approve
         q.modelFlag = true;
-    } else if (agentId == u"minimax-code"_s || lowerBase == u"mcode"_s) {
-        q.stripNpmTokens = true;
+    } else if (agentId == u"minimax-code"_s || agentId == u"mcode"_s || lowerBase == u"mcode"_s) {
         q.needsAcpSubcommand = true;
     } else if (lowerBase.contains(u"agy_acp_server"_s)) {
         // Legacy gflags-based standalone binary: reject Chromium's standard

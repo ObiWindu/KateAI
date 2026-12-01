@@ -58,7 +58,7 @@ public:
         : QPushButton(text, parent)
     {
         setCursor(Qt::PointingHandCursor);
-        QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        QSizePolicy policy(QSizePolicy::Preferred, QSizePolicy::Preferred);
         policy.setHeightForWidth(true);
         setSizePolicy(policy);
     }
@@ -344,7 +344,7 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
 
     connect(m_submit, &QPushButton::clicked, this, [this] {
         const QString answer = m_freeform->text().trimmed();
-        if (answer.isEmpty()) {
+        if (!m_answerable || answer.isEmpty()) {
             return;
         }
         markAnswered(answer);
@@ -353,38 +353,43 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
     connect(m_freeform, &QLineEdit::returnPressed, m_submit, &QPushButton::click);
 
     applyStyle();
-    updateStatus();
 }
 
 QuestionWidget::~QuestionWidget() = default;
 
-void QuestionWidget::setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform)
+void QuestionWidget::setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
+                                 bool answerable)
 {
     m_answered = false;
+    m_answerable = answerable;
     m_text = questionText;
     m_question->setVisible(true);
 
-    if (auto *optionsLayout = static_cast<WrappingFlowLayout *>(m_optionsRow->layout())) {
-        optionsLayout->clearWidgets();
+    auto *optionsLayout = static_cast<WrappingFlowLayout *>(m_optionsRow->layout());
+    optionsLayout->clearWidgets();
+    if (answerable) {
         for (const QString &option : options) {
             auto *chip = new WrappingOptionButton(option, m_optionsRow);
             chip->setStyleSheet(optionChipStyle());
             connect(chip, &QPushButton::clicked, this, [this, option] {
+                if (!m_answerable) {
+                    return;
+                }
                 markAnswered(option);
                 Q_EMIT answered(m_questionCallId, option);
             });
             optionsLayout->addWidget(chip);
         }
     }
-    m_optionsRow->setVisible(!options.isEmpty());
+    m_optionsRow->setVisible(answerable && !options.isEmpty());
 
     // allow_freeform == false means the user must pick one of the offered
     // answers, so there is nothing to type and nothing to send.
-    m_freeform->setVisible(allowFreeform);
-    m_submit->setVisible(allowFreeform);
+    m_freeform->setVisible(answerable && allowFreeform);
+    m_submit->setVisible(answerable && allowFreeform);
+    m_status->setText(answerable ? i18n("waiting for your answer") : QString());
 
     applyStyle();
-    updateStatus();
     reflowNow();
 }
 
@@ -394,13 +399,14 @@ void QuestionWidget::markAnswered(const QString &answer)
         return;
     }
     m_answered = true;
-    m_status->setText(i18n("answered: %1", answer.left(80)));
-    // Nothing left to press once the agent has its answer.
+    m_answerable = false;
+    m_status->setText(answer.isEmpty() ? QString() : i18n("answered: %1", answer.left(80)));
+    static_cast<WrappingFlowLayout *>(m_optionsRow->layout())->clearWidgets();
     m_optionsRow->setVisible(false);
+    m_freeform->clear();
     m_freeform->setVisible(false);
     m_submit->setVisible(false);
     applyStyle();
-    updateStatus();
     reflowNow();
 }
 
@@ -497,13 +503,6 @@ void QuestionWidget::applyStyle()
     }
     renderBody();
     reflowNow();
-}
-
-void QuestionWidget::updateStatus()
-{
-    if (!m_answered) {
-        m_status->setText(i18n("waiting for your answer"));
-    }
 }
 
 void QuestionWidget::reflowNow()

@@ -48,7 +48,8 @@ public:
 
     // Fills the card. An empty option list, or allowFreeform == false, decides
     // whether the user must pick a chip or may type instead.
-    void setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform);
+    void setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
+                     bool answerable = true);
     // Turns the card into a record of the answer, with nothing left to press.
     void markAnswered(const QString &answer);
 
@@ -65,12 +66,12 @@ protected:
     void showEvent(QShowEvent *event) override;
 
 private:
-    void updateStatus();
     void renderBody();
 
     QString m_questionCallId;
     QString m_text;
     bool m_answered = false;
+    bool m_answerable = false;
     bool m_reflowScheduled = false;
 
     QLabel *m_badge = nullptr;

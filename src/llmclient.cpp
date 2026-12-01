@@ -1909,18 +1909,15 @@ void LlmClient::abort()
         }
     }
 
-    QNetworkReply *reply = m_reply;
-    if (!reply) {
-        return;
-    }
-
-    // Clear our ownership first. Any queued QNetworkReply::finished signal will
-    // see a null m_reply and therefore cannot re-enter the agent lifecycle.
-    m_reply = nullptr;
     m_abortRequested = true;
-    reply->disconnect(this);
-    reply->abort();
-    reply->deleteLater();
+    if (QNetworkReply *reply = m_reply) {
+        // Detach before abort() can emit finished() synchronously.
+        m_reply = nullptr;
+        reply->disconnect(this);
+        reply->abort();
+        reply->deleteLater();
+    }
+    // Backoff keeps the request for retry after its reply has gone away.
     resetCompletionState();
     clearStoredRequest();
 }
@@ -1964,7 +1961,9 @@ void LlmClient::emitCompletedOnce()
     }
     m_finishEmitted = true;
     clearStoredRequest();
-    Q_EMIT finished(m_text, m_completedTools);
+    const QString text = m_text;
+    const QList<ToolCall> tools = m_completedTools;
+    Q_EMIT finished(text, tools);
 }
 
 void LlmClient::handleModelsFinished(QNetworkReply *reply, Provider provider)

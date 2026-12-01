@@ -19,6 +19,38 @@ class TestAcpParsing : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void interactionTextComesFromArguments()
+    {
+        AcpClient client;
+        const QString command = u"bash -c fixture-command"_s;
+        const QJsonObject pending{
+            {u"toolCallId"_s, u"pending"_s},
+            {u"name"_s, u"AskUserQuestion"_s},
+            {u"title"_s, command},
+            {u"rawInput"_s, QJsonObject{{u"command"_s, command}}},
+        };
+        const PermissionRequest initial = client.permissionFromToolCall(pending);
+        QCOMPARE(initial.toolName, u"question"_s);
+        QVERIFY(initial.questionText.isEmpty());
+
+        QJsonObject update = pending;
+        update.insert(u"rawInput"_s, QJsonObject{
+            {u"arguments"_s, uR"({"questions":[{"header":"Question tool","question":"Which layout should I keep?","options":["Existing","New"],"allowFreeform":false}]})"_s},
+        });
+        const PermissionRequest merged = AcpClient::mergeToolCallDetails(
+            initial, client.permissionFromToolCall(update));
+        QCOMPARE(merged.questionText, u"Which layout should I keep?"_s);
+        QCOMPARE(merged.questionOptions, QStringList({u"Existing"_s, u"New"_s}));
+        QVERIFY(!merged.allowFreeform);
+        const auto details = QJsonDocument::fromJson(merged.details.toUtf8()).object();
+        QCOMPARE(details.value(u"question"_s).toString(), merged.questionText);
+
+        QJsonObject commandCall = pending;
+        commandCall.insert(u"name"_s, u"bash"_s);
+        commandCall.insert(u"title"_s, u"Ask a question inside a shell command"_s);
+        QCOMPARE(client.permissionFromToolCall(commandCall).toolName, u"bash"_s);
+    }
+
     void rawInputObject()
     {
         AcpClient client;

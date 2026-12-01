@@ -9,8 +9,8 @@
  *
  *  1. Only one sub-agent card is on screen at a time; the tabs above the card
  *     pick which, and a single card costs no tabs at all.
- *  2. A docked card is capped (a quarter of the chat panel) and scrolls inside
- *     that cap, so its content cannot grow the strip without bound.
+ *  2. A docked card scrolls inside its height budget, so its content cannot
+ *     grow the strip without bound.
  */
 
 #include "chattheme.h"
@@ -18,6 +18,7 @@
 #include "subtaskwidget.h"
 
 #include <QApplication>
+#include <QLabel>
 #include <QPushButton>
 #include <QTest>
 #include <QTextBrowser>
@@ -248,7 +249,7 @@ private Q_SLOTS:
         SubtaskDock dock;
         auto *card = new SubtaskWidget(u"task-early"_s, &dock);
         card->appendMessageDelta(u"Early streamed finding"_s);
-        card->setPartialOutput(u"Scanning files..."_s);
+        card->setPartialOutput(u"Scanning files...\nChecking parser"_s);
         card->startAgent(u"Scout"_s, u"ask"_s, u"Map the repository"_s);
         dock.addCard(card);
         dock.resize(520, 260);
@@ -257,12 +258,14 @@ private Q_SLOTS:
 
         auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
         QVERIFY(body != nullptr);
-        QVERIFY2(body->toPlainText().contains(u"Early streamed finding"_s),
-                 qPrintable(body->toPlainText()));
+        QTRY_VERIFY(body->toPlainText().contains(u"Early streamed finding"_s));
         auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
         QVERIFY(activity != nullptr);
-        QVERIFY2(activity->toPlainText().contains(u"Scanning files..."_s),
-                 qPrintable(activity->toPlainText()));
+        QTRY_VERIFY(activity->toPlainText().contains(u"Scanning files..."_s));
+        auto *current = card->findChild<QLabel *>(u"subtaskCurrent"_s);
+        QVERIFY(current != nullptr);
+        QVERIFY(current->isVisible());
+        QCOMPARE(current->toolTip(), u"Checking parser"_s);
     }
 
 private:

@@ -228,12 +228,14 @@ list (the old top-level notification is accepted as a compatibility fallback).
 answer clamped to what Kate speaks (a v2 agent is clamped to v1 and simply does
 not get the v2 features; elicitation is enabled when the agent advertises the
 `elicitation` capability). Per-agent launch quirks (an `acp` subcommand,
-npm-token stripping, `--model` support, sanitizer flags, Zed clientInfo spoof)
+`--model` support, sanitizer flags, Zed clientInfo spoof)
 live in `acpAgentQuirks()` keyed by registry id, so agents installed from the
 ACP registry get the same treatment as the built-in presets. Registry `env`
 arrays are merged into the agent process environment in `processEnvironment()`.
-Package-distribution agents are launched via `npx --yes <pkg>@<version>` /
-`uvx <pkg>@<version>` with no global install.
+For npm distributions, the launcher first looks for the ACP executable and
+passes it the agent arguments. When the executable is missing, it invokes
+the registry's pinned package via `npx --yes <pkg>@<version>` or
+`npm exec --yes -- <pkg>@<version>`. Python package distributions use `uvx`.
 
 ## LSP bridge
 

@@ -108,6 +108,7 @@ private:
     void connectSession(const QString &sessionId, AcpServerSession *session);
     void finishSessionPrompt(const QString &sessionId, bool ok, const QString &stopReason,
                              const QString &error);
+    void discardSessionRequests(const QString &sessionId);
     QString permissionKind(ToolRisk risk) const;
     // Records that a session did something, so the idle sweep leaves it alone.
     void touchSession(const QString &sessionId);

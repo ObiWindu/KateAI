@@ -15,6 +15,7 @@
 #include <KSyntaxHighlighting/Theme>
 #include <KTextEditor/Editor>
 
+#include <QCache>
 #include <QColor>
 #include <QCoreApplication>
 #include <QGuiApplication>
@@ -38,7 +39,7 @@ namespace
 // the fallback via unique_ptr for headless/test runs without leaking it.
 std::unique_ptr<KSyntaxHighlighting::Repository> g_ownedRepository;
 const KSyntaxHighlighting::Repository *g_lastRepository = nullptr;
-QHash<QString, KSyntaxHighlighting::Definition> g_definitionCache;
+QCache<QString, KSyntaxHighlighting::Definition> g_definitionCache(512);
 KSyntaxHighlighting::Theme g_theme;
 QString g_themeName;
 bool g_resolvedTheme = false;
@@ -114,12 +115,10 @@ KSyntaxHighlighting::Definition definitionFor(const QString &language)
     if (key.isEmpty()) {
         return {};
     }
-    const auto cached = g_definitionCache.constFind(key);
-    if (cached != g_definitionCache.constEnd()) {
-        return cached.value();
-    }
-
     const KSyntaxHighlighting::Repository *repo = repository();
+    if (const auto *cached = g_definitionCache.object(key)) {
+        return *cached;
+    }
     KSyntaxHighlighting::Definition definition;
 
     const QString canonical = normaliseLanguage(key);
@@ -133,10 +132,9 @@ KSyntaxHighlighting::Definition definitionFor(const QString &language)
         // Last resort: the hint may be a file name or a suffix ("main.cpp").
         definition = repo->definitionForFileName(key);
     }
-    // Only cache valid hits: a theme/repository reload may resolve a name that
-    // is invalid now (permanent negative cache otherwise).
-    if (definition.isValid()) {
-        g_definitionCache.insert(key, definition);
+    // Filename hints can be arbitrarily long and unique.
+    if (definition.isValid() && key.size() <= 128) {
+        g_definitionCache.insert(key, new KSyntaxHighlighting::Definition(definition));
     }
     return definition;
 }

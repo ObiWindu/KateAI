@@ -768,6 +768,7 @@ AgentLoop::AgentLoop(QObject *parent)
 
 AgentLoop::~AgentLoop()
 {
+    abortWebTools();
     // Flush a debounced graph edit before the graph is destroyed.
     flushProjectGraph();
     // A running sub-agent owns its own network client and is not parented to
@@ -3323,7 +3324,7 @@ void AgentLoop::abort()
     m_client.abort();
     const bool stopAcpProcess = usesAcpNative(m_settings) && m_acp.isBusy();
     const QString acpSessionId = stopAcpProcess ? m_acp.sessionId() : QString();
-    m_web.abort();
+    abortWebTools();
 
     // The turn is over before anything is cancelled. cancelBash() and the
     // sub-task teardown below report their outcomes synchronously, and their
@@ -5715,6 +5716,7 @@ void AgentLoop::finishWithFailure(const QString &error)
     m_lastFailedTurn = m_turnId;
     m_nextModelTimer.stop();
     m_client.abort();
+    abortWebTools();
     m_busy = false;
     m_state = State::Idle;
     setTurnState(TurnState::Failed);
@@ -5776,6 +5778,7 @@ void AgentLoop::requestVerificationTurn()
 void AgentLoop::finishTurn()
 {
     m_nextModelTimer.stop();
+    abortWebTools();
     m_busy = false;
     m_state = State::Idle;
     setTurnState(TurnState::Completed);
@@ -6656,48 +6659,40 @@ void AgentLoop::startWebTool(const ToolCall &call, AsyncToolCompletion onFinishe
         return;
     }
 
-    // Live byte counts from a page fetch, forwarded to the card while the
-    // download runs. Torn down alongside the result connection below, so one
-    // lambda is not left per web call for the lifetime of the loop.
-    auto progressConn = QSharedPointer<QMetaObject::Connection>::create();
-    *progressConn = connect(&m_web, &WebSearch::requestProgress, this,
-            [this, call](const QString &callId, const QString &status) {
-                if (callId != call.id) {
-                    return;
+    // Transport ids identify the request even when a provider reuses a tool id.
+    const QString requestId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const bool searching = call.name == u"web_search"_s;
+    Q_EMIT toolProgress(call.id, searching
+        ? i18n("Waiting for %1…", WebSearch::providerId(m_web.provider()))
+        : i18n("Connecting to %1…", QUrl(url).host()));
+    if (generation != m_turnGeneration) {
+        return;
+    }
+
+    WebToolConnections connections;
+    connections.progress = connect(&m_web, &WebSearch::requestProgress, this,
+            [this, requestId, callId = call.id](const QString &id, const QString &status) {
+                if (id == requestId) {
+                    Q_EMIT toolProgress(callId, status);
                 }
-                Q_EMIT toolProgress(callId, status);
             });
 
-    if (call.name == u"web_search"_s) {
-        // The request is on the wire now and nothing else can be said about it,
-        // so the card shows that instead of an empty body until the provider
-        // answers.
-        Q_EMIT toolProgress(call.id, i18n("Waiting for %1…", WebSearch::providerId(m_web.provider())));
+    if (searching) {
         // Accept a string or a float too: QJsonValue::toInt() silently yields 0
         // for "5", which would drop the call's own limit and fall back to the
         // shared setting.
         const int wanted = args.value(u"max_results"_s).toVariant().toInt();
         const QString site = args.value(u"site"_s).toString().trimmed();
-        // m_web is shared for the lifetime of this loop, and several web calls
-        // can be in flight at once. Each call owns its own connection and tears
-        // it down when it completes, so a completion never consumes or wakes a
-        // sibling's handler. A Qt::SingleShotConnection would break here: one
-        // emission wakes every connected lambda, so the first completion would
-        // fire (and discard) every sibling's handler and drop their result.
-        auto conn = QSharedPointer<QMetaObject::Connection>::create();
-        *conn = connect(&m_web, &WebSearch::searchFinished, this,
-                [this, call, query, conn, progressConn, generation, deliver](const QString &callId, const QList<WebSearchResult> &results, const QString &error) {
-                    if (callId != call.id) {
+        connections.finished = connect(&m_web, &WebSearch::searchFinished, this,
+                [this, requestId, query, generation, deliver](const QString &id, const QList<WebSearchResult> &results, const QString &error) {
+                    if (id != requestId) {
                         return;
                     }
-                    disconnect(*conn);
-                    disconnect(*progressConn);
+                    disconnectWebTool(requestId);
                     if (generation != m_turnGeneration) {
                         return;
                     }
                     ToolResult out;
-                    out.toolCallId = callId;
-                    out.name = call.name;
                     if (!error.isEmpty()) {
                         out.ok = false;
                         out.output = error;
@@ -6715,24 +6710,21 @@ void AgentLoop::startWebTool(const ToolCall &call, AsyncToolCompletion onFinishe
                     out.output = lines.join(u"\n"_s);
                     deliver(out);
                 });
-        m_web.search(query, call.id, wanted, site);
+        m_webToolConnections.insert(requestId, connections);
+        m_web.search(query, requestId, wanted, site);
         return;
     }
 
-    auto conn = QSharedPointer<QMetaObject::Connection>::create();
-    *conn = connect(&m_web, &WebSearch::fetchFinished, this,
-            [this, call, conn, progressConn, generation, deliver](const QString &callId, const QString &title, const QString &text, const QString &error) {
-                if (callId != call.id) {
+    connections.finished = connect(&m_web, &WebSearch::fetchFinished, this,
+            [this, requestId, generation, deliver](const QString &id, const QString &title, const QString &text, const QString &error) {
+                if (id != requestId) {
                     return;
                 }
-                disconnect(*conn);
-                disconnect(*progressConn);
+                disconnectWebTool(requestId);
                 if (generation != m_turnGeneration) {
                     return;
                 }
                 ToolResult out;
-                out.toolCallId = callId;
-                out.name = call.name;
                 if (!error.isEmpty()) {
                     out.ok = false;
                     out.output = error;
@@ -6749,14 +6741,27 @@ void AgentLoop::startWebTool(const ToolCall &call, AsyncToolCompletion onFinishe
                     + u"\n</untrusted_web_content>"_s;
                 deliver(out);
             });
-    // The connection phase is the part a user waits through with nothing on
-    // screen, so say what is being contacted before the first byte lands. Emitted
-    // before the request because a fetch can fail inline and finish the call
-    // synchronously.
-    Q_EMIT toolProgress(call.id, i18n("Connecting to %1…", QUrl(url).host()));
     const int timeoutMs = args.value(u"timeout_ms"_s).toVariant().toInt();
     const qint64 maxBytes = args.value(u"max_bytes"_s).toVariant().toLongLong();
-    m_web.fetchPage(url, call.id, timeoutMs, maxBytes);
+    m_webToolConnections.insert(requestId, connections);
+    m_web.fetchPage(url, requestId, timeoutMs, maxBytes);
+}
+
+void AgentLoop::disconnectWebTool(const QString &requestId)
+{
+    const auto connections = m_webToolConnections.take(requestId);
+    disconnect(connections.progress);
+    disconnect(connections.finished);
+}
+
+void AgentLoop::abortWebTools()
+{
+    for (const auto &connections : std::as_const(m_webToolConnections)) {
+        disconnect(connections.progress);
+        disconnect(connections.finished);
+    }
+    m_webToolConnections.clear();
+    m_web.abort();
 }
 
 void AgentLoop::startBashTool(const ToolCall &call)

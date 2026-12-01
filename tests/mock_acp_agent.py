@@ -21,7 +21,10 @@ AUTH_API_KEY_SEEN = None
 SYSTEM_PROMPT_APPEND_SEEN = None
 PROMPT_COUNT = 0
 TOOL_QUESTION_COUNT = 0
-EFFORT_CONFIG_ID = "thinking" if SCENARIO == "mistral-thinking" else "thinking_level"
+EFFORT_CONFIG_ID = {
+    "mistral-thinking": "thinking",
+    "codex-options": "reasoning_effort",
+}.get(SCENARIO, "thinking_level")
 
 
 def model_config(current, extra=False):
@@ -1392,6 +1395,9 @@ def handle(message):
             "sessionCapabilities": {"resume": {}, "close": {}},
         }
         auth_methods = []
+        if SCENARIO == "codex-options":
+            agent_capabilities["sessionCapabilities"]["options"] = {}
+            auth_methods = [{"id": "chat-gpt", "name": "ChatGPT"}]
         if SCENARIO == "commands":
             # v2-draft capability advertised by the commands scenario.
             agent_capabilities["elicitation"] = {}
@@ -1414,6 +1420,19 @@ def handle(message):
                 "authMethods": auth_methods,
             },
         )
+    elif method == "session/options" and SCENARIO == "codex-options":
+        cwd = params.get("cwd")
+        if not isinstance(cwd, str) or not cwd.startswith("/"):
+            error(request_id, "Expected an absolute cwd", -32602)
+            return
+        models = model_config("gpt-6.2-sol")
+        models["options"] = [
+            {"value": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
+            {"value": "gpt-6.2-astra", "name": "GPT-6.2 Astra"},
+        ]
+        result(request_id, {"configOptions": full_options(models, "medium")})
+    elif SCENARIO == "codex-options" and method in ("authenticate", "session/new"):
+        error(request_id, "Discovery must not authenticate or create a session", -32000)
     elif method == "authenticate":
         AUTH_METHOD_SEEN = params.get("methodId")
         AUTH_API_KEY_SEEN = (params.get("_meta") or {}).get("apiKey")

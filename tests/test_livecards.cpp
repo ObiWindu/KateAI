@@ -32,6 +32,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPointer>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QSqlDatabase>
@@ -327,14 +328,9 @@ private Q_SLOTS:
         Q_EMIT m_widget->agent()->questionAsked(req);
         QTest::qWait(80);
 
-        // The card in the transcript carries the question, not an empty row.
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-question"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body, "the question card has no body surface");
-        QVERIFY2(body->toPlainText().contains(QStringLiteral("patch it in place")), qPrintable(body->toPlainText()));
+        QCOMPARE(m_widget->findChildren<QuestionWidget *>().size(), 1);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-question"_s));
 
-        // And the prompt in the dock above the input does too.
         QuestionWidget *prompt = questionCard(u"tc-question"_s);
         QVERIFY2(prompt, "no question prompt in the intent dock");
         QVERIFY2(prompt->height() > 40, qPrintable(QStringLiteral("the prompt is header-only at %1px").arg(prompt->height())));
@@ -346,37 +342,37 @@ private Q_SLOTS:
                  qPrintable(promptBody->toPlainText()));
     }
 
-    // The question card is the only card whose payload is prose. Once the
-    // question is answered the answer takes the body, and the question that
-    // prompted it has to stay in the card: the restored card keeps it, and a
-    // live card that dropped it read as "the agent answered ok" with no
-    // question anywhere near it.
     void testQuestionCardKeepsTheQuestionAfterItIsAnswered()
     {
         setup();
-        PermissionRequest req = request(u"question"_s, u"tc-q2"_s, u"{\"question\": \"Which one?\"}"_s);
+        PermissionRequest req = request(u"question"_s, u"tc-q2"_s, u"Which one?"_s);
         req.questionText = u"Which one?"_s;
-        req.questionOptions = QStringList({u"Rewrite"_s});
-        req.allowFreeform = true;
+        req.questionOptions = {u"Rewrite"_s};
         Q_EMIT m_widget->agent()->toolStarted(req);
         Q_EMIT m_widget->agent()->questionAsked(req);
-        QTest::qWait(80);
+        auto *card = questionCard(req.toolCallId);
+        QVERIFY(card);
+        auto *body = card->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QCOMPARE(body->toPlainText(), req.questionText);
 
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-q2"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body, "the question card has no body surface");
-        QVERIFY2(body->toPlainText().contains(QStringLiteral("Which one?")),
-                 qPrintable(body->toPlainText()));
+        QPointer<QPushButton> choice;
+        for (auto *button : card->findChildren<QPushButton *>()) {
+            if (button->text() == req.questionOptions.first()) {
+                choice = button;
+                break;
+            }
+        }
+        QVERIFY(choice);
+        choice->click();
+        Q_EMIT m_widget->agent()->toolFinished(result(u"question"_s, req.toolCallId, u"Rewrite"_s));
 
-        // The answer lands in the same card, and the question stays with it.
-        Q_EMIT m_widget->agent()->toolFinished(result(u"question"_s, u"tc-q2"_s, u"Rewrite"_s));
-        QTest::qWait(80);
-        const QString finished = body->toPlainText();
-        QVERIFY2(finished.contains(QStringLiteral("Which one?")),
-                 qPrintable(QStringLiteral("the finished card lost the question: %1").arg(finished)));
-        QVERIFY2(finished.contains(QStringLiteral("Rewrite")),
-                 qPrintable(QStringLiteral("the finished card lost the answer: %1").arg(finished)));
+        QVERIFY(card->isAnswered());
+        QCOMPARE(card->parentWidget(), m_widget->findChild<QWidget *>(u"transcript"_s));
+        QCOMPARE(body->toPlainText(), req.questionText);
+        QVERIFY(!choice || !choice->isVisible());
+        QCOMPARE(m_widget->findChildren<QuestionWidget *>().size(), 1);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-q2"_s));
     }
 
     // An agent hands its advice over under a name of its own. The advice is
@@ -406,8 +402,6 @@ private Q_SLOTS:
                  "advice must not get the generic tool card");
     }
 
-    // The same for a question: the card in the transcript carries the question
-    // and the prompt above the composer repeats it.
     void testQuestionUnderAnAliasNameStillShowsTheQuestion()
     {
         setup();
@@ -418,11 +412,7 @@ private Q_SLOTS:
         Q_EMIT m_widget->agent()->questionAsked(question);
         QTest::qWait(80);
 
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-question-alias-name"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body->toPlainText().contains(u"Which strategy should I use?"_s),
-                 qPrintable(body->toPlainText()));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-question-alias-name"_s));
 
         QuestionWidget *prompt = questionCard(u"tc-question-alias-name"_s);
         QVERIFY2(prompt, "no question prompt in the intent dock");
@@ -474,9 +464,45 @@ private Q_SLOTS:
         QVERIFY2(failedCard, "the failing call produced no card");
         const QList<QTextBrowser *> failedBodies = failedCard->findChildren<QTextBrowser *>();
         QVERIFY2(!failedBodies.isEmpty(), "the failed card has no body");
-        QVERIFY2(failedBodies.first()->toPlainText().contains(QStringLiteral("must not be empty")),
+        QVERIFY2(failedBodies.first()->toPlainText().contains(u"Add a test"_s),
                  qPrintable(failedBodies.first()->toPlainText()));
         QCOMPARE(m_widget->findChildren<SuggestionWidget *>().size(), 2);
+    }
+
+    void lateInteractionTextUsesDedicatedCards()
+    {
+        setup();
+        const QString command = u"bash -c fixture-command"_s;
+        PermissionRequest question = request(u"_kateai/ask_user"_s, u"late-question"_s, command);
+        question.details = uR"({"command":"bash -c fixture-command"})"_s;
+        Q_EMIT m_widget->agent()->toolStarted(question);
+        Q_EMIT m_widget->agent()->questionAsked(question);
+        auto *prompt = questionCard(question.toolCallId);
+        QVERIFY(prompt);
+        auto *body = prompt->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QVERIFY(!body->toPlainText().contains(command));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_late-question"_s));
+
+        question.details = uR"({"question":"Keep the existing layout?","options":["Keep","Change"]})"_s;
+        Q_EMIT m_widget->agent()->toolDetailsChanged(question);
+        QCOMPARE(questionCard(question.toolCallId), prompt);
+        QCOMPARE(body->toPlainText(), u"Keep the existing layout?"_s);
+
+        PermissionRequest suggestion = request(u"_kateai/suggest"_s, u"late-suggestion"_s, command);
+        suggestion.details = uR"({"command":"bash -c fixture-command"})"_s;
+        Q_EMIT m_widget->agent()->toolStarted(suggestion);
+        QVERIFY(!suggestionCard(suggestion.toolCallId));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_late-suggestion"_s));
+
+        suggestion.details = uR"({"suggestion":"Keep the existing layout.","path":"src/main.cpp","line":4})"_s;
+        Q_EMIT m_widget->agent()->toolDetailsChanged(suggestion);
+        Q_EMIT m_widget->agent()->toolFinished(result(suggestion.toolName, suggestion.toolCallId, command));
+        auto *advice = suggestionCard(suggestion.toolCallId);
+        QVERIFY(advice);
+        auto *adviceBody = advice->findChild<QTextBrowser *>();
+        QVERIFY(adviceBody);
+        QCOMPARE(adviceBody->toPlainText(), u"Keep the existing layout."_s);
     }
 
     // A user turn is shown verbatim so long or structured prompts keep every
@@ -670,6 +696,38 @@ private Q_SLOTS:
         scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
         QTest::qWait(50);
         QCOMPARE(m_widget->agent()->transcriptMessages().size(), 600);
+    }
+
+    void liveTailStaysBoundedAfterVirtualizedRestore()
+    {
+        setup();
+        SessionStore::SessionData data;
+        for (int i = 0; i < 260; ++i) {
+            ChatMessage message;
+            message.role = i % 2 == 0 ? ChatMessage::Role::User : ChatMessage::Role::Assistant;
+            message.content = u"Earlier message %1"_s.arg(i);
+            data.messages.append(message);
+        }
+        m_widget->agent()->restoreSession(data);
+        m_widget->rebuildTranscript();
+        QCOMPARE(m_widget->findChildren<QWidget *>(u"transcriptVirtualRow"_s).size(), 260);
+
+        for (int i = 0; i < 170; ++i) {
+            const QString answer = u"New answer %1"_s.arg(i);
+            Q_EMIT m_widget->agent()->userMessage(u"New question %1"_s.arg(i));
+            Q_EMIT m_widget->agent()->assistantDelta(answer);
+            Q_EMIT m_widget->agent()->assistantFinished(answer);
+            if (i % 20 == 0) {
+                QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            }
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QWidget *transcript = m_widget->findChild<QWidget *>(u"transcript"_s);
+        QVERIFY(transcript);
+        const auto users = transcript->findChildren<QWidget *>(u"userCard"_s, Qt::FindDirectChildrenOnly);
+        const auto assistants = transcript->findChildren<QWidget *>(u"assistantCard"_s, Qt::FindDirectChildrenOnly);
+        QCOMPARE(users.size() + assistants.size(), 300);
+        QCOMPARE(m_widget->findChildren<QWidget *>(u"transcriptVirtualRow"_s).size(), 260);
     }
 
     void sparseLongHistoryFallsBackToTheEagerRenderer()
@@ -969,9 +1027,11 @@ private Q_SLOTS:
         QVERIFY2(suggestionBody->toPlainText().contains(u"std::string_view"_s),
                  qPrintable(suggestionBody->toPlainText()));
 
-        ToolCallWidget *question = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_call-question"));
+        QuestionWidget *question = questionCard(u"call-question"_s);
         QVERIFY2(question, "history restore dropped the question card");
-        QTextBrowser *questionBody = cardBody(question);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_call-question"_s));
+        QVERIFY(question->isAnswered());
+        QTextBrowser *questionBody = question->findChild<QTextBrowser *>();
         QVERIFY(questionBody);
         QVERIFY2(questionBody->toPlainText().contains(u"Rewrite the file, or patch it in place?"_s),
                  qPrintable(questionBody->toPlainText()));

@@ -215,6 +215,10 @@ public:
     // Read the model list from the live session. Starts the agent when it
     // is not running so the list can arrive with session/new.
     void fetchModels();
+    // Used by temporary discovery clients, which stop after modelsReceived
+    // or failed. Reads session options before authentication when supported,
+    // otherwise opens a session as usual.
+    void probeModels();
 
     // Switch the session model. Prefers session/set_config_option (Zed's
     // path) and falls back to session/set_model. Returns false when this
@@ -332,12 +336,13 @@ private:
     };
 
     void setState(State state, const QString &status);
-    void spawnProcess();
+    void spawnProcess(bool probeModels = false);
     // The handshake request carries the same launch budget as the startup
     // watchdog: a package runner such as npx may spend longer than 30 s fetching
     // the agent before it can answer, and a shorter per-request deadline used
     // to fail the handshake while the download was still in progress.
-    void sendInitialize(int timeoutMs);
+    void sendInitialize(int timeoutMs, bool probeModels);
+    void sendSessionOptions();
     void maybeAuthenticate(const QJsonArray &authMethods, bool force = false);
     void openSession();
     void sendSessionNew();

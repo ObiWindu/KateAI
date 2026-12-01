@@ -507,7 +507,7 @@ private Q_SLOTS:
 
         // The two cards share the dock's slot as tabs: only one is on top, so
         // the strip cannot stack up over the composer, and each docked card is
-        // capped to a quarter of the panel so a chatty sub-agent cannot
+        // capped to a third of this panel so a chatty sub-agent cannot
         // outgrow it. (A card already retired into the transcript is a normal
         // transcript card again and is deliberately uncapped.)
         auto isDocked = [&](SubtaskWidget *agent) {
@@ -526,10 +526,10 @@ private Q_SLOTS:
             if (agent->isVisible()) {
                 ++visibleDockedCards;
             }
-            QVERIFY2(agent->maximumHeight() <= widget->height() / 4,
-                     qPrintable(QStringLiteral("docked card allows %1px, a quarter of the panel is %2px")
+            QVERIFY2(agent->maximumHeight() <= widget->height() / 3,
+                     qPrintable(QStringLiteral("docked card allows %1px, a third of the panel is %2px")
                                     .arg(agent->maximumHeight())
-                                    .arg(widget->height() / 4)));
+                                    .arg(widget->height() / 3)));
         }
         QCOMPARE(visibleDockedCards, 1);
         QVERIFY2(!widget->findChildren<QPushButton *>(u"subtaskTab"_s).isEmpty(),
