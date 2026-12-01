@@ -731,10 +731,11 @@ QStringList acpAgentAvailableModels(const Settings &settings, const QString &age
 // construction and tool validation share these so a synonym cannot leave a
 // question or suggestion card blank.
 QString firstStringToolArgument(const QJsonObject &args, const QStringList &keys);
-QString questionTextFromToolArguments(const QJsonObject &args);
+QString questionTextFromToolArguments(const QJsonObject &args, bool allowFallback = true);
 QStringList questionOptionsFromToolArguments(const QJsonObject &args);
 bool questionAllowFreeformFromToolArguments(const QJsonObject &args, bool fallback = true);
-QString suggestionTextFromToolArguments(const QJsonObject &args);
+QString suggestionTextFromToolArguments(const QJsonObject &args, bool allowFallback = true);
+Suggestion suggestionFromToolArguments(const QJsonObject &args, bool *validLine = nullptr);
 
 QString permissionModeId(PermissionMode mode);QString permissionModeLabel(PermissionMode mode);
 PermissionMode permissionModeFromId(const QString &id);

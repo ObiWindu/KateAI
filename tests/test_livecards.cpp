@@ -24,6 +24,7 @@
 #include "todowidget.h"
 #include "questionwidget.h"
 #include "suggestionwidget.h"
+#include "test_python.h"
 #include "types.h"
 
 #include <QApplication>
@@ -32,6 +33,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPointer>
 #include <QPushButton>
 #include <QSignalSpy>
@@ -503,6 +505,61 @@ private Q_SLOTS:
         auto *adviceBody = advice->findChild<QTextBrowser *>();
         QVERIFY(adviceBody);
         QCOMPARE(adviceBody->toPlainText(), u"Keep the existing layout."_s);
+    }
+
+    void acpSuggestionAndBackgroundQuestionAreInteractive()
+    {
+        setup();
+        const QString mock = QFINDTESTDATA("mock_acp_agent.py");
+        QVERIFY(!mock.isEmpty());
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.apiFormat = ApiFormat::AcpNative;
+        settings.acpAgentId = u"custom"_s;
+        settings.acpCommand = python3Command();
+        settings.acpArgs = u"\"%1\" codex-background-question"_s.arg(mock);
+        settings.agentMode = u"code"_s;
+        settings.sandbox = SandboxProfile::Off;
+        settings.permissionMode = PermissionMode::AlwaysApprove;
+        settings.checkpointsEnabled = false;
+        m_widget->setSettings(settings);
+
+        AgentLoop *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        QSignalSpy anchor(m_widget, &ChatWidget::openFileAtLineRequested);
+        agent->start(u"Post a suggestion and ask a question."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+
+        auto *suggestion = m_widget->findChild<SuggestionWidget *>();
+        QVERIFY(suggestion);
+        auto *advice = suggestion->findChild<QTextBrowser *>();
+        QVERIFY(advice);
+        QCOMPARE(advice->toPlainText(), u"Use the existing helper."_s);
+        for (auto *button : suggestion->findChildren<QPushButton *>()) {
+            if (button->text() == u"Accept"_s) {
+                button->click();
+                break;
+            }
+        }
+        QCOMPARE(anchor.size(), 1);
+        QCOMPARE(anchor.first().at(0).toString(), m_workspace->path() + u"/src/main.cpp"_s);
+        QCOMPARE(anchor.first().at(1).toInt(), 7);
+
+        auto *question = m_widget->findChild<QuestionWidget *>();
+        QVERIFY(question);
+        auto *body = question->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QCOMPARE(body->toPlainText(), u"Which strategy should I use?"_s);
+        QVERIFY(question->isVisible());
+        auto *input = question->findChild<QLineEdit *>();
+        QVERIFY(input && input->isVisible());
+        input->setText(u"Use a staged rollout."_s);
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_COMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"accept:None of the above:Use a staged rollout."_s);
+        QVERIFY(question->isAnswered());
+        QCOMPARE(body->toPlainText(), u"Which strategy should I use?"_s);
     }
 
     // A user turn is shown verbatim so long or structured prompts keep every
@@ -998,22 +1055,22 @@ private Q_SLOTS:
         assistant.role = ChatMessage::Role::Assistant;
         assistant.content = u"Posting advice and asking a question."_s;
         assistant.toolCalls = QJsonArray{
-            functionCall(u"call-suggest"_s, u"suggest"_s,
-                         u"{\"suggestion\":\"Use std::string_view here\",\"path\":\"src/main.cpp\",\"line\":42}"_s),
+            functionCall(u"call-suggest"_s, u"suggest"_s, u"{}"_s),
             functionCall(u"call-question"_s, u"question"_s,
-                         u"{\"question\":\"Rewrite the file, or patch it in place?\",\"options\":[\"Rewrite\",\"Patch\"]}"_s)};
+                         uR"({"message":"Choose a response.","questions":[{"title":"Rewrite the file, or patch it in place?","options":["Rewrite","Patch"]}]})"_s)};
 
         ChatMessage suggestResult;
         suggestResult.role = ChatMessage::Role::Tool;
         suggestResult.name = u"suggest"_s;
         suggestResult.toolCallId = u"call-suggest"_s;
-        suggestResult.content = u"Suggestion posted for the user to accept or dismiss."_s;
+        suggestResult.content =
+            uR"({"message":"Review the advice.","suggestions":[{"description":"Use std::string_view here","path":"src/main.cpp","line":42}]})"_s;
 
         ChatMessage questionResult;
         questionResult.role = ChatMessage::Role::Tool;
         questionResult.name = u"question"_s;
         questionResult.toolCallId = u"call-question"_s;
-        questionResult.content = u"Rewrite"_s;
+        questionResult.content = u"TOOL: question\nSTATUS: success\nOBSERVATION:\nRewrite\nNEXT: Continue.\n"_s;
 
         data.messages = {assistant, suggestResult, questionResult};
         m_widget->agent()->restoreSession(data);
@@ -1035,6 +1092,11 @@ private Q_SLOTS:
         QVERIFY(questionBody);
         QVERIFY2(questionBody->toPlainText().contains(u"Rewrite the file, or patch it in place?"_s),
                  qPrintable(questionBody->toPlainText()));
+        QStringList labels;
+        for (const QLabel *label : question->findChildren<QLabel *>()) {
+            labels.append(label->text());
+        }
+        QVERIFY(labels.contains(u"answered: Rewrite"_s));
     }
 
     // Providers do not all use the canonical field names. A card that only

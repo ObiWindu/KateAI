@@ -428,13 +428,16 @@ static QStringList optionLabels(const QJsonValue &value)
 // so history restoration and the suggestion/question card parsers see it.
 static void normalizeQuestionMetadata(PermissionRequest &request, QJsonObject *args)
 {
-    request.questionText = questionTextFromToolArguments(*args);
+    const QString question = questionTextFromToolArguments(*args, /*allowFallback=*/false);
+    request.questionText = question.isEmpty() ? questionTextFromToolArguments(*args) : question;
     request.questionOptions = questionOptionsFromToolArguments(*args);
     request.allowFreeform = request.questionOptions.isEmpty()
         || questionAllowFreeformFromToolArguments(*args, true);
     if (!request.questionText.isEmpty()) {
         request.summary = request.questionText.left(200);
-        args->insert(u"question"_s, request.questionText);
+    }
+    if (!question.isEmpty()) {
+        args->insert(u"question"_s, question);
     }
     if (!request.questionOptions.isEmpty()) {
         args->insert(u"options"_s, QJsonArray::fromStringList(request.questionOptions));
@@ -444,34 +447,24 @@ static void normalizeQuestionMetadata(PermissionRequest &request, QJsonObject *a
 
 static void normalizeSuggestionMetadata(PermissionRequest &request, QJsonObject *args)
 {
-    const QString text = suggestionTextFromToolArguments(*args);
+    const Suggestion suggestion = suggestionFromToolArguments(*args);
+    const QString text = suggestionTextFromToolArguments(*args, /*allowFallback=*/false);
     if (!text.isEmpty()) {
         args->insert(u"suggestion"_s, text);
     }
 
-    QString path = firstStringField(*args, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s,
-                                            u"target"_s, u"TargetFile"_s, u"uri"_s});
-    if (path.startsWith(u"file://"_s)) {
-        path = QUrl(path).toLocalFile();
-    }
-    int line = jsonIntValue(args->value(u"line"_s), 0);
-    if (line <= 0) {
-        line = jsonIntValue(args->value(u"start_line"_s), 0);
-    }
-    if (line <= 0) {
-        line = jsonIntValue(args->value(u"startLine"_s), 0);
-    }
-
-    if (!path.isEmpty()) {
-        args->insert(u"path"_s, path);
+    if (!suggestion.path.isEmpty()) {
+        args->insert(u"path"_s, suggestion.path);
         if (request.path.isEmpty()) {
-            request.path = path;
+            request.path = suggestion.path;
         }
     }
-    if (line > 0) {
-        args->insert(u"line"_s, line);
+    if (suggestion.line > 0) {
+        args->insert(u"line"_s, suggestion.line);
     }
-    request.summary = text.left(200);
+    if (!suggestion.text.isEmpty()) {
+        request.summary = suggestion.text.left(200);
+    }
 }
 
 static QJsonObject envValueToObject(const QJsonValue &env)
@@ -1531,13 +1524,12 @@ void AcpClient::start()
     spawnProcess();
 }
 
-void AcpClient::cancelPendingPermission()
+void AcpClient::cancelPendingPermission(bool keepBackgroundQuestion)
 {
-    // A parked client method holds the question slot when an agent-initiated
-    // request arrives: refuse it, the way the earlier request is answered as
-    // cancelled below, so the agent does not block on the parked call.
     cancelParkedMethods();
-    cancelPendingQuestion();
+    if (!keepBackgroundQuestion || pendingBackgroundQuestionId().isEmpty()) {
+        cancelPendingQuestion();
+    }
     if (!hasPendingPermission()) {
         return;
     }
@@ -1549,6 +1541,11 @@ void AcpClient::cancelPendingPermission()
     m_permissionRpcId = QJsonValue();
     m_permissionOptions = QJsonArray();
     m_permissionRequest = {};
+}
+
+QString AcpClient::pendingBackgroundQuestionId() const
+{
+    return m_questionForm && m_questionForm->background ? m_questionRequest.toolCallId : QString();
 }
 
 void AcpClient::cancelPendingQuestion()
@@ -1575,7 +1572,7 @@ void AcpClient::cancelPendingQuestion()
     }
     const QString toolCallId = m_questionRequest.toolCallId;
     QJsonObject result;
-    if (m_questionIsElicitation) {
+    if (m_questionForm) {
         // ACP elicitation uses a three-action response, not the extension's
         // {cancelled, answer} shape.
         result.insert(u"action"_s, u"cancel"_s);
@@ -1588,9 +1585,7 @@ void AcpClient::cancelPendingQuestion()
     replyResult(m_questionRpcId, result);
     m_questionRpcId = QJsonValue();
     m_questionRequest = {};
-    m_questionIsElicitation = false;
-    m_questionElicitationProperty.clear();
-    m_questionElicitationValueMap.clear();
+    m_questionForm.reset();
     if (!toolCallId.isEmpty()) {
         Q_EMIT questionCancelled(toolCallId);
     }
@@ -1637,7 +1632,7 @@ void AcpClient::answerQuestion(const QString &answer)
         return;
     }
     QJsonObject result;
-    if (m_questionIsElicitation) {
+    if (m_questionForm) {
         if (answer.trimmed().isEmpty()) {
             result.insert(u"action"_s, u"cancel"_s);
         } else {
@@ -1646,9 +1641,17 @@ void AcpClient::answerQuestion(const QString &answer)
             // The editor card asks one textual question. Map the answer onto
             // the first schema property, which is what a single-field form
             // means in practice.
-            const QString property = m_questionElicitationProperty.isEmpty() ? u"answer"_s : m_questionElicitationProperty;
-            const QString mapped = m_questionElicitationValueMap.value(answer, answer);
-            content.insert(property, mapped);
+            const auto &form = *m_questionForm;
+            const QString property = form.property.isEmpty() ? u"answer"_s : form.property;
+            const auto choice = form.values.constFind(answer);
+            if (choice != form.values.constEnd()) {
+                content.insert(property, choice.value());
+            } else if (!form.noteChoice.isEmpty()) {
+                content.insert(property, form.noteChoice);
+                content.insert(form.noteProperty, answer);
+            } else {
+                content.insert(property, answer);
+            }
             result.insert(u"content"_s, content);
         }
     } else if (answer.trimmed().isEmpty()) {
@@ -1661,9 +1664,7 @@ void AcpClient::answerQuestion(const QString &answer)
     replyResult(m_questionRpcId, result);
     m_questionRpcId = QJsonValue();
     m_questionRequest = {};
-    m_questionIsElicitation = false;
-    m_questionElicitationProperty.clear();
-    m_questionElicitationValueMap.clear();
+    m_questionForm.reset();
     askNextParkedMethod();
 }
 
@@ -1806,9 +1807,7 @@ void AcpClient::stop()
     m_permissionQuestion = false;
     m_questionRpcId = QJsonValue();
     m_questionRequest = {};
-    m_questionIsElicitation = false;
-    m_questionElicitationProperty.clear();
-    m_questionElicitationValueMap.clear();
+    m_questionForm.reset();
     // The agent process is going away, so parked RPCs cannot be answered
     // meaningfully; drop them with the rest of the session state.
     m_parkedMethods.clear();
@@ -2102,8 +2101,7 @@ void AcpClient::spawnProcess(bool probeModels)
     m_permissionQuestion = false;
     m_questionRpcId = QJsonValue();
     m_questionRequest = {};
-    m_questionIsElicitation = false;
-    m_questionElicitationProperty.clear();
+    m_questionForm.reset();
     m_parkedMethods.clear();
     m_activeParked.reset();
     setState(State::Starting, u"Starting ACP agent…"_s);
@@ -3581,6 +3579,11 @@ void AcpClient::handleNotification(const QJsonObject &message)
 {
     const QString method = message.value(u"method"_s).toString();
     const QJsonObject params = message.value(u"params"_s).toObject();
+    if (method == u"$/cancel_request"_s && m_questionForm
+        && params.value(u"requestId"_s) == m_questionRpcId) {
+        cancelPendingQuestion();
+        return;
+    }
     if (m_replayingLoad) {
         // session/load replays history through session/update. Rendering it
         // again would duplicate the prior conversation in the live transcript.
@@ -4066,6 +4069,7 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
         request.details = QString();
     }
 
+    const QString inputDetails = request.details;
     // --- Content blocks (diffs, text) ---
     // Every diff the call carries, with the file it edits. The pairs are kept
     // together, so a diff is never attributed to another file.
@@ -4130,38 +4134,35 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     // content block still gets it.
     if (request.toolName == u"question"_s || request.toolName == u"suggest"_s) {
         QJsonObject semanticArgs = normalizedArgs;
-        for (const QString &field : {u"arguments"_s, u"input"_s}) {
-            const QJsonValue value = normalizedArgs.value(field);
-            const QJsonObject wrapped = value.isString()
-                ? QJsonDocument::fromJson(value.toString().toUtf8()).object() : value.toObject();
-            for (auto it = wrapped.constBegin(); it != wrapped.constEnd(); ++it) {
+        const QString input = inputDetails.trimmed();
+        if (semanticArgs.isEmpty() && !input.isEmpty()) {
+            const QJsonDocument doc = QJsonDocument::fromJson(input.toUtf8());
+            if (doc.isObject()) {
+                semanticArgs = doc.object();
+            } else if (!input.startsWith(u'{') && !input.startsWith(u'[')) {
+                semanticArgs.insert(u"content"_s, input);
+            }
+        }
+        // A completed call's content is its result. Only use text blocks as
+        // input while the call is being announced or updated.
+        if (!isTerminalToolStatus(toolCall.value(u"status"_s).toString()) && !contentText.isEmpty()) {
+            const QJsonObject contentArgs = normalizeRawInput(contentText);
+            if (contentArgs.isEmpty() && !semanticArgs.contains(u"content"_s)) {
+                semanticArgs.insert(u"content"_s, contentText);
+            }
+            for (auto it = contentArgs.constBegin(); it != contentArgs.constEnd(); ++it) {
                 if (!semanticArgs.contains(it.key())) {
                     semanticArgs.insert(it.key(), it.value());
                 }
             }
-        }
-        if (semanticArgs.isEmpty() && !request.details.trimmed().isEmpty()) {
-            const QJsonDocument doc = QJsonDocument::fromJson(request.details.toUtf8());
-            if (doc.isObject()) {
-                semanticArgs = doc.object();
-            } else if (!request.details.trimmed().startsWith(u'{') && !request.details.trimmed().startsWith(u'[')) {
-                // The agent sent the advice/question as plain text rather than
-                // JSON; keep it as the text field so the card is not blank.
-                semanticArgs.insert(u"text"_s, request.details);
-            }
-        }
-        if (!contentText.isEmpty() && !semanticArgs.contains(u"text"_s)) {
-            semanticArgs.insert(u"text"_s, contentText);
         }
         if (request.toolName == u"question"_s) {
             normalizeQuestionMetadata(request, &semanticArgs);
         } else {
             normalizeSuggestionMetadata(request, &semanticArgs);
         }
-        if (!semanticArgs.isEmpty()) {
-            normalizedArgs = semanticArgs;
-            request.details = jsonText(semanticArgs);
-        }
+        normalizedArgs = semanticArgs;
+        request.details = jsonText(semanticArgs);
     }
 
     // apply_patch-style calls carry one unified diff as plain text, often in a
@@ -4425,31 +4426,36 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
     if (isEmptyDetails(merged.details) && !isEmptyDetails(other.details)) {
         merged.details = other.details;
     }
-    if (merged.questionText.trimmed().isEmpty() && !other.questionText.trimmed().isEmpty()) {
-        merged.questionText = other.questionText;
-    }
-    if (merged.questionOptions.isEmpty() && !other.questionOptions.isEmpty()) {
-        merged.questionOptions = other.questionOptions;
-        merged.allowFreeform = other.allowFreeform;
-    }
     if (merged.toolName == other.toolName
         && (merged.toolName == u"question"_s || merged.toolName == u"suggest"_s)) {
         QJsonObject args = QJsonDocument::fromJson(merged.details.toUtf8()).object();
         const auto extra = QJsonDocument::fromJson(other.details.toUtf8()).object();
         for (auto it = extra.constBegin(); it != extra.constEnd(); ++it) {
-            if (!args.contains(it.key())) {
+            const QJsonValue previous = args.value(it.key());
+            if (previous.isUndefined() || previous.isNull()
+                || (previous.isString() && previous.toString().trimmed().isEmpty())
+                || (previous.isArray() && previous.toArray().isEmpty())) {
                 args.insert(it.key(), it.value());
             }
         }
         // The transcript uses the same semantic arguments as the live card.
         if (merged.toolName == u"question"_s) {
-            if (!merged.questionText.isEmpty()) {
-                args.insert(u"question"_s, merged.questionText);
-                merged.summary = merged.questionText.left(200);
+            normalizeQuestionMetadata(merged, &args);
+            if (merged.questionText.isEmpty()) {
+                merged.questionText = base.questionText.isEmpty() ? other.questionText : base.questionText;
+                if (!merged.questionText.isEmpty()) {
+                    merged.summary = merged.questionText.left(200);
+                    args.insert(u"question"_s, merged.questionText);
+                }
             }
-            if (!merged.questionOptions.isEmpty()) {
-                args.insert(u"options"_s, QJsonArray::fromStringList(merged.questionOptions));
-                args.insert(u"allow_freeform"_s, merged.allowFreeform);
+            if (merged.questionOptions.isEmpty()) {
+                const PermissionRequest &choices = base.questionOptions.isEmpty() ? other : base;
+                if (!choices.questionOptions.isEmpty()) {
+                    merged.questionOptions = choices.questionOptions;
+                    merged.allowFreeform = choices.allowFreeform;
+                    args.insert(u"options"_s, QJsonArray::fromStringList(choices.questionOptions));
+                    args.insert(u"allow_freeform"_s, choices.allowFreeform);
+                }
             }
         } else {
             normalizeSuggestionMetadata(merged, &args);
@@ -4496,31 +4502,34 @@ void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject 
     if (request.toolCallId.isEmpty()) {
         request.toolCallId = QUuid::createUuid().toString(QUuid::WithoutBraces);
     }
-    // Only one permission can be shown at a time. If the agent pipelines a
-    // second request while the first is still waiting, the first has to be
-    // answered (as cancelled) before it is overwritten -- otherwise its id is
-    // never replied to and the agent blocks on it forever.
-    cancelPendingPermission();
-    m_permissionRpcId = id;
-    m_permissionOptions = params.value(u"options"_s).toArray();
-    m_permissionRequest = request;
-
     // Some agents without a dedicated ask-user method tunnel their question
     // through session/request_permission: the options are answer labels, not
     // allow/reject decisions. Present those as a question card; selecting a
     // chip responds with its optionId.
+    const QJsonArray options = params.value(u"options"_s).toArray();
     bool looksLikePermission = false;
-    for (const QJsonValue &value : std::as_const(m_permissionOptions)) {
+    for (const QJsonValue &value : options) {
         const QString kind = value.toObject().value(u"kind"_s).toString();
         if (kind.startsWith(u"allow"_s) || kind.startsWith(u"reject"_s)) {
             looksLikePermission = true;
             break;
         }
     }
-    const QStringList answerChoices = optionLabels(m_permissionOptions);
-    if (request.toolName == u"question"_s && !looksLikePermission && !answerChoices.isEmpty()) {
+    const QStringList answerChoices = optionLabels(options);
+    const bool asksQuestion = request.toolName == u"question"_s && !looksLikePermission && !answerChoices.isEmpty();
+    // Reply to the previous permission before replacing it. A background
+    // question can stay open alongside a regular approval.
+    cancelPendingPermission(/*keepBackgroundQuestion=*/!asksQuestion);
+    m_permissionRpcId = id;
+    m_permissionOptions = options;
+    m_permissionRequest = request;
+    if (asksQuestion) {
         m_permissionQuestion = true;
-        if (request.questionText.isEmpty()) {
+        const auto args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+        const QString question = questionTextFromToolArguments(params, /*allowFallback=*/false);
+        if (!question.isEmpty() && questionTextFromToolArguments(args, /*allowFallback=*/false).isEmpty()) {
+            request.questionText = question;
+        } else if (request.questionText.isEmpty()) {
             request.questionText = questionTextFromToolArguments(params);
         }
         request.questionOptions = answerChoices;
@@ -4640,7 +4649,8 @@ void AcpClient::askNextParkedMethod()
     // One permission question at a time: a parked method is asked only when no
     // agent-initiated request, no pending question, and no other parked method
     // is being answered.
-    if (m_activeParked || hasPendingPermission() || hasPendingQuestion() || m_parkedMethods.isEmpty()) {
+    if (m_activeParked || hasPendingPermission() || m_parkedMethods.isEmpty()
+        || (hasPendingQuestion() && pendingBackgroundQuestionId().isEmpty())) {
         return;
     }
     m_activeParked = m_parkedMethods.takeFirst();
@@ -5550,35 +5560,17 @@ void AcpClient::handleWritePlanFile(const QJsonValue &id, const QJsonObject &par
 // no sandbox check and no permission prompt.
 void AcpClient::handleSuggest(const QJsonValue &id, const QJsonObject &params)
 {
-    const QString text = suggestionTextFromToolArguments(params);
-    if (text.isEmpty()) {
+    bool validLine = false;
+    Suggestion suggestion = suggestionFromToolArguments(params, &validLine);
+    if (suggestion.text.isEmpty()) {
         replyError(id, kInvalidParams, u"suggestion must not be empty: describe what you are suggesting."_s);
         return;
     }
-
-    Suggestion suggestion;
-    suggestion.text = text;
-    suggestion.path = firstStringToolArgument(
-        params, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"target"_s, u"uri"_s});
-    if (suggestion.path.startsWith(u"file://"_s)) {
-        suggestion.path = QUrl(suggestion.path).toLocalFile();
+    if (!validLine) {
+        replyError(id, kInvalidParams, u"line must be a 1-based line number, or leave it out."_s);
+        return;
     }
-    // Resolve a workspace-relative anchor, the same way the native path does,
-    // so Accept opens the right file.
-    if (!suggestion.path.isEmpty() && !QFileInfo(suggestion.path).isAbsolute() && !m_workspace.isEmpty()) {
-        suggestion.path = QDir(m_workspace).absoluteFilePath(suggestion.path);
-    }
-    const QJsonValue lineValue = params.contains(u"line"_s)
-        ? params.value(u"line"_s)
-        : (params.contains(u"start_line"_s) ? params.value(u"start_line"_s) : params.value(u"startLine"_s));
-    if (!lineValue.isUndefined() && !lineValue.isNull()) {
-        const int line = jsonIntValue(lineValue, -1);
-        if (line < 1) {
-            replyError(id, kInvalidParams, u"line must be a 1-based line number, or leave it out."_s);
-            return;
-        }
-        suggestion.line = line;
-    }
+    suggestion.path = resolvePath(suggestion.path, m_workspace);
 
     Q_EMIT suggestionPosted(suggestion);
     replyResult(id, QJsonObject());
@@ -6138,45 +6130,80 @@ void AcpClient::handleElicitationCreate(const QJsonValue &id, const QJsonObject 
         replyResult(id, result);
         return;
     }
-    const QString message = params.value(u"message"_s).toString().trimmed();
+    QString question = params.value(u"message"_s).toString().trimmed();
     QStringList options;
-    QString firstProperty;
-    QHash<QString, QString> valueMap;
     const QJsonObject schema = params.value(u"requestedSchema"_s).toObject();
     const QJsonObject properties = schema.value(u"properties"_s).toObject();
-    for (auto it = properties.begin(); it != properties.end(); ++it) {
-        if (firstProperty.isEmpty()) {
-            firstProperty = it.key();
+    const QJsonValue codex = params.value(u"_meta"_s).toObject().value(u"codex"_s);
+    ElicitationForm form;
+    form.background = codex.toObject().value(u"delivery"_s).toString() == u"async"_s;
+    // The card displays one field. Keep its title, choices, and response key
+    // together when the schema also contains an optional note or other fields.
+    for (const QJsonValue &value : schema.value(u"required"_s).toArray()) {
+        const QString key = value.toString();
+        if (properties.contains(key)) {
+            form.property = key;
+            break;
         }
-        const QJsonObject property = it.value().toObject();
-        for (const QJsonValue &v : property.value(u"enum"_s).toArray()) {
-            const QString option = v.toString();
-            if (!option.isEmpty()) {
-                options.append(option);
-            }
+    }
+    if (form.property.isEmpty() && !properties.isEmpty()) {
+        form.property = properties.constBegin().key();
+    }
+    const QJsonObject property = properties.value(form.property).toObject();
+    const QString title = property.value(u"title"_s).toString().trimmed();
+    if (!title.isEmpty()) {
+        if (codex.isObject() || question.isEmpty()) {
+            question = title;
+        } else if (!question.contains(title, Qt::CaseInsensitive)) {
+            question = title + u"\n\n"_s + question;
         }
-        // v2 also expresses single-select options as oneOf: [{const, title}].
-        for (const QJsonValue &v : property.value(u"oneOf"_s).toArray()) {
-            const QJsonObject option = v.toObject();
-            const QString rawConst = option.value(u"const"_s).toString();
-            const QString label = option.value(u"title"_s).toString(rawConst);
-            if (!label.isEmpty() && !options.contains(label)) {
-                options.append(label);
-                if (!rawConst.isEmpty()) {
-                    valueMap.insert(label, rawConst);
-                }
+    }
+    if (codex.isObject()) {
+        for (auto it = properties.constBegin(); it != properties.constEnd(); ++it) {
+            const QJsonObject field = it.value().toObject();
+            const auto meta = field.value(u"_meta"_s).toObject().value(u"codex"_s).toObject();
+            if (meta.value(u"role"_s).toString() == u"user_note"_s
+                && meta.value(u"questionId"_s).toString() == form.property) {
+                form.noteProperty = it.key();
+                break;
             }
         }
     }
-    askUser(id, message, options, true, true, firstProperty);
-    m_questionElicitationValueMap = std::move(valueMap);
+    for (const QJsonValue &value : property.value(u"enum"_s).toArray()) {
+        const QString label = value.toString();
+        if (!label.isEmpty() && !form.values.contains(label)) {
+            options.append(label);
+            form.values.insert(label, label);
+        }
+    }
+    // Titled single-select choices carry the response value and chip label separately.
+    for (const QJsonValue &value : property.value(u"oneOf"_s).toArray()) {
+        const QJsonObject option = value.toObject();
+        const QString choice = option.value(u"const"_s).toString();
+        const QString label = option.value(u"title"_s).toString(choice);
+        if (!form.noteProperty.isEmpty() && choice == u"None of the above"_s) {
+            // The card already has a text input for this choice.
+            form.noteChoice = choice;
+        } else if (!label.isEmpty() && !choice.isEmpty() && !form.values.contains(label)) {
+            options.append(label);
+            form.values.insert(label, choice);
+        }
+    }
+    const bool allowFreeform = options.isEmpty() || !form.noteChoice.isEmpty();
+    askUser(id, question, options, allowFreeform, std::move(form));
 }
 
 void AcpClient::askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
-                        bool elicitation, const QString &elicitationProperty)
+                        std::optional<ElicitationForm> form)
 {
     if (question.isEmpty()) {
         replyError(id, kInvalidParams, u"question must not be empty: state what you are asking the user."_s);
+        return;
+    }
+    if (form && form->background
+        && (hasPendingPermission() || m_activeParked
+            || (hasPendingQuestion() && pendingBackgroundQuestionId().isEmpty()))) {
+        replyResult(id, QJsonObject{{u"action"_s, u"cancel"_s}});
         return;
     }
     // A permission request and a question are both blocking UI cards. Only one
@@ -6189,8 +6216,7 @@ void AcpClient::askUser(const QJsonValue &id, const QString &question, const QSt
     // question as cancelled before parking this one, or the agent blocks on it.
     cancelPendingQuestion();
     m_questionRpcId = id;
-    m_questionIsElicitation = elicitation;
-    m_questionElicitationProperty = elicitationProperty;
+    m_questionForm = std::move(form);
     PermissionRequest request;
     request.toolName = u"question"_s;
     request.toolCallId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -6783,6 +6809,10 @@ void AcpClient::finishPrompt(const QString &stopReason, const QString &error)
     // A client method parked in this turn cannot be answered after it ended;
     // close it and its card instead of promoting it into the next turn.
     cancelParkedMethods();
+    if (pendingBackgroundQuestionId().isEmpty() || !error.isEmpty()
+        || stopReason == u"cancelled"_s || stopReason == u"refusal"_s) {
+        cancelPendingQuestion();
+    }
     cancelPendingHostRpcs();
     // The turn is over, so a pending cancellation grace window must not fire.
     if (m_cancelGraceTimer) {

@@ -120,6 +120,8 @@ public:
     {
         return (!m_questionRpcId.isUndefined() && !m_questionRpcId.isNull()) || m_permissionQuestion;
     }
+    // A session question can still be answered after the foreground turn ends.
+    QString pendingBackgroundQuestionId() const;
     // Answers the parked question with the user's text; an empty answer
     // replies as cancelled. No-op when no question is pending.
     void answerQuestion(const QString &answer);
@@ -368,7 +370,7 @@ private:
     // and clears the request state. An agent that asks twice must never leave the
     // first reply unsent, because an unanswered session/request_permission blocks
     // that agent until the whole session is gone.
-    void cancelPendingPermission();
+    void cancelPendingPermission(bool keepBackgroundQuestion = false);
     // Emits toolFinished for every tool still open and forgets them, so a card is
     // never left spinning because the turn it belonged to is gone.
     void finishLiveTools(const QString &message);
@@ -425,11 +427,16 @@ private:
     // Stores and announces a complete replacement command list, from a setup
     // response or an available_commands_update session notification.
     void setAvailableCommands(const QJsonArray &commands);
+    struct ElicitationForm {
+        QString property;
+        QHash<QString, QString> values;
+        QString noteProperty;
+        QString noteChoice;
+        bool background = false;
+    };
     // Shared body of the ask-user paths (Kate extension + v2 elicitation).
-    // `elicitationProperty` names the schema property the single-line answer
-    // fills when the request is an elicitation/create call.
     void askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
-                 bool elicitation = false, const QString &elicitationProperty = QString());
+                 std::optional<ElicitationForm> form = std::nullopt);
     // Answers a parked ask-user RPC as cancelled and clears the state.
     void cancelPendingQuestion();
     void handleRequestPermission(const QJsonValue &id, const QJsonObject &params);
@@ -611,14 +618,10 @@ private:
     // allow/reject decisions. It is answered with the selected option id.
     bool m_permissionQuestion = false;
 
-    // A parked ask-user RPC (Kate's _kateai/ask_user or v2 elicitation/create).
-    // The agent blocks on this request until the user answers, which is what
-    // makes asking work over ACP at all.
+    // A parked _kateai/ask_user or elicitation/create RPC.
     QJsonValue m_questionRpcId;
     PermissionRequest m_questionRequest;
-    bool m_questionIsElicitation = false;
-    QString m_questionElicitationProperty;
-    QHash<QString, QString> m_questionElicitationValueMap;
+    std::optional<ElicitationForm> m_questionForm;
 
     // The shared todo store (native todo_write and _kateai/todo_write).
     std::function<QJsonArray()> m_todosGetter;

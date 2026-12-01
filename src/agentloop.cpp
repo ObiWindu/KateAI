@@ -553,21 +553,22 @@ AgentLoop::AgentLoop(QObject *parent)
         // message history or the tool counters. Only the widget reacts.
         Q_EMIT suggestionPosted(suggestion);
     });
-    // The agent asked the user something through _kateai/ask_user (or an
-    // elicitation request). The RPC is parked in the client until
-    // answerQuestion() replies, so the turn is already blocked agent-side; the
-    // loop only shows the card. answerQuestion() checks the client for a
-    // parked RPC before falling back to the native question state.
+    // The client owns the RPC until answerQuestion() replies. A background
+    // elicitation leaves the foreground turn running.
     connect(&m_acp, &AcpClient::questionAsked, this, [this](const PermissionRequest &request) {
         // A parked client method takes precedence over an agent-side question
         // tool card; only one question can be answered at a time.
         if (!m_acpToolQuestionId.isEmpty()) {
-            Q_EMIT questionCancelled(m_acpToolQuestionId);
+            if (m_acpToolQuestionId != request.toolCallId) {
+                Q_EMIT questionCancelled(m_acpToolQuestionId);
+            }
             m_acpToolQuestionId.clear();
         }
         m_pendingAcpAnswer.clear();
         Q_EMIT questionAsked(request);
-        Q_EMIT statusChanged(i18n("Waiting for your answer…"));
+        if (m_acp.pendingBackgroundQuestionId() != request.toolCallId) {
+            Q_EMIT statusChanged(i18n("Waiting for your answer…"));
+        }
     });
     connect(&m_acp, &AcpClient::todosChanged, this, [this](const QJsonArray &todos) {
         m_currentPlan = todos;
@@ -6473,22 +6474,9 @@ void AgentLoop::handleToolSideEffects(const ToolCall &call, const ToolResult &re
             }
         }
     } else if (call.name == u"suggest"_s && m_subtaskDepth > 0) {
-        const QJsonObject args = effectiveArgs(call);
-        Suggestion s;
-        s.text = suggestionTextFromToolArguments(args).trimmed();
-        s.path = args.value(u"path"_s).toString().trimmed();
-        const QJsonValue lineVal = args.value(u"line"_s);
-        if (lineVal.isDouble()) {
-            s.line = lineVal.toInt();
-        } else if (lineVal.isString()) {
-            bool ok = false;
-            const int parsed = lineVal.toString().trimmed().toInt(&ok);
-            if (ok) {
-                s.line = parsed;
-            }
-        }
-        if (!s.text.isEmpty()) {
-            Q_EMIT suggestionPosted(s);
+        const Suggestion suggestion = suggestionFromToolArguments(effectiveArgs(call));
+        if (!suggestion.text.isEmpty()) {
+            Q_EMIT suggestionPosted(suggestion);
         }
     }
 }

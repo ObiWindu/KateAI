@@ -297,8 +297,13 @@ class Handler(BaseHTTPRequestHandler):
                 "question",
                 "call_q",
                 {
-                    "question": "Rewrite the file, or patch it in place?",
-                    "options": ["Rewrite", "Patch"],
+                    "message": "The user needs to choose an approach.",
+                    "questions": [
+                        {
+                            "title": "Rewrite the file, or patch it in place?",
+                            "options": [{"label": "Rewrite"}, {"label": "Patch"}],
+                        }
+                    ],
                 },
             )
         elif is_empty_question:
@@ -310,9 +315,14 @@ class Handler(BaseHTTPRequestHandler):
                 "suggest",
                 "call_s",
                 {
-                    "suggestion": "Use std::string_view here instead of a const reference.",
-                    "path": "src/main.cpp",
-                    "line": 42,
+                    "message": "A suggestion is ready for review.",
+                    "suggestions": [
+                        {
+                            "description": "Use std::string_view here instead of a const reference.",
+                            "filePath": "src/main.cpp",
+                            "line": "42",
+                        }
+                    ],
                 },
                 object_args=True,
             )
@@ -324,15 +334,24 @@ class Handler(BaseHTTPRequestHandler):
                 "suggest",
                 "call_s",
                 {
-                    "suggestion": "Use std::string_view here instead of a const reference.",
+                    "message": "A suggestion is ready for review.",
+                    "recommendation": "Use std::string_view here instead of a const reference.",
                     "path": "src/main.cpp",
                     "line": 42,
                 },
             )
         else:
             # The orchestrator's follow-up turn: summarise in prose.
-            emit(chunk_text("Both sub-agents reported back."))
-            emit(sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
+            if is_anthropic:
+                emit("event: content_block_delta\n" + sse({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "text_delta", "text": "Both sub-agents reported back."},
+                }))
+                emit("event: message_stop\n" + sse({"type": "message_stop"}))
+            else:
+                emit(chunk_text("Both sub-agents reported back."))
+                emit(sse({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}))
 
         emit("data: [DONE]\n\n")
 

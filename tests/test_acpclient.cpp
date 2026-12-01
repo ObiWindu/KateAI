@@ -2199,14 +2199,22 @@ private Q_SLOTS:
         client.stop();
     }
 
+    void elicitationUsesSpecResponseShape_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::newRow("standard-form") << u"elicitation"_s;
+        QTest::newRow("codex-async-form") << u"codex-elicitation"_s;
+    }
+
     void elicitationUsesSpecResponseShape()
     {
+        QFETCH(QString, scenario);
         QTemporaryDir workspace;
         QVERIFY(workspace.isValid());
 
         DiskDocumentBridge bridge;
         AcpClient client;
-        client.setSettings(mockSettings(u"elicitation"_s));
+        client.setSettings(mockSettings(scenario));
         client.setWorkspace(workspace.path());
         client.setDocumentBridge(&bridge);
 
@@ -2231,7 +2239,11 @@ private Q_SLOTS:
             return asked || !error.isEmpty();
         }), qPrintable(error.isEmpty() ? u"timed out waiting for the elicitation"_s : error));
         QVERIFY2(error.isEmpty(), qPrintable(error));
+        const bool codex = scenario == u"codex-elicitation"_s;
+        QCOMPARE(question.questionText, codex ? u"Which strategy should I use?"_s
+                                               : u"Which strategy should I use?\n\nPick one of the options."_s);
         QCOMPARE(question.questionOptions, QStringList({u"conservative"_s, u"balanced"_s}));
+        QCOMPARE(question.allowFreeform, codex);
 
         client.answerQuestion(u"balanced"_s);
         QVERIFY2(waitFor([&] {

@@ -147,11 +147,7 @@ def read_message():
     return None
 
 
-def call_client(method, params):
-    global NEXT_ID
-    request_id = NEXT_ID
-    NEXT_ID += 1
-    send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+def wait_for_client_reply(request_id):
     while True:
         message = read_message()
         if message is None:
@@ -159,6 +155,10 @@ def call_client(method, params):
         if message.get("id") == request_id:
             return message
         handle(message)
+
+
+def call_client(method, params):
+    return wait_for_client_reply(request_no_wait(method, params))
 
 
 def session_update(update):
@@ -617,11 +617,12 @@ def handle_prompt(request_id, params):
             "session/request_permission",
             {
                 "sessionId": SESSION_ID,
+                "question": "Which strategy should I use?",
                 "toolCall": {
                     "toolCallId": "call_question",
                     "title": "Ask a question",
                     "kind": "other",
-                    "rawInput": {"question": "Which strategy should I use?"},
+                    "rawInput": {"message": "An answer is required."},
                 },
                 "options": [
                     {"optionId": "opt-conservative", "name": "conservative"},
@@ -916,36 +917,85 @@ def handle_prompt(request_id, params):
         result(request_id, {"stopReason": "end_turn"})
         return
 
-    if SCENARIO == "elicitation":
+    if SCENARIO in ("elicitation", "codex-elicitation", "codex-background-question"):
         # ACP v2 elicitation: the response uses {action, content}, not Kate's
         # extension shape.
-        reply = call_client(
-            "elicitation/create",
-            {
-                "sessionId": SESSION_ID,
-                "message": "Which strategy should I use?",
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": {
-                        "strategy": {
-                            "type": "string",
-                            "enum": ["conservative", "balanced"],
-                        }
-                    },
-                    "required": ["strategy"],
+        codex = SCENARIO != "elicitation"
+        background = SCENARIO == "codex-background-question"
+        field = "question_0" if codex else "strategy"
+        question = "Which strategy should I use?"
+        labels = ["conservative", "balanced"]
+        property_schema = {"type": "string"}
+        schema = {"type": "object", "properties": {field: property_schema}}
+        request = {
+            "sessionId": SESSION_ID,
+            "mode": "form",
+            "message": question,
+            "requestedSchema": schema,
+        }
+        if codex:
+            request["message"] = "Codex keeps working while you answer. Your answer continues the conversation."
+            request["_meta"] = {"codex": {"delivery": "async"}}
+            property_schema["title"] = question
+            property_schema["oneOf"] = [{"const": label, "title": label} for label in labels]
+            property_schema["oneOf"].append({"const": "None of the above", "title": "None of the above"})
+            schema["properties"]["question_0_note"] = {
+                "type": "string",
+                "title": "Additional answer or note",
+                "_meta": {"codex": {"role": "user_note", "questionId": field}},
+            }
+        else:
+            request["message"] = "Pick one of the options."
+            property_schema["title"] = question
+            property_schema["enum"] = labels
+            schema["required"] = [field]
+            schema["properties"]["annotation"] = {"type": "string", "title": "Annotation"}
+        if background:
+            call_client(
+                "_kateai/suggest",
+                {
+                    "sessionId": SESSION_ID,
+                    "message": "A suggestion is ready for review.",
+                    "suggestions": [
+                        {"text": "Use the existing helper.", "file_path": "src/main.cpp", "start_line": "7"},
+                    ],
                 },
-            },
-        )
+            )
+            question_id = request_no_wait("elicitation/create", request)
+            approval = call_client(
+                "session/request_permission",
+                {
+                    "sessionId": SESSION_ID,
+                    "toolCall": {"toolCallId": "read-context", "title": "Read context", "kind": "read"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = ((approval or {}).get("result") or {}).get("outcome") or {}
+            if outcome.get("optionId") != "allow":
+                error(request_id, "Expected the approval to complete while the question is open")
+                return
+            result(request_id, {"stopReason": "end_turn"})
+            reply = wait_for_client_reply(question_id)
+        else:
+            reply = call_client("elicitation/create", request)
         response = ((reply or {}).get("result") or {})
         action = response.get("action", "")
-        strategy = (response.get("content") or {}).get("strategy", "")
+        content = response.get("content") or {}
+        strategy = content.get(field, "")
+        reply_text = "%s:%s" % (action, strategy)
+        if background:
+            reply_text += ":" + content.get("question_0_note", "")
         session_update(
             {
                 "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": "%s:%s" % (action, strategy)},
+                "content": {"type": "text", "text": reply_text},
             }
         )
-        result(request_id, {"stopReason": "end_turn"})
+        if not background:
+            result(request_id, {"stopReason": "end_turn"})
         return
 
     if SCENARIO == "todo":

@@ -276,6 +276,26 @@ private Q_SLOTS:
         QVERIFY(!tool.id.isEmpty());
     }
 
+    void geminiInteractionCallsKeepStructuredContent()
+    {
+        QHash<int, ToolCall> acc;
+        const CompletionChunk chunk = LlmClient::parseSseLine(
+            QByteArray(R"(data: {"candidates":[{"content":{"role":"model","parts":[
+                {"functionCall":{"name":"question","args":{
+                    "message":"Choose an answer.","questions":[{"title":"Which approach?","options":["Patch"]}]}}},
+                {"functionCall":{"name":"suggest","args":{
+                    "message":"Review the advice.","suggestions":[{"description":"Reuse the helper.","line":7}]}}}
+            ]},"finishReason":"STOP"}]})"), &acc);
+        QCOMPARE(chunk.completedTools.size(), 2);
+        const auto &question = chunk.completedTools.at(0);
+        const auto &suggestion = chunk.completedTools.at(1);
+        QCOMPARE(question.name, u"question"_s);
+        QCOMPARE(questionTextFromToolArguments(question.arguments), u"Which approach?"_s);
+        QCOMPARE(questionOptionsFromToolArguments(question.arguments), QStringList{u"Patch"_s});
+        QCOMPARE(suggestion.name, u"suggest"_s);
+        QCOMPARE(suggestionTextFromToolArguments(suggestion.arguments), u"Reuse the helper."_s);
+    }
+
     void parsesGeminiThoughtParts()
     {
         QHash<int, ToolCall> acc;

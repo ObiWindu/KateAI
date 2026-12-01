@@ -116,34 +116,33 @@ QString thinkingPillText(const QString &dots)
 // repeated in the handler that only sees the finished result.
 static KateAi::Suggestion suggestionFromRequest(const KateAi::PermissionRequest &request)
 {
-    KateAi::Suggestion suggestion;
-    const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-    if (!argsDoc.isNull() && argsDoc.isObject()) {
-        const QJsonObject args = argsDoc.object();
-        suggestion.text = KateAi::suggestionTextFromToolArguments(args);
-        suggestion.path = KateAi::firstStringToolArgument(
-            args, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"target"_s, u"uri"_s});
-        if (suggestion.path.startsWith(u"file://"_s)) {
-            suggestion.path = QUrl(suggestion.path).toLocalFile();
-        }
-        // The model often sends numbers as strings ("5"); toInt() silently
-        // yields 0 for those and drops the anchor.
-        const QJsonValue lineValue = args.contains(u"line"_s)
-            ? args.value(u"line"_s)
-            : (args.contains(u"start_line"_s) ? args.value(u"start_line"_s) : args.value(u"startLine"_s));
-        if (lineValue.isDouble()) {
-            suggestion.line = lineValue.toInt();
-        } else if (lineValue.isString()) {
-            suggestion.line = lineValue.toString().trimmed().toInt();
-        } else {
-            suggestion.line = 0;
-        }
-    }
-    // ToolRunner fills path separately; prefer arguments, fall back to it.
+    const auto args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+    KateAi::Suggestion suggestion = KateAi::suggestionFromToolArguments(args);
     if (suggestion.path.isEmpty() && !request.path.isEmpty()) {
         suggestion.path = request.path;
     }
     return suggestion;
+}
+
+static void fillSuggestionFromResult(KateAi::Suggestion &suggestion, const QString &result)
+{
+    if (!suggestion.text.isEmpty()) {
+        return;
+    }
+    auto args = QJsonDocument::fromJson(result.toUtf8()).object();
+    // A result's top-level text can be a posting acknowledgement.
+    args.remove(u"text"_s);
+    if (KateAi::suggestionTextFromToolArguments(args, /*allowFallback=*/false).isEmpty()) {
+        return;
+    }
+    const KateAi::Suggestion posted = KateAi::suggestionFromToolArguments(args);
+    suggestion.text = posted.text;
+    if (suggestion.path.isEmpty()) {
+        suggestion.path = posted.path;
+    }
+    if (suggestion.line == 0) {
+        suggestion.line = posted.line;
+    }
 }
 
 static QString suggestionPath(const QString &path, const QString &workspace)
@@ -1382,9 +1381,8 @@ ChatWidget::ChatWidget(QWidget *parent)
         // card rather than advise the user on something that never arrived.
         if (m_pendingSuggestions.contains(result.toolCallId)) {
             Suggestion suggestion = m_pendingSuggestions.take(result.toolCallId);
-            if (suggestion.text.isEmpty() && result.ok) {
-                const auto output = QJsonDocument::fromJson(result.output.toUtf8()).object();
-                suggestion.text = suggestionTextFromToolArguments(output);
+            if (result.ok) {
+                fillSuggestionFromResult(suggestion, result.output);
             }
             if (auto *card = m_suggestionWidgets.value(result.toolCallId)) {
                 if (result.ok) {
@@ -1804,10 +1802,9 @@ ChatWidget::ChatWidget(QWidget *parent)
                 card->setFinished(cancelled);
             }
         }
-        // A turn that ended with a question still on screen (abort, budget stop)
-        // must not leave it docked: nothing can answer it now. The exception is
-        // an agent-side ACP question, whose answer starts a fresh turn.
-        clearQuestionCards(m_agent.pendingAcpToolQuestionId());
+        // Keep the ACP questions that are still answerable beyond this turn.
+        const QString backgroundQuestion = m_agent.acpClient()->pendingBackgroundQuestionId();
+        clearQuestionCards(backgroundQuestion.isEmpty() ? m_agent.pendingAcpToolQuestionId() : backgroundQuestion);
         // A queued approval belonged to a turn that has ended; there is no
         // request left to route its answer to.
         m_queuedPermissionRequests.clear();
@@ -6513,8 +6510,10 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
         if (m_intentDockLayout->indexOf(card) < 0) {
             addIntentWidget(card);
         }
-        m_turnStatus->setActivity(i18n("Waiting for your answer"));
-        setWorkingIndicator(false);
+        if (m_agent.acpClient()->pendingBackgroundQuestionId() != request.toolCallId) {
+            m_turnStatus->setActivity(i18n("Waiting for your answer"));
+            setWorkingIndicator(false);
+        }
         scrollToBottom();
     }
 }
@@ -7998,6 +7997,14 @@ void ChatWidget::rebuildTranscript()
                 const QJsonDocument result = QJsonDocument::fromJson(spec.output.toUtf8());
                 if (result.isObject()) {
                     card->markAnswered(firstStringToolArgument(result.object(), {u"answer"_s}));
+                } else if (spec.output.startsWith(u"TOOL: "_s)) {
+                    // Native tool history wraps the user's answer in an observation.
+                    const QString marker = u"\nOBSERVATION:\n"_s;
+                    const qsizetype start = spec.output.indexOf(marker);
+                    const qsizetype end = spec.output.lastIndexOf(u"\nNEXT: "_s);
+                    if (start >= 0 && end >= start + marker.size()) {
+                        card->markAnswered(spec.output.mid(start + marker.size(), end - start - marker.size()).trimmed());
+                    }
                 } else if (!usesAcpNative(m_settings)) {
                     card->markAnswered(spec.output.trimmed());
                 }
@@ -8010,7 +8017,10 @@ void ChatWidget::rebuildTranscript()
         if (canonicalToolName == u"suggest"_s) {
             PermissionRequest request;
             request.details = argumentsJson;
-            const Suggestion suggestion = suggestionFromRequest(request);
+            Suggestion suggestion = suggestionFromRequest(request);
+            if (suggestion.text.isEmpty() && spec.hasResult) {
+                fillSuggestionFromResult(suggestion, spec.output);
+            }
             if (suggestion.text.isEmpty()) {
                 return;
             }

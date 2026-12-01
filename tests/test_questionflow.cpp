@@ -117,14 +117,30 @@ private Q_SLOTS:
         m_workspace.reset();
     }
 
+    void turnStopsUntilTheUserAnswers_data()
+    {
+        QTest::addColumn<bool>("anthropic");
+        QTest::newRow("openai-compatible") << false;
+        QTest::newRow("anthropic-compatible") << true;
+    }
+
     void turnStopsUntilTheUserAnswers()
     {
+        QFETCH(bool, anthropic);
         AgentLoop agent;
         Settings settings;
-        settings.provider = Provider::OpenAICompatible;
-        settings.openaiCompatibleUrl = QStringLiteral("http://127.0.0.1:%1/v1").arg(m_port);
-        settings.openaiCompatibleApiKey = u"test"_s;
-        settings.openaiCompatibleModel = u"mock"_s;
+        const QString base = u"http://127.0.0.1:%1"_s.arg(m_port);
+        if (anthropic) {
+            settings.provider = Provider::ClaudeCompatible;
+            settings.claudeCompatibleUrl = base;
+            settings.claudeCompatibleApiKey = u"test"_s;
+            settings.claudeCompatibleModel = u"mock"_s;
+        } else {
+            settings.provider = Provider::OpenAICompatible;
+            settings.openaiCompatibleUrl = base + u"/v1"_s;
+            settings.openaiCompatibleApiKey = u"test"_s;
+            settings.openaiCompatibleModel = u"mock"_s;
+        }
         settings.agentMode = u"code"_s;
         settings.maxToolCalls = 20;
         settings.maxModelRequests = 10;
