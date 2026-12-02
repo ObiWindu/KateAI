@@ -343,6 +343,9 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
     root->addWidget(m_submit, 0, Qt::AlignRight);
 
     connect(m_submit, &QPushButton::clicked, this, [this] {
+        if (m_answered) {
+            return;
+        }
         const QString answer = m_freeform->text().trimmed();
         if (!m_answerable || answer.isEmpty()) {
             return;
@@ -379,6 +382,9 @@ void QuestionWidget::setQuestion(const QString &questionText, const QStringList 
                 Q_EMIT answered(m_questionCallId, option);
             });
             optionsLayout->addWidget(chip);
+            // When setQuestion() refreshes a card whose options row is already
+            // visible, new child widgets start hidden unless shown explicitly.
+            chip->show();
         }
     }
     m_optionsRow->setVisible(answerable && !options.isEmpty());

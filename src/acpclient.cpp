@@ -308,7 +308,11 @@ static QString kateClientMethod(const QString &method)
         {u"lspCodeActions"_s, u"lsp_code_actions"_s},
         {u"askUser"_s, u"ask_user"_s},
         {u"askUserQuestion"_s, u"ask_user"_s},
+        {u"AskUserQuestion"_s, u"ask_user"_s},
+        {u"ask_user_question"_s, u"ask_user"_s},
+        {u"askQuestion"_s, u"ask_user"_s},
         {u"ask_question"_s, u"ask_user"_s},
+        {u"session/ask_user"_s, u"ask_user"_s},
         {u"question"_s, u"ask_user"_s},
         {u"suggestion"_s, u"suggest"_s},
         {u"postSuggestion"_s, u"suggest"_s},
@@ -428,6 +432,156 @@ static QStringList optionLabels(const QJsonValue &value)
         add(value);
     }
     return labels;
+}
+
+static bool isStandardPermissionLabel(const QString &rawLabel)
+{
+    const QString label = rawLabel.trimmed().toLower();
+    if (label.isEmpty()) {
+        return true;
+    }
+    static const QSet<QString> kPermissionLabels = {
+        u"allow"_s,
+        u"allow once"_s,
+        u"allow always"_s,
+        u"always allow"_s,
+        u"allow for session"_s,
+        u"allow this session"_s,
+        u"allow all"_s,
+        u"approve"_s,
+        u"approve once"_s,
+        u"approve always"_s,
+        u"always approve"_s,
+        u"yes, allow"_s,
+        u"yes, always"_s,
+        u"permit"_s,
+        u"reject"_s,
+        u"reject once"_s,
+        u"reject always"_s,
+        u"always reject"_s,
+        u"never allow"_s,
+        u"deny"_s,
+        u"deny once"_s,
+        u"deny always"_s,
+        u"always deny"_s,
+        u"decline"_s,
+        u"refuse"_s,
+        u"don't allow"_s,
+        u"do not allow"_s,
+        u"cancel"_s,
+        u"abort"_s,
+        u"dismiss"_s,
+    };
+    return kPermissionLabels.contains(label);
+}
+
+// Decides whether a session/request_permission option list carries user answer
+// choices rather than a standard allow/reject tool approval. Official ACP
+// schemas restrict PermissionOption.kind to allow_*/reject_*, so agents that
+// tunnel AskUserQuestion through session/request_permission tag every answer
+// choice with allow_once (and optional Cancel with reject_once). Checking only
+// the kind field misclassified those tunneled questions as permissions.
+static bool permissionOptionsAreAnswerChoices(const QJsonArray &options, const PermissionRequest &request,
+                                              bool isQuestionCall)
+{
+    if (options.isEmpty()) {
+        return false;
+    }
+    bool anyPermissionKind = false;
+    bool allStandardPermission = true;
+    bool anyMatchesQuestionOption = false;
+    QSet<QString> knownOptions;
+    for (const QString &opt : request.questionOptions) {
+        const QString lowered = opt.trimmed().toLower();
+        if (!lowered.isEmpty()) {
+            knownOptions.insert(lowered);
+        }
+    }
+
+    for (const QJsonValue &value : options) {
+        const QJsonObject option = value.toObject();
+        const QString kind = option.value(u"kind"_s).toString().trimmed().toLower();
+        const bool permKind = kind.startsWith(u"allow"_s) || kind.startsWith(u"reject"_s);
+        if (permKind) {
+            anyPermissionKind = true;
+        } else {
+            allStandardPermission = false;
+        }
+        const QString label = firstStringField(option, {u"label"_s, u"title"_s, u"name"_s, u"text"_s, u"value"_s});
+        const QString fallbackLabel = label.isEmpty() ? firstStringField(option, {u"description"_s}) : label;
+        if (!fallbackLabel.isEmpty() && knownOptions.contains(fallbackLabel.trimmed().toLower())) {
+            anyMatchesQuestionOption = true;
+        }
+        if (!isStandardPermissionLabel(fallbackLabel)) {
+            allStandardPermission = false;
+        }
+    }
+
+    if (isQuestionCall) {
+        return !allStandardPermission || anyMatchesQuestionOption;
+    }
+    // Generic tool_call ("other" / "tool") that omitted the word "question"
+    // from its title/name, yet offers options without any allow/reject kind:
+    // pickPermissionOption() could never pick an allow/reject option anyway.
+    const bool genericTool = request.toolName == u"other"_s || request.toolName == u"tool"_s;
+    return genericTool && !anyPermissionKind;
+}
+
+static QString matchPermissionOptionId(const QJsonArray &options, const QString &answer)
+{
+    const QString text = answer.trimmed();
+    if (text.isEmpty()) {
+        return QString();
+    }
+    const auto optionIdOf = [](const QJsonObject &option) -> QString {
+        QString id = option.value(u"optionId"_s).toString().trimmed();
+        if (id.isEmpty()) {
+            id = option.value(u"id"_s).toString().trimmed();
+        }
+        return id;
+    };
+    const auto candidateLabels = [](const QJsonObject &option, const QString &optionId) -> QStringList {
+        QStringList out;
+        if (!optionId.isEmpty()) {
+            out.append(optionId);
+        }
+        for (const QString &key : {u"label"_s, u"title"_s, u"name"_s, u"text"_s, u"value"_s, u"description"_s}) {
+            const QString val = option.value(key).toString().trimmed();
+            if (!val.isEmpty() && !out.contains(val)) {
+                out.append(val);
+            }
+        }
+        return out;
+    };
+
+    // Pass 1: exact trimmed match against optionId or any label field that
+    // optionLabels() may have rendered on the chip.
+    for (const QJsonValue &value : options) {
+        const QJsonObject option = value.toObject();
+        const QString optionId = optionIdOf(option);
+        if (optionId.isEmpty()) {
+            continue;
+        }
+        if (candidateLabels(option, optionId).contains(text)) {
+            return optionId;
+        }
+    }
+    // Pass 2: case-insensitive trimmed match.
+    const QString lowered = text.toLower();
+    for (const QJsonValue &value : options) {
+        const QJsonObject option = value.toObject();
+        const QString optionId = optionIdOf(option);
+        if (optionId.isEmpty()) {
+            continue;
+        }
+        const QStringList labels = candidateLabels(option, optionId);
+        for (const QString &candidate : labels) {
+            if (candidate.toLower() == lowered) {
+                return optionId;
+            }
+        }
+    }
+    return QString();
 }
 
 // Normalizes the many question-tool shapes agents use into the fields the
@@ -1617,22 +1771,10 @@ void AcpClient::cancelPendingQuestion(bool triggerParked)
 void AcpClient::answerQuestion(const QString &answer)
 {
     if (m_permissionQuestion) {
-        // A permission request used as an ask-user channel: the chosen label
-        // selects its optionId, which is the only answer ACP can carry back.
-        QString chosen;
-        for (const QJsonValue &value : std::as_const(m_permissionOptions)) {
-            const QJsonObject option = value.toObject();
-            const QString optionId = option.value(u"optionId"_s).toString();
-            if (optionId.isEmpty()) {
-                continue;
-            }
-            const QString label = firstStringField(option, {u"name"_s, u"label"_s, u"title"_s});
-            const QString text = answer.trimmed();
-            if (!text.isEmpty() && (text == optionId || text == label)) {
-                chosen = optionId;
-                break;
-            }
-        }
+        // A permission request used as an ask-user channel: match the user's
+        // chosen label (or optionId) against all option fields optionLabels()
+        // may have rendered so the selected optionId always goes back cleanly.
+        const QString chosen = matchPermissionOptionId(m_permissionOptions, answer);
         QJsonObject outcome;
         if (chosen.isEmpty()) {
             outcome.insert(u"outcome"_s, u"cancelled"_s);
@@ -4226,6 +4368,24 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             && updatedTitle != merged.summary) {
             merged.summary = updatedTitle;
         }
+        // A parked session/request_permission question can only be answered
+        // with one of its advertised optionIds. Never let a later
+        // tool_call_update clobber those choices or re-enable freeform input.
+        if (m_permissionQuestion && toolCallId == m_permissionRequest.toolCallId) {
+            merged.questionOptions = m_permissionRequest.questionOptions;
+            merged.allowFreeform = false;
+            QJsonObject detailsObj;
+            const QJsonDocument detailsDoc = QJsonDocument::fromJson(merged.details.toUtf8());
+            if (detailsDoc.isObject()) {
+                detailsObj = detailsDoc.object();
+            }
+            if (!merged.questionText.trimmed().isEmpty()) {
+                detailsObj.insert(u"question"_s, merged.questionText);
+            }
+            detailsObj.insert(u"options"_s, QJsonArray::fromStringList(merged.questionOptions));
+            detailsObj.insert(u"allow_freeform"_s, false);
+            merged.details = QString::fromUtf8(QJsonDocument(detailsObj).toJson(QJsonDocument::Compact));
+        }
         if (merged.describeDiff != existing.describeDiff || merged.resolvedPath != existing.resolvedPath
             || merged.mutatesFiles != existing.mutatesFiles || merged.additionalDiffs != existing.additionalDiffs
             || merged.details != existing.details || merged.summary != existing.summary
@@ -4570,6 +4730,14 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     // the history, and the transcript rebuild all see the same canonical
     // `question`/`options`/`suggestion`/`path`/`line` fields. This runs after
     // content blocks so a title-only tool_call whose real text lives in a
+    // Generic tool_call entries ("other"/"tool") that omit "question" from
+    // their name/title still carry question/questions keys in rawInput.
+    if ((request.toolName == u"other"_s || request.toolName == u"tool"_s)
+        && (normalizedArgs.contains(u"question"_s) || normalizedArgs.contains(u"questions"_s))) {
+        request.toolName = u"question"_s;
+        request.risk = ToolRisk::Read;
+    }
+
     // content block still gets it.
     if (request.toolName == u"question"_s || request.toolName == u"suggest"_s) {
         QJsonObject semanticArgs = normalizedArgs;
@@ -4849,6 +5017,10 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
         merged.originalToolName = other.originalToolName;
         merged.toolName = other.toolName;
         merged.risk = other.risk;
+    } else if ((merged.toolName == u"other"_s || merged.toolName == u"tool"_s)
+               && (other.toolName == u"question"_s || other.toolName == u"suggest"_s)) {
+        merged.toolName = other.toolName;
+        merged.risk = ToolRisk::Read;
     }
     if ((base.toolName == u"tool"_s || base.toolName == u"other"_s) && other.toolName == subtaskToolName()) {
         merged.toolName = other.toolName;
@@ -4969,16 +5141,11 @@ void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject 
     // allow/reject decisions. Present those as a question card; selecting a
     // chip responds with its optionId.
     const QJsonArray options = params.value(u"options"_s).toArray();
-    bool looksLikePermission = false;
-    for (const QJsonValue &value : options) {
-        const QString kind = value.toObject().value(u"kind"_s).toString();
-        if (kind.startsWith(u"allow"_s) || kind.startsWith(u"reject"_s)) {
-            looksLikePermission = true;
-            break;
-        }
-    }
     const QStringList answerChoices = optionLabels(options);
-    const bool asksQuestion = request.toolName == u"question"_s && !looksLikePermission && !answerChoices.isEmpty();
+    const bool isQuestionCall = request.toolName == u"question"_s
+        || !request.questionText.trimmed().isEmpty() || !request.questionOptions.isEmpty();
+    const bool asksQuestion = !answerChoices.isEmpty()
+        && permissionOptionsAreAnswerChoices(options, request, isQuestionCall);
     // Reply to the previous permission before replacing it. A background
     // question can stay open alongside a regular approval.
     cancelPendingPermission(/*keepBackgroundQuestion=*/!asksQuestion);
@@ -4988,6 +5155,7 @@ void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject 
     m_permissionRequest = request;
     if (asksQuestion) {
         m_permissionQuestion = true;
+        request.toolName = u"question"_s;
         const auto args = QJsonDocument::fromJson(request.details.toUtf8()).object();
         const QString question = questionTextFromToolArguments(params, /*allowFallback=*/false);
         if (!question.isEmpty() && questionTextFromToolArguments(args, /*allowFallback=*/false).isEmpty()) {
@@ -5000,6 +5168,9 @@ void AcpClient::handleRequestPermission(const QJsonValue &id, const QJsonObject 
         request.risk = ToolRisk::Read;
         request.summary = request.questionText.left(200);
         m_permissionRequest = request;
+        if (m_liveTools.contains(request.toolCallId)) {
+            m_liveTools.insert(request.toolCallId, request);
+        }
         Q_EMIT questionAsked(request);
         return;
     }

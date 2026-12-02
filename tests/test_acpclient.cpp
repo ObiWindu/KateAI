@@ -2526,6 +2526,92 @@ private Q_SLOTS:
         client.stop();
     }
 
+    void permissionQuestionWithAcpKindsAndLabelAnswersUnblocksAgentLoop()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+
+        AgentLoop loop;
+        Settings settings = mockSettings(u"permission-question-schema"_s);
+        settings.checkpointsEnabled = false;
+        loop.setSettings(settings);
+        loop.setWorkspace(workspace.path());
+        DiskDocumentBridge bridge;
+        loop.setDocumentBridge(&bridge);
+
+        PermissionRequest lastQuestion;
+        bool sawRpcQuestion = false;
+        bool sawPermissionDuringQuestion = false;
+        QString finalText;
+        QString error;
+        connect(&loop, &AgentLoop::permissionNeeded, this, [&](const PermissionRequest &) {
+            sawPermissionDuringQuestion = true;
+        });
+        connect(&loop, &AgentLoop::questionAsked, this, [&](const PermissionRequest &request) {
+            lastQuestion = request;
+            if (request.questionOptions.contains(u"PostgreSQL (Recommended)"_s)) {
+                sawRpcQuestion = true;
+                QVERIFY(loop.acpClient()->hasPendingQuestion());
+                QVERIFY(!loop.acpClient()->hasPendingPermission());
+                QVERIFY(!request.allowFreeform);
+                // Answer with the rendered label (which differs from name "pg")
+                // to verify AcpClient matches label and unblocks the ACP RPC.
+                loop.answerQuestion(u"PostgreSQL (Recommended)"_s);
+            }
+        });
+        connect(&loop, &AgentLoop::assistantFinished, this, [&](const QString &text) {
+            finalText += text;
+        });
+        connect(&loop, &AgentLoop::failed, this, [&](const QString &message) {
+            error = message;
+        });
+
+        loop.start(u"go"_s);
+        QVERIFY2(waitFor([&] {
+            return finalText.contains(u"choice:opt-pg"_s) || !error.isEmpty();
+        }), qPrintable(error.isEmpty() ? u"timed out waiting for ACP permission-question answer"_s : error));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(sawRpcQuestion);
+        QVERIFY(!sawPermissionDuringQuestion);
+        QCOMPARE(lastQuestion.questionText, u"Which database should I configure?"_s);
+        QCOMPARE(finalText, u"choice:opt-pg"_s);
+    }
+
+    void elicitationOneOfSynchronousAnswerMapsConstValue()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-oneof"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+
+        QString finishedText;
+        QString error;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) {
+            QCOMPARE(request.questionOptions, QStringList({u"Strict mode"_s, u"Relaxed mode"_s}));
+            // Answer synchronously inside questionAsked to verify valueMap is
+            // already populated before the signal fires.
+            client.answerQuestion(u"Strict mode"_s);
+        });
+        connect(&client, &AcpClient::promptFinished, this,
+                [&](const QString &, const QString &full, const QJsonArray &) {
+            finishedText = full;
+        });
+        connect(&client, &AcpClient::failed, this, [&](const QString &message) {
+            error = message;
+        });
+
+        client.prompt(u"go"_s);
+        QVERIFY2(waitFor([&] {
+            return !finishedText.isEmpty() || !error.isEmpty();
+        }), qPrintable(error.isEmpty() ? u"timed out waiting for oneOf elicitation reply"_s : error));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(finishedText, u"accept:strict"_s);
+        client.stop();
+    }
+
     void agentLoopAnswerToAcpToolQuestionBecomesNextPrompt()
     {
         QTemporaryDir workspace;

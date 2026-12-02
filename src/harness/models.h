@@ -111,17 +111,28 @@ public:
     // cache semantics when the family is shared across gateways.
     static ModelProfile resolve(Provider provider, const QString &model);
 
+    // True when a model-list entry carries provider-supplied capabilities,
+    // context/output limits, or pricing rather than just an id.
+    static bool hasCatalogMetadata(const QJsonObject &entry);
+
     // Replaces the dynamically learned entries for one provider with the
-    // metadata from a model-list response. Models.dev-style fields (limit,
-    // cost, capabilities, family, display name) override the bundled family
-    // defaults; absent fields keep them. This is what lets OpenCode's new
-    // subscription models report the right window, cache prices and thinking
-    // levels without shipping a hard-coded catalogue.
+    // metadata from a model-list response. Supports OpenCode/models.dev,
+    // OpenRouter/Kilo, Anthropic, Gemini native, xAI, vLLM, LM Studio, and
+    // Ollama schemas; absent fields keep the bundled family defaults.
     static void registerModels(Provider provider, const QJsonArray &models);
+    // Inserts or updates one dynamically fetched model entry (for example from
+    // Ollama /api/show or xAI /language-models) without clearing sibling models.
+    static bool mergeModel(Provider provider, const QJsonObject &entry);
     static void clearRegisteredModels(Provider provider);
-    // The levels a model advertises. Falls back to the generic set when the
-    // model supports reasoning but no explicit list was published.
+    static bool hasRegisteredModels(Provider provider);
+    // The levels a model accepts. Prefers explicit catalogue levels when
+    // published, otherwise returns accurate family-specific levels.
     static QStringList reasoningEfforts(Provider provider, const QString &model);
+    // Maps or validates a configured reasoning effort for a provider/model.
+    // Returns an empty string when the model does not accept configurable
+    // reasoning effort or when an explicit catalogue excludes the level.
+    static QString resolveReasoningEffort(Provider provider, const QString &model,
+                                          const QString &requested);
 
     // Convenience for callers that only need the window.
     static int contextWindow(Provider provider, const QString &model);

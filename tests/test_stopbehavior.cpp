@@ -518,6 +518,8 @@ private Q_SLOTS:
             }
             return false;
         };
+        const int dockedHeightCap = qMin(qMax(120, widget->height() / 2),
+                                         qMax(220, widget->height() / 3));
         int visibleDockedCards = 0;
         for (SubtaskWidget *agent : std::as_const(agents)) {
             if (!isDocked(agent)) {

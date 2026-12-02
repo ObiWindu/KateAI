@@ -254,7 +254,9 @@ private Q_SLOTS:
         dock.addCard(card);
         dock.resize(520, 260);
         dock.show();
-        QApplication::processEvents();
+        // Both replays go through the card's coalescing timers (80 ms), so
+        // give them a chance to render before inspecting the documents.
+        QTest::qWait(150);
 
         auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
         QVERIFY(body != nullptr);

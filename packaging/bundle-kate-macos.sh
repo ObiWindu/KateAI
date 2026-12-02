@@ -2,11 +2,13 @@
 # Bundle the latest Kate (built via Craft) with this plugin on macOS.
 #
 # Result in packaging/dist/:
-#   kate-<ver>-macos-<arch>.dmg      # latest Kate installer built by Craft
-#   kateai-<ver>-macos-<arch>.zip    # this plugin (Craft/Clang ABI)
+#   kate-<ver>-macos-<arch>.dmg        # Kate.app with this plugin preinstalled
+#   kate-bundle-<ver>-macos-<arch>.zip # same Kate.app, zipped
+#   kateai-<ver>-macos-<arch>.zip      # this plugin only (Craft/Clang ABI)
 #
-# Install: open the .dmg to install Kate, then run ./install.sh (it copies
-# kateai.so into Kate.app and sets up the LaunchAgent).
+# Install: open the .dmg, drag Kate.app to Applications, then enable Kate AI
+# in Kate's plugin settings. ./install.sh is only needed for the plugin-only
+# zip or a Kate installed some other way.
 #
 # Usage: packaging/bundle-kate-macos.sh [--out-dir packaging/dist] [--skip-kate]
 set -euo pipefail
@@ -84,82 +86,143 @@ else
     /usr/bin/env bash "${ROOT}/packaging/ci/macos-build.sh" --build-type Release --artifacts-dir "${ROOT}/artifacts-macos-tmp"
 fi
 
-# Locate Craft's Kate.app. Craft installs macOS applications under
-# CraftRoot/Applications (often Applications/KDE/kate.app), but the exact
-# layout has changed between Craft releases, so check the usual locations and
-# then fall back to a bounded search.
-APP=""
-for candidate in \
-    "${CRAFT_ROOT}/Applications/KDE/kate.app" \
-    "${CRAFT_ROOT}/Applications/Kate.app" \
-    "${CRAFT_ROOT}/Applications/kate.app" \
-    "${CRAFT_ROOT}/bin/kate.app"; do
-    if [[ -d "${candidate}" ]]; then
-        APP="${candidate}"
-        break
-    fi
-done
-if [[ -z "${APP}" && -d "${CRAFT_ROOT}/Applications" ]]; then
-    APP="$(find "${CRAFT_ROOT}/Applications" -type d -iname 'kate.app' -print 2>/dev/null | head -1 || true)"
-fi
-if [[ -n "${APP}" ]]; then
-    # Mirror the installer's discovery: use the ktexteditor directory that
-    # actually exists in the bundle, and create the conventional location only
-    # when the app has none yet.
-    PLUGIN_DIRS=()
+BUILT_PLUGIN="${ROOT}/artifacts-macos-tmp/kateai.so"
+
+# Copy the plugin into every ktexteditor directory the app bundle already has,
+# creating the conventional one when Craft's layout does not provide any.
+install_plugin_into_app() {
+    local app="$1"
+    local copied=0 dir
+    local -a plugin_dirs=()
+    [[ -n "${app}" && -d "${app}" ]] || return 1
     while IFS= read -r dir; do
-        [[ -n "${dir}" ]] && PLUGIN_DIRS+=("${dir}")
-    done < <(find "${APP}/Contents" -type d -name ktexteditor -print 2>/dev/null || true)
-    if [[ ${#PLUGIN_DIRS[@]} -eq 0 ]]; then
-        PLUGIN_DIRS=("${APP}/Contents/PlugIns/kf6/ktexteditor")
+        [[ -n "${dir}" ]] && plugin_dirs+=("${dir}")
+    done < <(find "${app}/Contents" -type d -name ktexteditor -print 2>/dev/null || true)
+    if [[ ${#plugin_dirs[@]} -eq 0 ]]; then
+        plugin_dirs=("${app}/Contents/PlugIns/kf6/ktexteditor")
     fi
-    COPIED=0
-    for plugin_dir in "${PLUGIN_DIRS[@]}"; do
-        mkdir -p "${plugin_dir}"
-        if install -m 755 "${ROOT}/artifacts-macos-tmp/kateai.so" "${plugin_dir}/kateai.so"; then
-            COPIED=1
+    for dir in "${plugin_dirs[@]}"; do
+        mkdir -p "${dir}"
+        if install -m 755 "${BUILT_PLUGIN}" "${dir}/kateai.so"; then
+            # Apple Silicon requires every loadable binary to be signed. Craft
+            # re-signs the bundle during packaging; sign the copy too so the
+            # fallback path (injecting into an already-packaged app) is usable.
+            if command -v codesign >/dev/null 2>&1; then
+                codesign -s - -f "${dir}/kateai.so" >/dev/null 2>&1 || true
+            fi
+            copied=1
         fi
     done
-    if [[ "${COPIED}" -eq 1 ]]; then
-        echo "==> Installed plugin into ${APP}"
-    else
-        echo "WARNING: could not install the plugin into ${APP}; shipping the plugin zip only." >&2
+    [[ "${copied}" -eq 1 ]]
+}
+
+find_kate_app() {
+    local pattern="$1"
+    find "${CRAFT_ROOT}/build" -type d -iname 'kate.app' -path "${pattern}" -print 2>/dev/null | head -1 || true
+}
+
+app_has_plugin() {
+    [[ -n "$(find "$1" -type f -name 'kateai.so' -print -quit 2>/dev/null)" ]]
+}
+
+# A plugin that still points into CraftRoot only loads on the build machine.
+# Craft fixes this for binaries present while packaging; check the fallback.
+plugin_is_self_contained() {
+    local plugin="$1"
+    if otool -L "${plugin}" 2>/dev/null | grep -Fq "${CRAFT_ROOT}"; then
+        return 1
     fi
-else
-    echo "WARNING: no Craft Kate.app found under ${CRAFT_ROOT}; cannot produce a preinstalled app bundle." >&2
+    if otool -l "${plugin}" 2>/dev/null | grep -Fq "${CRAFT_ROOT}"; then
+        return 1
+    fi
+    return 0
+}
+
+# Craft packages from its per-package image directory, then deploys (moves
+# frameworks and plugins, rewrites library paths, signs) into its archive
+# directory. The app under CraftRoot/Applications is only the install-time
+# skeleton and is not what `craft --package` packages, so injecting there is
+# invisible to the DMG. Install into every image before packaging so Craft
+# fixes the plugin's dependencies along with Kate's own plugins.
+IMAGE_APPS=0
+while IFS= read -r image_app; do
+    [[ -z "${image_app}" ]] && continue
+    if install_plugin_into_app "${image_app}"; then
+        echo "==> Installed plugin into packaging image ${image_app}"
+        IMAGE_APPS=$((IMAGE_APPS + 1))
+    else
+        echo "WARNING: could not install the plugin into ${image_app}" >&2
+    fi
+done < <(find "${CRAFT_ROOT}/build" -type d -iname 'kate.app' -path '*/image-*/*' -print 2>/dev/null || true)
+if [[ "${IMAGE_APPS}" -eq 0 ]]; then
+    echo "WARNING: no Kate.app found in Craft's image directory; the installer may lack Kate AI." >&2
 fi
 
 echo "==> Packaging Kate installer (.dmg) via Craft"
 craft --package kate
 
-# Craft's packaging step may rebuild/refresh the app bundle. Re-apply the
-# plugin before zipping so the shipped Kate.app always contains it.
-if [[ -n "${APP}" ]]; then
-    for plugin_dir in "${PLUGIN_DIRS[@]}"; do
-        mkdir -p "${plugin_dir}"
-        install -m 755 "${ROOT}/artifacts-macos-tmp/kateai.so" "${plugin_dir}/kateai.so" 2>/dev/null || true
-    done
+# The archive app is the deployed, signed bundle Craft used to build its DMG.
+# The app under CraftRoot/Applications is only the install-time skeleton (no
+# frameworks or plugins), so never ship that as an installer.
+APP="$(find_kate_app '*/archive/*')"
+if [[ -z "${APP}" ]]; then
+    echo "ERROR: craft --package did not leave a Kate.app under ${CRAFT_ROOT}/build/*/archive." >&2
+    echo "       Cannot build a plugin-included installer from the install-time skeleton." >&2
+    exit 1
 fi
 
+if ! app_has_plugin "${APP}"; then
+    # The image injection did not survive packaging (for example because
+    # Craft refreshed the image). Inject into the deployed bundle and re-sign
+    # it ad-hoc so it stays loadable.
+    if install_plugin_into_app "${APP}"; then
+        codesign -s - -f --deep --preserve-metadata=identifier,entitlements "${APP}" >/dev/null 2>&1 || true
+        echo "==> Installed plugin into packaged app ${APP}"
+        FALLBACK_PLUGIN="$(find "${APP}" -type f -name 'kateai.so' -print -quit)"
+        if ! plugin_is_self_contained "${FALLBACK_PLUGIN}"; then
+            echo "ERROR: ${FALLBACK_PLUGIN} still links into ${CRAFT_ROOT}; it would not load after install." >&2
+            otool -L "${FALLBACK_PLUGIN}" | grep -F "${CRAFT_ROOT}" >&2 || true
+            exit 1
+        fi
+    fi
+fi
+if ! app_has_plugin "${APP}"; then
+    echo "ERROR: ${APP} does not contain kateai.so; refusing to ship a Kate bundle without Kate AI." >&2
+    exit 1
+fi
+echo "==> Kate.app with Kate AI: ${APP}"
+
 mkdir -p "${OUT_DIR}"
-DMG="$(find "${CRAFT_ROOT}/tmp" -type f -iname 'kate-*.dmg' -print 2>/dev/null | sort | tail -1 || true)"
-if [[ -n "${DMG}" && -f "${DMG}" ]]; then
-    cp -f "${DMG}" "${OUT_DIR}/kate-${VERSION}-macos-${ARCH}.dmg"
-else
-    echo "WARNING: no kate-*.dmg found under ${CRAFT_ROOT}/tmp; shipping the app/plugin bundle only." >&2
+DMG_OUT="${OUT_DIR}/kate-${VERSION}-macos-${ARCH}.dmg"
+DMG_BUILT=0
+# Build the installer from the exact deployed app we verified, with the usual
+# drag-to-Applications shortcut. Craft's DMG is created before we can check
+# what it contains, so use ours.
+STAGE="$(mktemp -d "${TMPDIR:-/tmp}/kate-dmg.XXXXXX")"
+APP_NAME="$(basename "${APP}")"
+if ditto "${APP}" "${STAGE}/${APP_NAME}" \
+    && ln -s /Applications "${STAGE}/Applications" \
+    && hdiutil create -volname "Kate" -srcfolder "${STAGE}" -ov -format UDZO "${DMG_OUT}" >/dev/null; then
+    DMG_BUILT=1
+    echo "==> Built plugin-included installer ${DMG_OUT}"
+fi
+rm -rf "${STAGE}"
+
+if [[ "${DMG_BUILT}" -eq 0 ]]; then
+    # hdiutil is part of macOS, so this only happens if the app copy or image
+    # creation failed. Do not silently fall back to Craft's plugin-less DMG.
+    echo "ERROR: failed to build ${DMG_OUT} from ${APP}." >&2
+    exit 1
 fi
 rm -f "${OUT_DIR}/kateai-${VERSION}-macos-${ARCH}.zip"
 (cd "${ROOT}/artifacts-macos-tmp" && zip -j "${OUT_DIR}/kateai-${VERSION}-macos-${ARCH}.zip" kateai.so)
 
-# A DMG generated by Craft does not know about this plugin. The app zip is the
-# actual "Kate with the plugin already installed" artifact: keep every bundle
-# symlink and resource fork intact with ditto, which is what a .app needs.
-if [[ -n "${APP}" && -d "${APP}" ]]; then
-    APP_ZIP="${OUT_DIR}/kate-bundle-${VERSION}-macos-${ARCH}.zip"
-    rm -f "${APP_ZIP}"
-    ditto -c -k --sequesterRsrc --keepParent "${APP}" "${APP_ZIP}"
-    echo "Kate.app + plugin bundle: ${APP_ZIP}"
-fi
+# Keep every bundle symlink and resource fork intact with ditto, which is what
+# a .app needs.
+APP_ZIP="${OUT_DIR}/kate-bundle-${VERSION}-macos-${ARCH}.zip"
+rm -f "${APP_ZIP}"
+ditto -c -k --sequesterRsrc --keepParent "${APP}" "${APP_ZIP}"
+echo "Kate.app + plugin bundle: ${APP_ZIP}"
 rm -rf "${ROOT}/artifacts-macos-tmp"
 ls -l "${OUT_DIR}"/kate-*-macos-*.dmg "${OUT_DIR}"/kate-*-macos-*.zip "${OUT_DIR}"/kateai-*-macos-*.zip 2>/dev/null || true
 echo "Bundle ready in ${OUT_DIR}"

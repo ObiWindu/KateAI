@@ -1240,6 +1240,38 @@ private Q_SLOTS:
         QVERIFY2(labels.contains(u"Fast"_s) && labels.contains(u"Correct"_s),
                  qPrintable(labels.join(u", "_s)));
 
+        // An ACP permission-backed question explicitly sets allowFreeform = false
+        // alongside its option chips, even if details still carried allow_freeform: true
+        // from an earlier tool_call. ChatWidget must keep freeform hidden and
+        // refresh option chips visibly when updated in place.
+        PermissionRequest locked = request(u"question"_s, u"tc-question-locked"_s,
+                                           u"{\"question\":\"Which DB?\",\"options\":[\"PostgreSQL\",\"SQLite\"],\"allow_freeform\":true}"_s);
+        locked.questionText = u"Which DB?"_s;
+        locked.questionOptions = QStringList({u"PostgreSQL"_s, u"SQLite"_s});
+        locked.allowFreeform = false;
+        Q_EMIT m_widget->agent()->questionAsked(locked);
+        QTest::qWait(80);
+
+        QuestionWidget *lockedCard = questionCard(u"tc-question-locked"_s);
+        QVERIFY2(lockedCard, "locked question card was not created");
+        QLineEdit *freeformEdit = lockedCard->findChild<QLineEdit *>();
+        QVERIFY(freeformEdit);
+        QVERIFY2(freeformEdit->isHidden(),
+                 "stale allow_freeform:true in details overrode request.allowFreeform=false");
+
+        PermissionRequest refreshed = locked;
+        refreshed.questionOptions = QStringList({u"PostgreSQL (Recommended)"_s, u"SQLite"_s});
+        Q_EMIT m_widget->agent()->questionAsked(refreshed);
+        QTest::qWait(80);
+        bool sawUpdatedVisibleChip = false;
+        for (QPushButton *button : lockedCard->findChildren<QPushButton *>()) {
+            if (button->text() == u"PostgreSQL (Recommended)"_s && !button->isHidden()) {
+                sawUpdatedVisibleChip = true;
+            }
+        }
+        QVERIFY2(sawUpdatedVisibleChip,
+                 "updating an existing QuestionWidget hid or dropped refreshed option chips");
+
         PermissionRequest suggestion = request(u"suggest"_s, u"tc-suggest-alias"_s,
                                               u"{\"message\":\"Use std::string_view here\",\"file_path\":\"src/main.cpp\",\"start_line\":\"42\"}"_s);
         Q_EMIT m_widget->agent()->toolStarted(suggestion);

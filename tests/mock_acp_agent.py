@@ -705,6 +705,106 @@ def handle_prompt(request_id, params):
         result(request_id, {"stopReason": "end_turn"})
         return
 
+    if SCENARIO == "permission-question-schema":
+        # Real ACP agents follow PermissionOption.kind ("allow_once"/"reject_once")
+        # even when tunnelling AskUserQuestion through session/request_permission,
+        # and may provide distinct label vs name fields after an initial tool_call.
+        session_update(
+            {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_ask_schema",
+                "name": "AskUserQuestion",
+                "title": "AskUserQuestion",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {
+                    "questions": [
+                        {
+                            "question": "Which database should I configure?",
+                            "options": [
+                                {"label": "PostgreSQL"},
+                                {"label": "SQLite"},
+                            ],
+                        }
+                    ]
+                },
+            }
+        )
+        response = call_client(
+            "session/request_permission",
+            {
+                "sessionId": SESSION_ID,
+                "toolCall": {
+                    "toolCallId": "call_ask_schema",
+                    "title": "AskUserQuestion",
+                    "kind": "other",
+                },
+                "options": [
+                    {
+                        "optionId": "opt-pg",
+                        "name": "pg",
+                        "label": "PostgreSQL (Recommended)",
+                        "kind": "allow_once",
+                    },
+                    {
+                        "optionId": "opt-sqlite",
+                        "name": "sqlite",
+                        "label": "SQLite",
+                        "kind": "allow_once",
+                    },
+                    {
+                        "optionId": "opt-cancel",
+                        "name": "Cancel",
+                        "kind": "reject_once",
+                    },
+                ],
+            },
+        )
+        outcome = ((response or {}).get("result") or {}).get("outcome") or {}
+        option = outcome.get("optionId") or outcome.get("outcome")
+        session_update(
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"choice:{option}"},
+            }
+        )
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "elicitation-oneof":
+        # ACP v2 elicitation with oneOf [{const, title}]: synchronous listeners
+        # answering inside questionAsked must still map title -> const.
+        reply = call_client(
+            "elicitation/create",
+            {
+                "sessionId": SESSION_ID,
+                "message": "Select validation strictness",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": {
+                            "type": "string",
+                            "oneOf": [
+                                {"const": "strict", "title": "Strict mode"},
+                                {"const": "relaxed", "title": "Relaxed mode"},
+                            ],
+                        }
+                    },
+                },
+            },
+        )
+        response = (reply or {}).get("result") or {}
+        action = response.get("action", "")
+        mode = (response.get("content") or {}).get("mode", "")
+        session_update(
+            {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": f"{action}:{mode}"},
+            }
+        )
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
     if SCENARIO == "permission-double":
         # Two questions outstanding at once. Only one can be answered at a time,
         # so the first must be closed by the client rather than left unanswered.

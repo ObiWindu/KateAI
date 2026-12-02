@@ -277,9 +277,10 @@ private:
     // right past it so the transcript keeps its time order instead of dropping
     // a long-running operation below everything that happened after it.
     void retireIntentWidget(QWidget *widget, QWidget *anchor = nullptr);
-    // Re-applies the quarter-of-the-panel height cap the docked sub-agent cards
-    // live under. Called whenever the panel is resized and whenever a card is
-    // docked, so a card never inherits a stale budget.
+    // Re-applies the height cap the docked sub-agent cards live under (a third
+    // of the panel, with a 220px floor and a half-panel ceiling). Called
+    // whenever the panel is resized and whenever a card is docked, so a card
+    // never inherits a stale budget.
     void applySubtaskHeightBudget();
     // Approval cards are serialized: the first request is shown, later ones
     // wait in m_queuedPermissionRequests until the visible decision is made.

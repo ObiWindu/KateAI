@@ -24,7 +24,7 @@ class SubtaskWidget;
 // Concurrent sub-agents used to stack vertically in the dock and push the
 // composer off the screen. Only one card is ever on top here; the tabs above
 // it choose which, so the strip stays the height of a single card however
-// many agents run at once, and the card under the tabs is capped to a quarter
+// many agents run at once, and the card under the tabs is capped to a fraction
 // of the chat panel (see SubtaskWidget::setHeightBudget()).
 class SubtaskDock : public QWidget
 {

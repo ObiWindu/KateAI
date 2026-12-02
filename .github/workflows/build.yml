@@ -387,6 +387,37 @@ jobs:
           path: artifacts-macos-tmp
       - name: Bundle latest Kate + plugin (.dmg and preinstalled Kate.app)
         run: ./packaging/bundle-kate-macos.sh --plugin-so artifacts-macos-tmp/kateai-macos.so
+      - name: Verify the installer contains Kate AI
+        run: |
+          set -euo pipefail
+          dmg="$(ls packaging/dist/kate-*-macos-*.dmg | head -1)"
+          mount_dir="$(mktemp -d)"
+          hdiutil attach -nobrowse -readonly -mountpoint "${mount_dir}" "${dmg}" >/dev/null
+          trap 'hdiutil detach "${mount_dir}" >/dev/null 2>&1 || true' EXIT
+          plugin="$(find "${mount_dir}" -type f -name 'kateai.so' -print -quit)"
+          if [[ -z "${plugin}" ]]; then
+            echo "ERROR: ${dmg} does not contain kateai.so" >&2
+            exit 1
+          fi
+          echo "Kate AI plugin present in ${dmg}: ${plugin}"
+          if [[ "${plugin}" != */ktexteditor/* ]]; then
+            echo "ERROR: ${plugin} is not in a ktexteditor plugin directory" >&2
+            exit 1
+          fi
+          # The plugin must not depend on the runner's Craft tree, or it will
+          # fail to load after the user drags Kate.app to /Applications.
+          if otool -L "${plugin}" | grep -Fq "CraftRoot"; then
+            echo "ERROR: ${plugin} still links into the Craft build tree:" >&2
+            otool -L "${plugin}" | grep -F "CraftRoot" >&2
+            exit 1
+          fi
+          if otool -l "${plugin}" | grep -Fq "CraftRoot"; then
+            echo "ERROR: ${plugin} still has a Craft rpath:" >&2
+            otool -l "${plugin}" | grep -F "CraftRoot" >&2
+            exit 1
+          fi
+          hdiutil detach "${mount_dir}" >/dev/null
+          trap - EXIT
       - name: Stage artifacts
         run: |
           mkdir -p artifacts
@@ -499,7 +530,9 @@ jobs:
           ### Kate + plugin bundles (latest Kate)
           - \`kate-bundle-*.tar.gz\` (Linux) — Kate master built from source with the plugin
             pre-installed. Extract to \`/\` and run \`/opt/kate-ai-bundle/bin/kate-ai\`.
-          - \`kate-*-macos-*.dmg\` — latest Kate installer built via Craft.
+          - \`kate-*-macos-*.dmg\` — Kate.app built via Craft with Kate AI already
+            installed. Drag it to Applications and enable Kate AI in the plugin
+            settings.
           - \`kate-bundle-*-macos-*.zip\` — Craft-built Kate.app with the plugin already
             installed; unzip and drag Kate.app to Applications.
           - \`kateai-*-macos-*.zip\` — plugin built against the same Craft stack;

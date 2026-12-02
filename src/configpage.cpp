@@ -454,13 +454,16 @@ QWidget *KateAiConfigPage::buildProvidersTab()
 
     connect(m_provider, &QComboBox::currentIndexChanged, this, [this]() {
         markChanged();
-        // Refresh models for the newly selected provider
+        // Refresh models for the newly selected provider using live form inputs
+        // (unsaved API keys, custom URLs, and OpenCode plan) so selecting a
+        // provider fetches its catalogue immediately.
         const Provider provider = providerFromId(m_provider->currentData().toString());
         if (m_modelFetcher && providerSupportsModelListing(provider)) {
-            Settings s = m_plugin->settings();
-            s.provider = provider;
-            m_modelFetcher->setSettings(s);
-            m_modelFetcher->fetchModels(provider);
+            const Settings s = currentProviderSettings(provider);
+            if (canFetchProviderModels(s, provider)) {
+                m_modelFetcher->setSettings(s);
+                m_modelFetcher->fetchModels(provider);
+            }
         }
     });
     connect(m_grokKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
@@ -469,26 +472,30 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     connect(m_deepseekKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_openaiCompatibleKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_claudeCompatibleKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
-        connect(m_opencodeKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
-        connect(m_opencodeUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
-        connect(m_opencodePlan, &QComboBox::currentIndexChanged, this, [this]() {
-            // The base URL changes with the plan; refresh the catalogue from
-            // the selected gateway, not from whichever plan was used before.
-            const QString key = m_opencodeKey->text().trimmed();
-            if (!key.isEmpty()) {
-                Settings s = m_plugin->settings();
-                s.provider = Provider::OpenCode;
-                s.opencodeApiKey = key;
-                s.opencodePlan = openCodePlanFromId(m_opencodePlan->currentData().toString());
-                s.opencodeUrl = m_opencodeUrl->text().trimmed();
-                m_modelFetcher->setSettings(s);
-                m_modelCatalog.remove(Provider::OpenCode);
-                updateModelCombo(Provider::OpenCode);
-                m_modelFetcher->fetchModels(Provider::OpenCode);
-            }
-            Q_EMIT changed();
-        });
-        connect(m_opencodeModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
+    connect(m_opencodeKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_opencodeUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_opencodePlan, &QComboBox::currentIndexChanged, this, [this]() {
+        // The base URL changes with the plan; refresh the catalogue from
+        // the selected gateway, not from whichever plan was used before.
+        const Settings s = currentProviderSettings(Provider::OpenCode);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::OpenCode)) {
+            m_modelFetcher->setSettings(s);
+            m_modelCatalog.remove(Provider::OpenCode);
+            updateModelCombo(Provider::OpenCode);
+            m_modelFetcher->fetchModels(Provider::OpenCode);
+        }
+        Q_EMIT changed();
+    });
+    connect(m_opencodeUrl, &QLineEdit::editingFinished, this, [this]() {
+        const Settings s = currentProviderSettings(Provider::OpenCode);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::OpenCode)) {
+            m_modelFetcher->setSettings(s);
+            m_modelCatalog.remove(Provider::OpenCode);
+            updateModelCombo(Provider::OpenCode);
+            m_modelFetcher->fetchModels(Provider::OpenCode);
+        }
+    });
+    connect(m_opencodeModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
     connect(m_grokModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
     connect(m_openaiModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
     connect(m_openrouterModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
@@ -500,6 +507,30 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     connect(m_deepseekUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_openaiCompatibleUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_claudeCompatibleUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_openaiCompatibleUrl, &QLineEdit::editingFinished, this, [this]() {
+        const Settings s = currentProviderSettings(Provider::OpenAICompatible);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::OpenAICompatible)) {
+            m_modelCatalog.remove(Provider::OpenAICompatible);
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::OpenAICompatible);
+        }
+    });
+    connect(m_claudeCompatibleUrl, &QLineEdit::editingFinished, this, [this]() {
+        const Settings s = currentProviderSettings(Provider::ClaudeCompatible);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::ClaudeCompatible)) {
+            m_modelCatalog.remove(Provider::ClaudeCompatible);
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::ClaudeCompatible);
+        }
+    });
+    connect(m_deepseekUrl, &QLineEdit::editingFinished, this, [this]() {
+        const Settings s = currentProviderSettings(Provider::DeepSeek);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::DeepSeek)) {
+            m_modelCatalog.remove(Provider::DeepSeek);
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::DeepSeek);
+        }
+    });
     connect(m_acpUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_acpCommand, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_acpArgs, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
@@ -519,46 +550,13 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     connect(m_acpApiKeyEnv, &QLineEdit::textChanged, this, &KateAiConfigPage::autoFetchAcpModels);
     // Connect API key changes to fetch models
     auto fetchModelsForProvider = [this](Provider provider, QLineEdit *keyEdit, QComboBox *modelCombo) {
-        connect(keyEdit, &QLineEdit::textChanged, this, [this, provider, keyEdit, modelCombo]() {
-            QString key = keyEdit->text().trimmed();
-            if (!key.isEmpty()) {
-                Settings s = m_plugin->settings();
-                // Update the correct API key field for the provider
-                switch (provider) {
-                    case Provider::Grok:
-                        s.grokApiKey = key;
-                        break;
-                    case Provider::OpenAI:
-                        s.openaiApiKey = key;
-                        break;
-                    case Provider::OpenRouter:
-                        s.openrouterApiKey = key;
-                        break;
-                    case Provider::DeepSeek:
-                        s.deepseekApiKey = key;
-                        break;
-                    case Provider::OpenAICompatible:
-                        s.openaiCompatibleApiKey = key;
-                        break;
-                    case Provider::ClaudeCompatible:
-                        s.claudeCompatibleApiKey = key;
-                        break;
-                    case Provider::OpenCode:
-                        s.opencodeApiKey = key;
-                        s.opencodePlan = openCodePlanFromId(
-                            m_opencodePlan->currentData().toString());
-                        s.opencodeUrl = m_opencodeUrl->text().trimmed();
-                        break;
-                    case Provider::Acp:
-                        s.acpApiKey = key;
-                        break;
-                    default:
-                        break;
-                }
-                s.provider = provider;
+        connect(keyEdit, &QLineEdit::textChanged, this, [this, provider, modelCombo]() {
+            const Settings s = currentProviderSettings(provider);
+            if (m_modelFetcher && canFetchProviderModels(s, provider)) {
                 m_modelFetcher->setSettings(s);
                 m_modelFetcher->fetchModels(provider);
             } else {
+                const QSignalBlocker blockCombo(modelCombo);
                 modelCombo->clear();
                 m_modelCatalog.remove(provider);
             }
@@ -1100,13 +1098,14 @@ QWidget *KateAiConfigPage::buildAgentTab()
 
     m_reasoningEffort = new QComboBox(agentWidget);
     m_reasoningEffort->addItem(i18n("Auto (provider default)"), QString());
+    m_reasoningEffort->addItem(i18n("Off / None"), u"none"_s);
     m_reasoningEffort->addItem(i18n("Minimal"), u"minimal"_s);
     m_reasoningEffort->addItem(i18n("Low"), u"low"_s);
     m_reasoningEffort->addItem(i18n("Medium"), u"medium"_s);
     m_reasoningEffort->addItem(i18n("High"), u"high"_s);
     m_reasoningEffort->addItem(i18n("Extra high"), u"xhigh"_s);
     m_reasoningEffort->addItem(i18n("Max"), u"max"_s);
-    m_reasoningEffort->setToolTip(i18n("Sent as reasoning_effort. OpenCode models advertise which levels they accept; unsupported levels are not sent."));
+    m_reasoningEffort->setToolTip(i18n("Dynamic thinking effort adapted per provider and model (OpenAI, Anthropic, Gemini, OpenRouter, Kilo, DeepSeek, Grok, OpenCode, and local servers)."));
     agentForm->addRow(i18n("Reasoning effort:"), m_reasoningEffort);
 
     m_selfCritique = new QCheckBox(i18n("Ask model to self-critique before finishing"), agentWidget);
@@ -1892,7 +1891,10 @@ KateAiConfigPage::KateAiConfigPage(QWidget *parent, KateAiPlugin *plugin)
 
     // Initialize model fetcher
     m_modelFetcher = new LlmClient(this);
-    m_modelFetcher->setSettings(m_plugin->settings());
+    if (m_plugin) {
+        m_modelFetcher->setNetworkManager(m_plugin->networkManager());
+        m_modelFetcher->setSettings(m_plugin->settings());
+    }
     connect(m_modelFetcher, &LlmClient::modelsReceived, this, [this](Provider provider, const QStringList &models) {
         m_modelCatalog[provider] = models;
         updateModelCombo(provider);
@@ -2523,6 +2525,7 @@ void KateAiConfigPage::updateModelCombo(Provider provider)
 
     if (!combo) return;
 
+    const QSignalBlocker blockCombo(combo);
     const QString currentText = combo->currentText();
     combo->clear();
 
@@ -2537,7 +2540,12 @@ void KateAiConfigPage::updateModelCombo(Provider provider)
 
     // Restore current text if it was set
     if (!currentText.isEmpty()) {
-        combo->setCurrentText(currentText);
+        const int idx = combo->findText(currentText);
+        if (idx >= 0) {
+            combo->setCurrentIndex(idx);
+        } else {
+            combo->setCurrentText(currentText);
+        }
     }
     refreshOrchestrationModels();
 }
@@ -2939,24 +2947,85 @@ void KateAiConfigPage::updateVoiceFieldStates()
     m_voiceLocalCommand->setEnabled(isLocal || backend == u"auto"_s);
 }
 
+Settings KateAiConfigPage::currentProviderSettings(Provider provider) const
+{
+    Settings s = m_plugin ? m_plugin->settings() : Settings{};
+    if (isTabBuilt(Tab::Providers)) {
+        if (m_grokKey) s.grokApiKey = m_grokKey->text().trimmed();
+        if (m_openaiKey) s.openaiApiKey = m_openaiKey->text().trimmed();
+        if (m_openrouterKey) s.openrouterApiKey = m_openrouterKey->text().trimmed();
+        if (m_deepseekKey) s.deepseekApiKey = m_deepseekKey->text().trimmed();
+        if (m_deepseekUrl) s.deepseekUrl = m_deepseekUrl->text().trimmed();
+        if (m_openaiCompatibleKey) s.openaiCompatibleApiKey = m_openaiCompatibleKey->text().trimmed();
+        if (m_openaiCompatibleUrl) s.openaiCompatibleUrl = m_openaiCompatibleUrl->text().trimmed();
+        if (m_claudeCompatibleKey) s.claudeCompatibleApiKey = m_claudeCompatibleKey->text().trimmed();
+        if (m_claudeCompatibleUrl) s.claudeCompatibleUrl = m_claudeCompatibleUrl->text().trimmed();
+        if (m_opencodeKey) s.opencodeApiKey = m_opencodeKey->text().trimmed();
+        if (m_opencodePlan) s.opencodePlan = openCodePlanFromId(m_opencodePlan->currentData().toString());
+        if (m_opencodeUrl) s.opencodeUrl = m_opencodeUrl->text().trimmed();
+        if (m_acpKey) s.acpApiKey = m_acpKey->text().trimmed();
+        if (m_acpUrl) s.acpUrl = m_acpUrl->text().trimmed();
+    }
+    s.provider = provider;
+    return s;
+}
+
+bool KateAiConfigPage::canFetchProviderModels(const Settings &settings, Provider provider)
+{
+    if (!providerSupportsModelListing(provider)) {
+        return false;
+    }
+    Settings copy = settings;
+    copy.provider = provider;
+    if (!apiKeyFor(copy).trimmed().isEmpty()) {
+        return true;
+    }
+    return provider == Provider::OpenAICompatible
+        && isLocalLoopbackUrl(providerBaseUrl(copy));
+}
+
 void KateAiConfigPage::resetProvidersTab()
 {
     if (!isTabBuilt(Tab::Providers)) {
         return;
     }
     const Settings s = m_plugin->settings();
-    m_provider->setCurrentIndex(std::max(0, m_provider->findData(providerId(s.provider))));
-    m_grokKey->setText(s.grokApiKey);
-    m_openaiKey->setText(s.openaiApiKey);
-    m_openrouterKey->setText(s.openrouterApiKey);
-    m_deepseekKey->setText(s.deepseekApiKey);
-    m_openaiCompatibleKey->setText(s.openaiCompatibleApiKey);
-    m_claudeCompatibleKey->setText(s.claudeCompatibleApiKey);
+    {
+        // Populate all provider fields with signals blocked so textChanged on
+        // key fields does not fire model fetches before URLs and plans are set.
+        const QSignalBlocker blockProvider(m_provider);
+        const QSignalBlocker blockGrokKey(m_grokKey);
+        const QSignalBlocker blockOpenAiKey(m_openaiKey);
+        const QSignalBlocker blockOpenRouterKey(m_openrouterKey);
+        const QSignalBlocker blockDeepSeekKey(m_deepseekKey);
+        const QSignalBlocker blockOpenAiCompatKey(m_openaiCompatibleKey);
+        const QSignalBlocker blockClaudeCompatKey(m_claudeCompatibleKey);
+        const QSignalBlocker blockOpenCodeKey(m_opencodeKey);
+        const QSignalBlocker blockOpenCodePlan(m_opencodePlan);
+        const QSignalBlocker blockOpenCodeUrl(m_opencodeUrl);
+        const QSignalBlocker blockDeepSeekUrl(m_deepseekUrl);
+        const QSignalBlocker blockOpenAiCompatUrl(m_openaiCompatibleUrl);
+        const QSignalBlocker blockClaudeCompatUrl(m_claudeCompatibleUrl);
+        const QSignalBlocker blockAcpKey(m_acpKey);
+        const QSignalBlocker blockAcpUrl(m_acpUrl);
+
+        m_provider->setCurrentIndex(std::max(0, m_provider->findData(providerId(s.provider))));
+        m_grokKey->setText(s.grokApiKey);
+        m_openaiKey->setText(s.openaiApiKey);
+        m_openrouterKey->setText(s.openrouterApiKey);
+        m_deepseekKey->setText(s.deepseekApiKey);
+        m_deepseekUrl->setText(s.deepseekUrl);
+        m_openaiCompatibleKey->setText(s.openaiCompatibleApiKey);
+        m_openaiCompatibleUrl->setText(s.openaiCompatibleUrl);
+        m_claudeCompatibleKey->setText(s.claudeCompatibleApiKey);
+        m_claudeCompatibleUrl->setText(s.claudeCompatibleUrl);
         m_opencodeKey->setText(s.opencodeApiKey);
         m_opencodePlan->setCurrentIndex(std::max(
             0, m_opencodePlan->findData(openCodePlanId(s.opencodePlan))));
         m_opencodeUrl->setText(s.opencodeUrl);
-    m_acpKey->setText(s.acpApiKey);
+        m_acpKey->setText(s.acpApiKey);
+        m_acpUrl->setText(s.acpUrl);
+    }
 
     // Update model combos with catalog and set current model
     updateModelCombo(Provider::Grok);
@@ -2968,15 +3037,27 @@ void KateAiConfigPage::resetProvidersTab()
     updateModelCombo(Provider::OpenCode);
     updateModelCombo(Provider::Acp);
 
-    m_grokModel->setCurrentText(s.grokModel);
-    m_openaiModel->setCurrentText(s.openaiModel);
-    m_openrouterModel->setCurrentText(s.openrouterModel);
-    m_deepseekModel->setCurrentText(s.deepseekModel);
-    m_openaiCompatibleModel->setCurrentText(s.openaiCompatibleModel);
-    m_claudeCompatibleModel->setCurrentText(s.claudeCompatibleModel);
+    {
+        const QSignalBlocker blockGrokModel(m_grokModel);
+        const QSignalBlocker blockOpenAiModel(m_openaiModel);
+        const QSignalBlocker blockOpenRouterModel(m_openrouterModel);
+        const QSignalBlocker blockDeepSeekModel(m_deepseekModel);
+        const QSignalBlocker blockOpenAiCompatModel(m_openaiCompatibleModel);
+        const QSignalBlocker blockClaudeCompatModel(m_claudeCompatibleModel);
+        const QSignalBlocker blockOpenCodeModel(m_opencodeModel);
+        const QSignalBlocker blockAcpModel(m_acpModel);
+        const QSignalBlocker blockAcpEffort(m_acpEffort);
+
+        m_grokModel->setCurrentText(s.grokModel);
+        m_openaiModel->setCurrentText(s.openaiModel);
+        m_openrouterModel->setCurrentText(s.openrouterModel);
+        m_deepseekModel->setCurrentText(s.deepseekModel);
+        m_openaiCompatibleModel->setCurrentText(s.openaiCompatibleModel);
+        m_claudeCompatibleModel->setCurrentText(s.claudeCompatibleModel);
         m_opencodeModel->setCurrentText(s.opencodeModel);
-    m_acpModel->setCurrentText(s.acpModel);
-    m_acpEffort->setCurrentText(s.acpEffort.trimmed().isEmpty() ? m_acpEffort->itemText(0) : s.acpEffort);
+        m_acpModel->setCurrentText(s.acpModel);
+        m_acpEffort->setCurrentText(s.acpEffort.trimmed().isEmpty() ? m_acpEffort->itemText(0) : s.acpEffort);
+    }
 
     if (m_orchestrationEnabled) {
         m_orchestrationEnabled->setChecked(s.orchestration.enabled);
@@ -2995,11 +3076,6 @@ void KateAiConfigPage::resetProvidersTab()
         m_orchestrationReviewMode->setCurrentIndex(std::max(
             0, m_orchestrationReviewMode->findData(s.orchestration.reviewMode)));
     }
-
-    m_deepseekUrl->setText(s.deepseekUrl);
-    m_openaiCompatibleUrl->setText(s.openaiCompatibleUrl);
-    m_claudeCompatibleUrl->setText(s.claudeCompatibleUrl);
-    m_acpUrl->setText(s.acpUrl);
     {
         const QSignalBlocker blockAgent(m_acpAgent);
         int agentIndex = m_acpAgent->findData(s.acpAgentId);
@@ -3034,22 +3110,18 @@ void KateAiConfigPage::resetProvidersTab()
     updateAcpNativeEnabled();
     updateAcpModelCombo();
 
-    // Fetch models for providers that have API keys configured
+    // Fetch models for all configured API-key providers (plus an active local
+    // loopback OpenAI-compatible server) using the complete populated settings.
     if (m_modelFetcher) {
-        auto fetchIfKey = [this, &s](Provider provider, const QString &key) {
-            if (!key.trimmed().isEmpty()) {
-                Settings providerSettings = s;
-                providerSettings.provider = provider;
-                m_modelFetcher->setSettings(providerSettings);
+        m_modelFetcher->setSettings(s);
+        for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
+                                  Provider::DeepSeek, Provider::OpenAICompatible,
+                                  Provider::ClaudeCompatible, Provider::Kilo,
+                                  Provider::OpenCode}) {
+            if (providerIsSelectable(s, provider) && providerSupportsModelListing(provider)) {
                 m_modelFetcher->fetchModels(provider);
             }
-        };
-        fetchIfKey(Provider::Grok, s.grokApiKey);
-        fetchIfKey(Provider::OpenAI, s.openaiApiKey);
-        fetchIfKey(Provider::OpenRouter, s.openrouterApiKey);
-        fetchIfKey(Provider::DeepSeek, s.deepseekApiKey);
-        fetchIfKey(Provider::OpenAICompatible, s.openaiCompatibleApiKey);
-        fetchIfKey(Provider::ClaudeCompatible, s.claudeCompatibleApiKey);
+        }
         // ACP has no catalogue; keep the typed default model as-is.
     }
 }

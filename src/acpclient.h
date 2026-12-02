@@ -86,7 +86,7 @@ public:
     }
     bool hasPendingPermission() const
     {
-        return m_permissionRpcId.isUndefined() == false && !m_permissionRpcId.isNull();
+        return !m_permissionQuestion && !m_permissionRpcId.isUndefined() && !m_permissionRpcId.isNull();
     }
     QString sessionId() const
     {

@@ -181,6 +181,10 @@ add_executable(test_budget test_budget.cpp)
 target_link_libraries(test_budget PRIVATE kateai_core Qt6::Test)
 add_test(NAME test_budget COMMAND test_budget -platform offscreen)
 
+add_executable(test_agentrecovery test_agentrecovery.cpp)
+target_link_libraries(test_agentrecovery PRIVATE kateai_core Qt6::Test)
+add_test(NAME test_agentrecovery COMMAND test_agentrecovery -platform offscreen)
+
 add_executable(test_tools test_tools.cpp)
 target_link_libraries(test_tools PRIVATE kateai_core Qt6::Test)
 add_test(NAME test_tools COMMAND test_tools -platform offscreen)
