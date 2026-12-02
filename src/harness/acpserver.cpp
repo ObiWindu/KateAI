@@ -395,7 +395,7 @@ QJsonObject AcpServer::dispatch(const QJsonObject &message)
 #ifdef KATEAI_VERSION
         info.insert(u"version"_s, QStringLiteral(KATEAI_VERSION));
 #else
-        info.insert(u"version"_s, u"1.0.0"_s);
+        info.insert(u"version"_s, QStringLiteral(KATEAI_VERSION));
 #endif
         return ok(QJsonObject{{u"protocolVersion"_s, kAcpProtocolVersion},
                               {u"agentCapabilities"_s, capabilities},

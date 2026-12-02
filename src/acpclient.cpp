@@ -2561,7 +2561,7 @@ void AcpClient::sendInitialize(int timeoutMs, bool probeModels)
 #ifdef KATEAI_VERSION
     clientInfo.insert(u"version"_s, QStringLiteral(KATEAI_VERSION));
 #else
-    clientInfo.insert(u"version"_s, u"1.0.0"_s);
+    clientInfo.insert(u"version"_s, QStringLiteral(KATEAI_VERSION));
 #endif
 
     QJsonObject params;

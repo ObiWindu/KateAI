@@ -27,7 +27,7 @@ Response:
     "promptCapabilities":{"image":false,"audio":false,"embeddedContext":true},
     "sessionCapabilities":{"close":{}}
   },
-  "agentInfo":{"name":"kateai","title":"Kate AI","version":"1.0.0"},
+  "agentInfo":{"name":"kateai","title":"Kate AI","version":"1.1.0"},
   "authMethods":[]}}
 ```
 

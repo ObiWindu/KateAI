@@ -227,7 +227,7 @@ void OtlpExporter::send(const QList<Span> &spans)
 #ifdef KATEAI_VERSION
     const QString version = QStringLiteral(KATEAI_VERSION);
 #else
-    const QString version = u"1.0.0"_s;
+    const QString version = QStringLiteral(KATEAI_VERSION);
 #endif
     const QByteArray body = QJsonDocument(payload(spans, m_serviceName, version))
                                 .toJson(QJsonDocument::Compact);

@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.0 — 2026-12-02
+
+- **API model discovery.** Model lists, context windows, and reasoning effort
+  controls use provider metadata where available. Request formatting follows
+  the selected model and provider, including local OpenAI-compatible servers.
+- **Agent recovery.** The agent can recover from repeated calls and tool
+  failures by changing approach and checking progress toward the user's goal.
+- **ACP interaction.** Questions and suggestions use dedicated cards, and
+  question responses reach the waiting agent. Subagent cards show live
+  activity and results, and the Agent Team delegates through ACP.
+- **Performance and reliability.** Faster project graph indexing and cache
+  loading, lower resource use in long sessions, and more reliable ACP tool
+  calls, sandbox policy enforcement, and credential handling.
+- **macOS installer.** The Kate `.dmg` includes the Kate AI plugin. Release CI
+  verifies the plugin location and checks for Craft build-tree dependencies.
+
+See [Kate AI 1.1.0 release notes](changelogs/CHANGELOG_1.1.0.md).
+
 ## 1.0.0 — 2026-11-25
 
 - **Cost ledger and traces.** Provider usage is priced per model, cache reads

@@ -1,3 +1,13 @@
+kateai (1.1.0-1) unstable; urgency=medium
+
+  * Discover API model context limits and reasoning controls, improve
+    recovery from tool failures, and bring ACP questions, suggestions, and
+    subagent cards in line with API-provider behavior.
+  * Include Kate AI in the macOS disk image and improve workspace indexing
+    and long-session resource use.
+
+ -- ObiWindu <Obi.wandu@proton.me>  Wed, 02 Dec 2026 00:00:00 +0000
+
 kateai (1.0.0-1) unstable; urgency=medium
 
   * Release 1.0.0: per-model cost ledger with cache accounting and soft
