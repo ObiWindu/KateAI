@@ -8,7 +8,7 @@
 #   2. `craft ktexteditor`       -> Qt/KF6 stack + the editor framework the
 #                                   plugin links against, in C:\CraftRoot.
 #   3. cmake build of this repo against C:\CraftRoot.
-#   4. Stage artifacts\kateai.dll (+ zip when 7-Zip is present).
+#   4. Stage artifacts\kateai.dll and a plugin ZIP.
 #
 # `-WithKate` additionally builds the Kate application. The plugin itself only
 # needs KF6::TextEditor, while `craft kate` also pulls Konsole, Markdownpart and
@@ -17,18 +17,20 @@
 # release bundle job passes -WithKate because it packages the editor.
 #
 # Usage: powershell -ExecutionPolicy Bypass -File packaging\ci\windows-build.ps1 `
-#            [-BuildType Release] [-ArtifactsDir artifacts] [-WithKate]
+#            [-BuildType Release] [-ArtifactsDir artifacts] [-SourceDir <dir>] [-WithKate]
 [CmdletBinding()]
 param(
     [string] $BuildType = "Release",
     [string] $ArtifactsDir = "artifacts",
     [string] $CraftRoot = "C:\CraftRoot",
+    [string] $SourceDir = (Join-Path $PSScriptRoot "../.."),
     [switch] $WithKate
 )
 
 $ErrorActionPreference = "Stop"
-$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-Set-Location $Root
+$Root = (Resolve-Path -LiteralPath $SourceDir).Path
+$ArtifactsDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ArtifactsDir)
+$CraftRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CraftRoot)
 
 # Craft's MSVC toolchain aborts when sh.exe or a foreign gcc sits in PATH,
 # and the same pollution breaks its Visual Studio detection. The hosted
@@ -100,11 +102,13 @@ function Invoke-CraftEnv {
     # Dot-source: the env script must mutate THIS session (PATH, KDEROOT,
     # craft/cs functions). `&` would run it in a child scope and lose them.
     $prevEap = $ErrorActionPreference
+    Push-Location
     $ErrorActionPreference = "Continue"
     try {
         . $craftEnv
     } finally {
         $ErrorActionPreference = $prevEap
+        Pop-Location
     }
 }
 
@@ -121,6 +125,7 @@ if (-not (Test-Path (Join-Path $CraftRoot "craft\craftenv.ps1"))) {
     (New-Object net.webclient).DownloadFile(
         'https://raw.githubusercontent.com/KDE/craft/master/setup/CraftBootstrap.py', $bootstrap)
     & python.exe $bootstrap --prefix $CraftRoot --use-defaults
+    if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed with exit code $LASTEXITCODE" }
 }
 
 # Capture the runner's own Python before Craft rewrites PATH: Craft's
@@ -173,19 +178,19 @@ Get-ChildItem -Path $CraftRoot -Recurse -Filter config.cache -ErrorAction Silent
 # return the default on any retry/hash-mismatch choice instead of blocking on a
 # stdin read that GitHub never answers.
 craft --ci-mode libs/iconv
-if (-not $?) { throw "craft libs/iconv failed" }
+if ($LASTEXITCODE -ne 0) { throw "craft libs/iconv failed with exit code $LASTEXITCODE" }
 
 # The plugin's CMake needs these KF6 packages. KTextEditor pulls most of them
 # in, but naming them explicitly keeps the build working if a blueprint
 # dependency changes. All have Windows binary-cache packages, unlike Kate.
 Write-Host "==> Installing KTextEditor and KF6 dependencies with Craft"
 craft --ci-mode kde/frameworks/tier3/ktexteditor kde/frameworks/tier3/kxmlgui kde/frameworks/tier3/kconfigwidgets
-if (-not $?) { throw "craft ktexteditor failed" }
+if ($LASTEXITCODE -ne 0) { throw "craft ktexteditor failed with exit code $LASTEXITCODE" }
 
 if ($WithKate) {
     Write-Host "==> Building the Kate application with Craft"
     craft --ci-mode kate
-    if (-not $?) { throw "craft kate failed" }
+    if ($LASTEXITCODE -ne 0) { throw "craft kate failed with exit code $LASTEXITCODE" }
 }
 
 $BuildDir = Join-Path $Root "build"
@@ -220,10 +225,5 @@ Copy-Item -Force $built.FullName (Join-Path $ArtifactsDir "kateai.dll")
 Get-Item (Join-Path $ArtifactsDir "kateai.dll")
 
 $zip = Join-Path $ArtifactsDir "kateai-windows-$env:PROCESSOR_ARCHITECTURE.zip"
-if (Get-Command 7z -ErrorAction SilentlyContinue) {
-    & 7z a -tzip $zip (Join-Path $ArtifactsDir "kateai.dll") | Out-Null
-    Get-Item $zip
-} else {
-    Compress-Archive -Force -Path (Join-Path $ArtifactsDir "kateai.dll") -DestinationPath $zip
-    Get-Item $zip
-}
+Compress-Archive -Force -LiteralPath (Join-Path $ArtifactsDir "kateai.dll") -DestinationPath $zip
+Get-Item $zip

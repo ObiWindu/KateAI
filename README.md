@@ -719,6 +719,12 @@ Release macOS assets: `kate-bundle-*-macos-*.zip` is a Craft-built Kate.app with
 
 ### Windows
 
+Extract `kate-bundle-*-windows-*.zip` and run `bin/kate.exe`. The portable
+bundle includes Kate AI. For a matching Craft/MSVC Kate installation, the
+standalone `kateai.dll` and `kateai-windows-*.zip` are also available. Copy the
+DLL into the installation's `bin/kf6/ktexteditor/` directory, then enable Kate
+AI in Kate's plugin settings.
+
 Kate for Windows is a Craft/MSVC build. The plugin has to use the same toolchain.
 
 1. Install [KDE Craft](https://develop.kde.org/docs/getting-started/building/craft/) and Kate.

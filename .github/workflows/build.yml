@@ -7,7 +7,7 @@
 #             .deb Debian/Ubuntu 25.04+) and a Linux bundle from the
 #            latest Kate master + plugin.
 #   macOS:   Homebrew build + tests (macos-15), plugin zip, Kate.app bundle.
-#   Windows: KDE Craft MSVC plugin build + tests (windows-2022), plugin zip,
+#   Windows: KDE Craft MSVC plugin build (windows-2022), plugin zip,
 #            Kate + plugin bundle.
 #
 # Release flow (tag main — tags on side branches are ignored):
@@ -27,6 +27,11 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      windows_release_tag:
+        description: Existing release tag to rebuild and upload Windows assets for (leave blank for all platforms)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -43,6 +48,7 @@ jobs:
   # ------------------------------------------------------- Linux plugin build
   build-plugin:
     name: Plugin build + tests (Linux)
+    if: inputs.windows_release_tag == ''
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
@@ -75,6 +81,7 @@ jobs:
 
   # ---------------------------------------------------------- Linux packages
   package-fedora:
+    if: inputs.windows_release_tag == ''
     name: RPM package (Fedora/Asahi) ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -116,6 +123,7 @@ jobs:
   # package set produced partial-upgrade 404s (mesa) against the current ARM
   # repositories; menci's base-devel image is rebuilt daily.
   package-arch:
+    if: inputs.windows_release_tag == ''
     name: Arch package (Arch/CachyOS/Manjaro) ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -216,6 +224,7 @@ jobs:
   # amd64 + arm64: Googlebook runs on both Intel Core Ultra and
   # Snapdragon X Elite.
   package-debian:
+    if: inputs.windows_release_tag == ''
     name: DEB package (Debian/Ubuntu) ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -264,7 +273,7 @@ jobs:
     name: Plugin build + tests (macOS)
     runs-on: macos-15
     timeout-minutes: 300
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: inputs.windows_release_tag == '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     steps:
       - uses: actions/checkout@v4
       - name: Build and test
@@ -284,7 +293,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 30
     needs: build-macos
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: inputs.windows_release_tag == '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     steps:
       - uses: actions/checkout@v4
       - name: Download tested macOS plugin
@@ -321,7 +330,7 @@ jobs:
   # binary cache, so Craft compiles them from source and the job can spend
   # hours there. The bundle job (main/tags only) passes -WithKate instead.
   build-windows:
-    name: Plugin build + tests (Windows)
+    name: Plugin build (Windows)
     # windows-latest now ships VS 2026 (v18); Craft's bootstrap only
     # detects VS 2022 ([17,18)). Pin to windows-2022 until Craft adds
     # VS 2026 support.
@@ -329,12 +338,20 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test with Craft
-        run: powershell -ExecutionPolicy Bypass -File packaging\ci\windows-build.ps1 -BuildType RelWithDebInfo -ArtifactsDir artifacts
+      - uses: actions/checkout@v4
+        if: inputs.windows_release_tag != ''
+        with:
+          ref: refs/tags/${{ inputs.windows_release_tag }}
+          path: release-source
+      - name: Build with Craft
+        env:
+          SOURCE_DIR: ${{ inputs.windows_release_tag && 'release-source' || '.' }}
+        run: powershell -ExecutionPolicy Bypass -File packaging/ci/windows-build.ps1 -BuildType RelWithDebInfo -SourceDir $env:SOURCE_DIR -ArtifactsDir artifacts
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-windows
           path: artifacts/
+          if-no-files-found: error
           retention-days: 28
 
   # ----------------------------------------------------------------- Bundles
@@ -344,7 +361,7 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: fedora:latest
-    if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    if: inputs.windows_release_tag == '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     steps:
       - uses: actions/checkout@v4
       - name: Install Kate build dependencies
@@ -376,7 +393,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 300
     needs: build-macos
-    if: always() && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    if: always() && inputs.windows_release_tag == '' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
     steps:
       - uses: actions/checkout@v4
       - name: Download tested macOS plugin
@@ -438,21 +455,48 @@ jobs:
     if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        if: inputs.windows_release_tag != ''
+        with:
+          ref: refs/tags/${{ inputs.windows_release_tag }}
+          path: release-source
       - name: Bundle latest Kate + plugin
-        run: powershell -ExecutionPolicy Bypass -File packaging\bundle-kate-windows.ps1
-      - name: Stage artifacts
-        run: |
-          New-Item -ItemType Directory -Force -Path artifacts | Out-Null
-          Get-ChildItem packaging\dist\kate-bundle-*.zip -ErrorAction SilentlyContinue |
-            Copy-Item -Destination artifacts\ -Force
-          Get-ChildItem packaging\dist\kate-*.exe -ErrorAction SilentlyContinue |
-            Copy-Item -Destination artifacts\ -Force
-          Get-ChildItem artifacts\
+        env:
+          SOURCE_DIR: ${{ inputs.windows_release_tag && 'release-source' || '.' }}
+        run: powershell -ExecutionPolicy Bypass -File packaging/bundle-kate-windows.ps1 -SourceDir $env:SOURCE_DIR
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-windows
-          path: artifacts/
+          path: packaging/dist/kate-bundle-*-windows-*.zip
+          if-no-files-found: error
           retention-days: 28
+
+  publish-windows:
+    name: Upload Windows assets to existing release
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_release_tag != ''
+    needs: [build-windows, bundle-windows]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-windows'
+          path: dist
+          merge-multiple: true
+      - name: Upload Windows assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.windows_release_tag }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          plugins=(dist/kateai-windows-*.zip)
+          bundles=(dist/kate-bundle-*-windows-*.zip)
+          [[ -s dist/kateai.dll && ${#plugins[@]} -eq 1 && ${#bundles[@]} -eq 1 ]]
+          gh release view -- "$RELEASE_TAG" >/dev/null
+          gh release upload --clobber -- "$RELEASE_TAG" dist/kateai.dll "${plugins[@]}" "${bundles[@]}"
 
   # ----------------------------------------------------------------- Release
   # Runs only for tags like v0.9.0 pushed on main. Attaches every artifact
@@ -464,7 +508,7 @@ jobs:
     # failure (historically the Windows Craft bundle) must not leave the tag
     # with only GitHub's source archives. Missing artifacts are simply absent
     # from the release.
-    if: always() && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: always() && inputs.windows_release_tag == '' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs:
       - build-plugin
       - package-fedora
@@ -521,7 +565,7 @@ jobs:
           ### Plugin only
           - \`kateai.so\` — Linux: drop into \`<qt-plugin-dir>/kf6/ktexteditor/\` (\`./install.sh\` does this for you)
           - \`kateai-macos.so\` / \`kateai-*-macos-*.zip\` — macOS Homebrew build; install with \`./install.sh\`
-          - \`kateai.dll\` / \`kateai-windows-*.zip\` — Windows Craft/MSVC plugin build; install with \`packaging\\\\windows\\\\install.ps1\`
+          - \`kateai.dll\` / \`kateai-windows-*.zip\` — Windows Craft/MSVC plugin build. Copy the DLL into the matching Kate installation's \`bin/kf6/ktexteditor/\`.
           - \`kateai-${VERSION}.tar.gz\` — source tarball
           - \`.rpm\` (Fedora/Asahi, x86_64 + aarch64) · \`.pkg.tar.zst\` (Arch/CachyOS/Manjaro, x86_64 + aarch64) · \`.deb\` (Debian trixie / Ubuntu 25.04+, amd64 + arm64 — arm64 for Googlebook Snapdragon X Elite)
 
@@ -537,9 +581,8 @@ jobs:
             installed; unzip and drag Kate.app to Applications.
           - \`kateai-*-macos-*.zip\` — plugin built against the same Craft stack;
             install with \`./install.sh\` (copies it into Kate.app).
-          - \`kate-bundle-*-windows-*.zip\` plus \`kate-*.exe\` when Craft produced a Kate
-            installer. If the installer was unavailable, the Windows asset is the
-            plugin zip listed above.
+          - \`kate-bundle-*-windows-*.zip\` — portable Craft-built Kate with Kate AI
+            preinstalled. Extract it and run \`bin/kate.exe\`.
 
           Built from commit ${GITHUB_SHA}. See README.md for install instructions.
           EOF
