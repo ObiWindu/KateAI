@@ -270,6 +270,11 @@ struct PermissionRequest {
     // True when an ACP agent invoked one of Kate's client methods rather than
     // reporting one of the external agent's own tools.
     bool acpClientMethod = false;
+    // ACP subagent session and its per-session cancellation capability.
+    QString acpSubagentSessionId;
+    bool canCancelSubagent = false;
+    // Legacy adapters can publish a child's tool calls on the parent session.
+    QString parentSubtaskId;
 
     // Filled only for the `question` tool: what is being asked, the answers
     // offered as one-tap chips, and whether the user may type their own. The
@@ -287,6 +292,8 @@ struct ToolResult {
     bool ok = true;
     // True when the operation was stopped deliberately rather than failing.
     bool cancelled = false;
+    // The provider lost track of the work before reporting an outcome.
+    bool interrupted = false;
 };
 
 // One suggestion the agent wants the user to see, optionally anchored to a

@@ -41,11 +41,6 @@ constexpr int MaxActivityChars = 12000;
 // the card duplicates what the parent already holds and grows without bound.
 constexpr qsizetype MaxStreamedTextChars = 256 * 1024;
 constexpr qsizetype MaxPendingStreamChars = 64 * 1024;
-// How much of the delegated task is shown while the agent works. The answer
-// replaces this text at the end anyway, and an unbounded description would
-// push the dock (and the input with it) off the screen.
-constexpr int RunningDescriptionChars = 400;
-
 // Mode ids are stable identifiers ("code", "architect"), not display text.
 // Show a readable form without turning a custom id into a translation.
 QString displayMode(const QString &id)
@@ -118,18 +113,8 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     root->setContentsMargins(8, 6, 8, 6);
     root->setSpacing(4);
 
-    // Header: a fixed delegation badge, state icon, "Agent · mode", status,
-    // cancel. The fixed badge remains meaningful after the state icon becomes
-    // a checkmark or failure mark.
     auto *header = new QHBoxLayout;
     header->setSpacing(6);
-
-    // The badge carries both the delegation glyph and a text label, so the card
-    // is identifiable as a sub-agent even when the glyph alone is ambiguous.
-    m_badge = new QLabel(i18n("↳ Agent"), this);
-    m_badge->setObjectName(u"subtaskBadge"_s);
-    m_badge->setToolTip(i18n("Delegated sub-agent"));
-    header->addWidget(m_badge);
 
     m_icon = new QLabel(u"◐"_s, this);
     m_icon->setObjectName(u"subtaskState"_s);
@@ -182,10 +167,9 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_bodyCaption = new QLabel(this);
     m_bodyCaption->setObjectName(u"subtaskCaption"_s);
     m_bodyCaption->setStyleSheet(QStringLiteral("color: %1; font-size: 9px; font-weight: 600;"
-                                                " text-transform: uppercase; letter-spacing: 0.5px;")
+            " letter-spacing: 0.5px;")
                                      .arg(ChatTheme::textMuted()));
     m_bodyCaption->setText(i18n("Task"));
-    root->addWidget(m_bodyCaption);
 
     // The task description the orchestrator wrote, so the user can see what
     // was actually delegated without expanding anything.
@@ -197,7 +181,6 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_answer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     m_answer->document()->setDocumentMargin(2);
     m_answer->setMinimumHeight(0);
-    root->addWidget(m_answer);
 
     // What the sub-agent is doing right now: the newest step it reported. The
     // status line in the header says how long the run has taken and how many
@@ -205,16 +188,21 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     // on -- without this the card reads as a spinner with no reason.
     m_current = new QLabel(this);
     m_current->setObjectName(u"subtaskCurrent"_s);
+    m_current->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     m_current->setWordWrap(false);
     // No colour in the stylesheet: the label uses rich text with inline spans
     // so the "Doing:" prefix and the step text can carry different colours.
     m_current->setStyleSheet(u"font-size: 10px;"_s);
     m_current->setVisible(false);
     root->addWidget(m_current);
+    auto *bodyHeader = new QHBoxLayout;
+    bodyHeader->setSpacing(6);
+    bodyHeader->addWidget(m_bodyCaption, 1);
+    root->addLayout(bodyHeader);
+    root->addWidget(m_answer);
 
-    // Live activity log, hidden until the user asks for it. The toggle shares
-    // its row with Copy, so the result is one click away without another row
-    // eating the dock's height.
+    // The activity log opens on the first step and can be collapsed while
+    // keeping the latest step visible above the body.
     m_activityContainer = new QWidget(this);
     m_activityContainer->setObjectName(u"subtaskActivityContainer"_s);
     m_activityContainer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
@@ -233,7 +221,17 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     activityFooter->addWidget(m_toggle);
     activityFooter->addStretch();
 
-    m_copyResult = new QPushButton(i18n("Copy"), m_activityContainer);
+    m_taskToggle = new QPushButton(i18n("Show task"), this);
+    m_taskToggle->setObjectName(u"subtaskTaskToggle"_s);
+    m_taskToggle->setCursor(Qt::PointingHandCursor);
+    m_taskToggle->hide();
+    connect(m_taskToggle, &QPushButton::clicked, this, [this] {
+        m_showTask = !m_showTask;
+        refreshBody();
+    });
+    bodyHeader->addWidget(m_taskToggle);
+
+    m_copyResult = new QPushButton(i18n("Copy result"), this);
     m_copyResult->setObjectName(u"subtaskCopyResult"_s);
     m_copyResult->setCursor(Qt::PointingHandCursor);
     m_copyResult->setToolTip(i18n("Copy the sub-agent's answer"));
@@ -246,11 +244,11 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
         m_copyResult->setText(i18n("Copied"));
         QTimer::singleShot(1200, m_copyResult, [thisWeak = QPointer<SubtaskWidget>(this)] {
             if (thisWeak && thisWeak->m_copyResult) {
-                thisWeak->m_copyResult->setText(i18n("Copy"));
+                thisWeak->m_copyResult->setText(i18n("Copy result"));
             }
         });
     });
-    activityFooter->addWidget(m_copyResult);
+    bodyHeader->addWidget(m_copyResult);
     activityLayout->addLayout(activityFooter);
 
     // Isolated worktree result: nothing is merged until the user chooses.
@@ -293,7 +291,6 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
         m_activityUserSet = true;
         setActivityVisible(m_activity->isHidden());
     });
-    m_expandedActivity = m_activityContainer;
 
     root->addWidget(m_activityContainer);
 
@@ -308,7 +305,7 @@ SubtaskWidget::SubtaskWidget(const QString &taskId, QWidget *parent)
     m_streamTimer = new QTimer(this);
     m_streamTimer->setSingleShot(true);
     m_streamTimer->setInterval(80);
-    connect(m_streamTimer, &QTimer::timeout, this, &SubtaskWidget::flushStreamOutput);
+    connect(m_streamTimer, &QTimer::timeout, this, [this] { flushStreamOutput(); });
 
     // The answer body is a Markdown document, and rebuilding it costs far more
     // than appending the delta. A child that streams hundreds of tokens per
@@ -330,20 +327,25 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
 {
     m_agentName = agentName.isEmpty() ? i18n("Sub-agent") : agentName;
     m_modeId = modeId;
-    m_description = description.trimmed();
+    const QString task = description.trimmed();
+    const bool taskChanged = m_description != task;
+    m_description = task;
+    if (m_running) {
+        if (taskChanged) {
+            refreshBody();
+        }
+        updateHeader();
+        return;
+    }
     m_running = true;
+    m_failed = false;
+    m_cancelled = false;
+    m_interrupted = false;
+    m_showTask = false;
+    m_durationMs = -1;
+    m_cancel->setVisible(m_canCancel);
     m_elapsed.restart();
     m_ticker->start();
-    // The delegated task is what the card is about, so it stays on screen while
-    // the agent works and is replaced by the answer once it arrives. It used to
-    // be cleared here, which left the running card saying nothing at all about
-    // the work in flight.
-    setMarkdownContent(m_answer, closeMarkdown(m_description.left(RunningDescriptionChars)),
-                       ChatTheme::messageCss());
-    m_answer->setToolTip(m_description);
-    m_answer->setVisible(!m_description.isEmpty());
-    m_bodyCaption->setText(i18n("Task"));
-    m_bodyCaption->setVisible(!m_description.isEmpty());
     const QString bufferedStream = m_pendingStreamed;
     const QString bufferedPartial = m_partialOutput;
     m_currentLine.clear();
@@ -366,7 +368,7 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
     updateCurrentActivity();
     if (m_copyResult) {
         m_copyResult->setVisible(false);
-        m_copyResult->setText(i18n("Copy"));
+        m_copyResult->setText(i18n("Copy result"));
     }
     if (m_applyWorktree) {
         m_applyWorktree->setVisible(false);
@@ -388,9 +390,8 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
     rebuildActivityLog();
     setActivityVisible(false);
     updateHeader();
-    updateElapsed();
     applyStyle();
-    reflowNow();
+    refreshBody();
     // Deltas and live output that arrived between toolStarted and
     // subtaskStarted were buffered; replay them now that the card is running.
     if (!bufferedPartial.isEmpty()) {
@@ -399,6 +400,12 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
     if (!bufferedStream.isEmpty()) {
         appendMessageDelta(bufferedStream);
     }
+}
+
+void SubtaskWidget::setCanCancel(bool canCancel)
+{
+    m_canCancel = canCancel;
+    m_cancel->setVisible(m_running && canCancel);
 }
 
 void SubtaskWidget::setWorktreeReady(const QStringList &filesChanged)
@@ -433,11 +440,14 @@ void SubtaskWidget::setWorktreeResolved(bool applied)
 
 void SubtaskWidget::appendActivity(const QString &line, bool isError)
 {
+    if (line.trimmed().isEmpty()) {
+        return;
+    }
     // A new tool starts with "→ tool …". Flush the previous tool's output
     // first, then forget the old cumulative buffer so the next stream is
     // measured from zero instead of being mistaken for a continuation.
     if (line.startsWith(u"→"_s) || line.startsWith(u"  ✓"_s) || line.startsWith(u"  ✗"_s)) {
-        flushStreamOutput();
+        flushStreamOutput(true);
         m_partialOutput.clear();
         m_pendingStreamDelta.clear();
     }
@@ -478,25 +488,24 @@ void SubtaskWidget::appendLogLine(const QString &line, bool isError, bool countS
         m_currentIsError = isError;
         updateCurrentActivity();
     }
-    updateHeader();
     updateElapsed();
     reflowNow();
 }
 
-void SubtaskWidget::flushStreamOutput()
+void SubtaskWidget::flushStreamOutput(bool flushTail)
 {
     if (m_pendingStreamDelta.isEmpty()) {
         return;
     }
     const QString pending = m_pendingStreamDelta;
-    const int lastNewline = pending.lastIndexOf(u'\n');
+    const qsizetype end = flushTail ? pending.size() : pending.lastIndexOf(u'\n');
     // Keep the incomplete tail for the next chunk; one line of output is not
     // enough to re-render on every arrival.
-    if (lastNewline < 0) {
+    if (end < 0) {
         return;
     }
-    m_pendingStreamDelta = pending.mid(lastNewline + 1);
-    const QStringList lines = pending.left(lastNewline).split(u'\n');
+    m_pendingStreamDelta = flushTail ? QString() : pending.mid(end + 1);
+    const QStringList lines = pending.left(end).split(u'\n');
     m_streamTimer->stop();
 
     QStringList rendered;
@@ -521,8 +530,6 @@ void SubtaskWidget::flushStreamOutput()
     if (!m_activityUserSet) {
         setActivityVisible(true);
     }
-    updateHeader();
-    updateElapsed();
     reflowNow();
 }
 
@@ -586,10 +593,6 @@ void SubtaskWidget::appendMessageDelta(const QString &delta)
         return;
     }
     m_streamedMessage += delta.size() > room ? delta.left(room) : delta;
-    m_answer->setToolTip(QString());
-    m_answer->setVisible(true);
-    m_bodyCaption->setText(i18n("Progress"));
-    m_bodyCaption->setVisible(true);
     // Coalesce: the document is rebuilt by flushStreamedAnswer(), which also
     // runs when the run settles so no text is ever left unrendered.
     m_answerDirty = true;
@@ -605,7 +608,31 @@ void SubtaskWidget::flushStreamedAnswer()
         return;
     }
     m_answerDirty = false;
-    setMarkdownContent(m_answer, closeMarkdown(m_streamedMessage), ChatTheme::messageCss());
+    if (!m_showTask) {
+        refreshBody();
+    }
+}
+
+void SubtaskWidget::refreshBody()
+{
+    const bool hasUpdate = !m_running || !m_streamedMessage.isEmpty();
+    const bool showTask = (m_showTask || !hasUpdate) && !m_description.isEmpty();
+    const QString answer = m_running ? m_streamedMessage : m_resultOutput;
+    QString text = showTask ? m_description : answer;
+    if (text.isEmpty() && !m_running) {
+        text = i18n("The sub-agent returned no text.");
+    }
+    m_bodyCaption->setText(showTask ? i18n("Task")
+        : m_running ? i18n("Progress")
+        : m_failed ? i18n("Error")
+        : m_cancelled ? i18n("Cancelled")
+        : m_interrupted ? i18n("Last update") : i18n("Result"));
+    m_bodyCaption->setVisible(!text.isEmpty());
+    m_taskToggle->setVisible(hasUpdate && !m_description.isEmpty());
+    m_taskToggle->setText(showTask ? (m_running ? i18n("Show progress") : i18n("Show result")) : i18n("Show task"));
+    m_copyResult->setVisible(!m_running && !m_resultOutput.trimmed().isEmpty());
+    m_answer->setVisible(!text.isEmpty());
+    setMarkdownContent(m_answer, closeMarkdown(text), ChatTheme::messageCss());
     reflowNow();
 }
 
@@ -666,11 +693,15 @@ void SubtaskWidget::setPartialOutput(const QString &partial)
 
 void SubtaskWidget::finishAgent(const ToolResult &result)
 {
+    m_durationMs = m_running ? m_elapsed.elapsed() : m_durationMs;
     m_running = false;
-    m_failed = !result.ok && !result.cancelled;
+    m_failed = !result.ok && !result.cancelled && !result.interrupted;
     m_cancelled = result.cancelled;
+    m_interrupted = result.interrupted;
+    m_showTask = false;
+    const QString stream = m_streamedMessage.isEmpty() ? m_pendingStreamed : m_streamedMessage;
     // Keep the last complete output lines that were still coalescing.
-    flushStreamOutput();
+    flushStreamOutput(true);
     if (m_streamTimer) {
         m_streamTimer->stop();
     }
@@ -689,20 +720,8 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
     m_cancel->setVisible(false);
     // A sub-agent's answer is markdown like any assistant turn, so it gets the
     // same body table styling for any fenced code it contains.
-    m_resultOutput = result.output;
-    setMarkdownContent(m_answer, closeMarkdown(result.output), ChatTheme::messageCss());
-    m_answer->setToolTip(QString());
-    m_answer->setVisible(true);
-    if (m_cancelled) {
-        m_bodyCaption->setText(i18n("Cancelled"));
-    } else {
-        m_bodyCaption->setText(result.ok ? i18n("Result") : i18n("Error"));
-    }
-    m_bodyCaption->setVisible(true);
-    if (m_copyResult) {
-        m_copyResult->setVisible(!m_resultOutput.trimmed().isEmpty());
-        m_copyResult->setText(i18n("Copy"));
-    }
+    m_resultOutput = result.output.trimmed().isEmpty() ? stream : result.output;
+    m_copyResult->setText(i18n("Copy result"));
     // The run is over, so the card's subject is the answer: the step-by-step
     // log folds away with it (unless the user opened it and wants it kept).
     if (!m_activityUserSet) {
@@ -714,48 +733,16 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
     m_current->setVisible(false);
     updateHeader();
     applyStyle();
-    reflowNow();
+    refreshBody();
 }
 
 void SubtaskWidget::markAbandoned(const QString &reason)
 {
-    m_running = false;
-    m_cancelled = true;
-    flushStreamOutput();
-    if (m_streamTimer) {
-        m_streamTimer->stop();
-    }
-    m_answerDirty = false;
-    if (m_answerTimer) {
-        m_answerTimer->stop();
-    }
-    m_pendingStreamDelta.clear();
-    m_partialOutput.clear();
-    if (m_ticker) {
-        m_ticker->stop();
-    }
-    m_cancel->setVisible(false);
-    m_resultOutput = reason;
-    setMarkdownContent(m_answer, closeMarkdown(reason), ChatTheme::messageCss());
-    m_answer->setToolTip(QString());
-    m_answer->setVisible(true);
-    m_bodyCaption->setText(i18n("Cancelled"));
-    m_bodyCaption->setVisible(true);
-    if (m_copyResult) {
-        m_copyResult->setVisible(!m_resultOutput.trimmed().isEmpty());
-        m_copyResult->setText(i18n("Copy"));
-    }
-    // Same as a finished run: with the steps behind it, the log folds away.
-    if (!m_activityUserSet) {
-        setActivityVisible(false);
-    }
-    m_currentLine.clear();
-    m_streamedMessage.clear();
-    m_currentIsError = false;
-    m_current->setVisible(false);
-    updateHeader();
-    applyStyle();
-    reflowNow();
+    ToolResult result;
+    result.ok = false;
+    result.cancelled = true;
+    result.output = reason;
+    finishAgent(result);
 }
 
 void SubtaskWidget::updateCurrentActivity()
@@ -893,7 +880,7 @@ void SubtaskWidget::updateElapsed()
                          .arg(stateColor, stateWord.toHtmlEscaped());
     if (!parts.isEmpty()) {
         status += QStringLiteral(" <span style=\"color:%1;\">·</span> %2")
-                      .arg(ChatTheme::textMuted(), parts.join(QStringLiteral(" \xC2\xB7 ")));
+                      .arg(ChatTheme::textMuted(), parts.join(QStringLiteral(" \xC2\xB7 ")).toHtmlEscaped());
     }
     m_status->setText(status);
     // The tab strip points at this headline; it repaints on every tick.
@@ -908,6 +895,9 @@ QString SubtaskWidget::stateWord() const
     if (m_cancelled) {
         return i18n("Cancelled");
     }
+    if (m_interrupted) {
+        return i18n("Unconfirmed");
+    }
     if (m_failed) {
         return i18n("Failed");
     }
@@ -919,7 +909,7 @@ QString SubtaskWidget::stateColor() const
     if (m_running) {
         return ChatTheme::accent();
     }
-    if (m_cancelled) {
+    if (m_cancelled || m_interrupted) {
         return ChatTheme::textMuted();
     }
     if (m_failed) {
@@ -939,6 +929,9 @@ QString SubtaskWidget::stateGlyph() const
     if (m_cancelled) {
         return u"⊘"_s;
     }
+    if (m_interrupted) {
+        return u"?"_s;
+    }
     return u"✓"_s;
 }
 
@@ -949,7 +942,7 @@ QString SubtaskWidget::displayName() const
 
 QString SubtaskWidget::timeText() const
 {
-    const qint64 secs = m_elapsed.isValid() ? m_elapsed.elapsed() / 1000 : 0;
+    const qint64 secs = (m_running ? m_elapsed.elapsed() : qMax<qint64>(0, m_durationMs)) / 1000;
     if (secs < 60) {
         if (secs > 0) {
             return QStringLiteral("%1s").arg(secs);
@@ -990,16 +983,7 @@ void SubtaskWidget::applyStyle()
     // orchestrator ran itself, so it gets a full box: a raised background plus
     // a border on all four sides. The border colour still carries the outcome,
     // so state stays readable at a glance.
-    QString border = ChatTheme::border();
-    if (m_running) {
-        border = ChatTheme::accent();
-    } else if (m_failed) {
-        border = ChatTheme::danger();
-    } else if (m_cancelled) {
-        border = ChatTheme::textMuted();
-    } else {
-        border = ChatTheme::success();
-    }
+    const QString border = stateColor();
 
     const QString glyph = stateGlyph();
     m_icon->setText(glyph);
@@ -1012,10 +996,7 @@ void SubtaskWidget::applyStyle()
                  .arg(border);
     setStyleSheet(sheet);
 
-    m_badge->setStyleSheet(QStringLiteral("font-size: 11px; font-weight: 700; color: %1;"
-                                          " background: %2; border-radius: 4px; padding: 1px 6px;")
-                               .arg(ChatTheme::accent(), ChatTheme::mixColors(ChatTheme::accent(), ChatTheme::cardBg(), 18)));
-    m_title->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 11px; font-weight: 600; }")
+    m_title->setStyleSheet(QStringLiteral("QLabel { color: %1; font-size: 12px; font-weight: 600; }")
                                .arg(ChatTheme::textPrimary()));
     m_modeChip->setStyleSheet(QStringLiteral("QLabel { background: transparent; }"));
     m_status->setStyleSheet(QStringLiteral("color: %1; font-size: 10px;").arg(ChatTheme::textPrimary()));
@@ -1042,6 +1023,7 @@ void SubtaskWidget::applyStyle()
                            " border-radius: 5px; padding: 2px 7px; font-size: 10px; }"
                            "QPushButton:hover { background-color: %3; }")
                 .arg(ChatTheme::textMuted(), ChatTheme::border(), ChatTheme::hoverBg()));
+        m_taskToggle->setStyleSheet(m_copyResult->styleSheet());
     }
     m_activity->setStyleSheet(
         QStringLiteral("QTextBrowser { background: %1; border: 1px solid %2; border-radius: 5px;"
@@ -1126,13 +1108,19 @@ int SubtaskWidget::activityChromeHeight() const
     const QMargins margins = activityLayout->contentsMargins();
     int height = margins.top() + margins.bottom();
     int rows = 0;
-    if (m_toggle && !m_toggle->isHidden()) {
-        height += m_toggle->sizeHint().height();
-        ++rows;
+    for (int i = 0; i < activityLayout->count(); ++i) {
+        const QLayoutItem *item = activityLayout->itemAt(i);
+        if (!item->isEmpty() && item->widget() != m_activity) {
+            height += item->sizeHint().height();
+            ++rows;
+        }
     }
     // The log itself is body, but the gap above it is chrome.
-    if (m_activity && !m_activity->isHidden() && rows > 0) {
-        height += activityLayout->spacing();
+    if (m_activity && !m_activity->isHidden()) {
+        ++rows;
+    }
+    if (rows > 1) {
+        height += (rows - 1) * activityLayout->spacing();
     }
     return height;
 }
@@ -1148,7 +1136,7 @@ int SubtaskWidget::chromeHeight() const
     int rows = 0;
     for (int i = 0; i < root->count(); ++i) {
         QLayoutItem *item = root->itemAt(i);
-        if (!item) {
+        if (!item || item->isEmpty()) {
             continue;
         }
         QWidget *widget = item->widget();

@@ -242,6 +242,11 @@ public:
     // the gaps. An identity-less base takes the other message's tool name.
     static PermissionRequest mergeToolCallDetails(const PermissionRequest &base, const PermissionRequest &other);
 
+    bool hasRunningSubagent(const QString &taskId) const;
+    bool canCancelSubagent(const QString &taskId) const;
+    QString pendingSubagentPermissionCallId() const;
+    void cancelSubagent(const QString &taskId);
+
 Q_SIGNALS:
     void ready();
     void failed(const QString &error);
@@ -262,6 +267,9 @@ Q_SIGNALS:
     // A running tool gained details it did not have when it started (a diff or
     // a path the agent reported later). The card and the review queue use it.
     void toolDetailsChanged(const PermissionRequest &request);
+    void subagentActivity(const QString &taskId, const QString &text, bool failed);
+    void subagentMessageDelta(const QString &taskId, const QString &text);
+    void subagentPermissionCancelled(const QString &toolCallId);
 
     void permissionNeeded(const PermissionRequest &request);
     // The agent asked the user something through the ask_user client method (or
@@ -309,6 +317,8 @@ private:
 
     struct Terminal {
         QString id;
+        QString sessionId;
+        QString subagentTaskId;
         QProcess *process = nullptr;
         QByteArray output;
         int outputByteLimit = 1024 * 1024;
@@ -371,12 +381,19 @@ private:
     // first reply unsent, because an unanswered session/request_permission blocks
     // that agent until the whole session is gone.
     void cancelPendingPermission(bool keepBackgroundQuestion = false);
+    void cancelAgentPermission();
     // Emits toolFinished for every tool still open and forgets them, so a card is
     // never left spinning because the turn it belonged to is gone.
     void finishLiveTools(const QString &message);
+    void disconnectSubagents(const QString &message);
+    bool handleSubagentUpdate(const QString &sessionId, const QJsonObject &update);
+    void handleSubagentMessage(const QString &sessionId, const QJsonObject &update, bool chunk);
+    void cancelSubagentRequests(const QString &sessionId);
     // Ties a terminal the agent created to the tool call that shows it: its
     // output then streams into that card. The link ends with the tool call.
     void linkToolTerminals(const QString &toolCallId, const QJsonValue &content);
+    void linkSubagentTerminals(const QString &sessionId, const QString &taskId, const QJsonValue &content);
+    void publishSubagentTerminal(const Terminal &terminal);
     void forgetToolTerminal(const QString &toolCallId);
     // The guidance an agent cannot know otherwise: the user's rules and Kate's
     // own client methods. Sent once per session as a leading text block.
@@ -436,9 +453,9 @@ private:
     };
     // Shared body of the ask-user paths (Kate extension + v2 elicitation).
     void askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
-                 std::optional<ElicitationForm> form = std::nullopt);
+                 std::optional<ElicitationForm> form, const QString &sessionId);
     // Answers a parked ask-user RPC as cancelled and clears the state.
-    void cancelPendingQuestion();
+    void cancelPendingQuestion(bool triggerParked = true);
     void handleRequestPermission(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalCreate(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalOutput(const QJsonValue &id, const QJsonObject &params);
@@ -465,7 +482,7 @@ private:
     void dispatchParkedMethod(const ParkedMethod &parked);
     // Answers every parked RPC as refused, so an agent never blocks on a call
     // whose approval never came.
-    void cancelParkedMethods();
+    void cancelParkedMethods(bool keepSubagents = false, const QString &onlySession = {});
     // Grant keys: a write by its resolved path, a terminal by its exact command
     // line. Both sides (the approval and the client method) normalise to the
     // same key, or the grant never matches.
@@ -578,6 +595,32 @@ private:
     QJsonArray m_currentPlan;
     QJsonArray m_toolCalls;
     QHash<QString, PermissionRequest> m_liveTools;
+    struct SubagentMessageRoute {
+        QString childId;
+        bool report = false;
+    };
+    struct SubagentSession {
+        QString parentId;
+        QString title;
+        QString description;
+        QString task;
+        QString cwd;
+        QString state;
+        QString taskId;
+        QString answer;
+        QString report;
+        QHash<QString, QString> tools;
+        SubagentMessageRoute message;
+        bool canCancel = false;
+        bool hasOwnReport = false;
+        bool thinking = false;
+    };
+    void publishSubagent(const QString &sessionId, SubagentSession &child);
+    QHash<QString, SubagentSession> m_subagentSessions;
+    SubagentMessageRoute m_rootSubagentMessage;
+    QHash<QString, QString> m_flatSubagentAnswers; // parent tool call id -> text
+    QString m_subagentPermissionSession;
+    QString m_subagentQuestionSession;
     // Terminals the agent embedded in a tool call, in both directions.
     QHash<QString, QString> m_toolTerminals;   // toolCallId -> terminalId
     QHash<QString, QString> m_terminalTools;   // terminalId -> toolCallId

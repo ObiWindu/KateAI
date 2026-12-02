@@ -291,6 +291,8 @@ private:
     // and a card rebuilt from saved history, so a restored worktree patch can
     // still be applied or discarded.
     void wireSubtaskWorktreeActions(SubtaskWidget *subtaskWidget);
+    SubtaskWidget *ensureSubtaskCard(const QString &taskId);
+    void updateAcpSubtaskCard(const PermissionRequest &request);
     void restoreSubtaskWorktree(SubtaskWidget *subtaskWidget, const SubagentRecord &record);
 
     // --- Suggestion cards ------------------------------------------------------

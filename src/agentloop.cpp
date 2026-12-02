@@ -576,9 +576,16 @@ AgentLoop::AgentLoop(QObject *parent)
         Q_EMIT planUpdated(todos);
     });
     connect(&m_acp, &AcpClient::exitPlanModeRequested, this, &AgentLoop::exitPlanModeRequested);
+    connect(&m_acp, &AcpClient::subagentActivity, this, &AgentLoop::subtaskActivity);
+    connect(&m_acp, &AcpClient::subagentMessageDelta, this, &AgentLoop::subtaskMessageDelta);
+    connect(&m_acp, &AcpClient::subagentPermissionCancelled, this, &AgentLoop::permissionCancelled);
     connect(&m_acp, &AcpClient::toolStarted, this, [this](const PermissionRequest &request) {
         ++m_toolCalls;
+        recordAcpSubtaskRequest(request);
         Q_EMIT toolStarted(request);
+        if (!request.acpSubagentSessionId.isEmpty()) {
+            return;
+        }
         if (canonicalToolName(request.toolName) == u"exit_plan_mode"_s) {
             Q_EMIT exitPlanModeRequested();
         }
@@ -604,6 +611,7 @@ AgentLoop::AgentLoop(QObject *parent)
         Q_EMIT toolProgress(toolCallId, partial);
     });
     connect(&m_acp, &AcpClient::toolDetailsChanged, this, [this](const PermissionRequest &request) {
+        recordAcpSubtaskRequest(request);
         Q_EMIT toolDetailsChanged(request);
     });
     connect(&m_acp, &AcpClient::toolFinished, this, [this](const ToolResult &result) {
@@ -625,6 +633,17 @@ AgentLoop::AgentLoop(QObject *parent)
         }
         const QString uiText = result.rawOutput.isEmpty() ? result.output : result.rawOutput;
         bounded.rawOutput = clipToolUiText(uiText);
+        auto subtask = m_subagentRecords.find(result.toolCallId);
+        if (subtask != m_subagentRecords.end() && subtask->isolation == u"acp"_s) {
+            if (result.name == subtaskToolName()) {
+                subtask->status = result.interrupted ? u"interrupted"_s : result.cancelled ? u"cancelled"_s : result.ok ? u"ok"_s : u"failed"_s;
+                subtask->summary = bounded.output.left(8000);
+                subtask->finishedAtMs = QDateTime::currentMSecsSinceEpoch();
+                pruneSubagentRecords();
+            } else {
+                m_subagentRecords.erase(subtask);
+            }
+        }
 
         ChatMessage toolMsg;
         toolMsg.role = ChatMessage::Role::Tool;
@@ -5434,7 +5453,7 @@ void AgentLoop::appendCancelledToolResults()
         for (const QJsonValue &value : message.toolCalls) {
             const QJsonObject object = value.toObject();
             const QString id = object.value(u"id"_s).toString();
-            if (id.isEmpty() || answered.contains(id)) {
+            if (id.isEmpty() || answered.contains(id) || m_acp.hasRunningSubagent(id)) {
                 continue;
             }
             ChatMessage toolMessage;
@@ -7852,6 +7871,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
 
             if (child->cancelRequested()) {
                 result.output = u"Subtask cancelled by the user before it finished."_s;
+                result.rawOutput = result.output;
             } else if (state->ok) {
                 // The last turn that said something wins; when no turn
                 // produced a final text, the streamed text is the report.
@@ -7860,6 +7880,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
                     answer = u"The sub-agent finished without producing a visible answer."_s;
                 }
                 record.summary = answer.left(kMaxSubagentSummaryChars);
+                result.rawOutput = answer;
                 if (state->includeTranscript) {
                     answer += subtaskLog(state->log, state->toolCount);
                 }
@@ -7874,6 +7895,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
             } else {
                 record.summary = state->error.left(kMaxSubagentSummaryChars);
                 result.output = u"Sub-agent failed: %1"_s.arg(state->error);
+                result.rawOutput = result.output;
                 if (state->includeTranscript) {
                     result.output += subtaskLog(state->log, state->toolCount);
                 }
@@ -7947,6 +7969,47 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
     child->start(task);
 }
 
+void AgentLoop::appendAcpSubtaskCall(const QString &id, const QString &arguments)
+{
+    ChatMessage call;
+    call.role = ChatMessage::Role::Assistant;
+    call.toolCalls.append(QJsonObject{
+        {u"id"_s, id},
+        {u"type"_s, u"function"_s},
+        {u"function"_s, QJsonObject{{u"name"_s, subtaskToolName()}, {u"arguments"_s, arguments}}},
+    });
+    appendMessage(call);
+}
+
+void AgentLoop::recordAcpSubtaskRequest(const PermissionRequest &request)
+{
+    if (request.toolName != subtaskToolName()) {
+        return;
+    }
+    SubagentRecord &record = m_subagentRecords[request.toolCallId];
+    if (record.taskId.isEmpty() || record.status != u"running"_s) {
+        record = {};
+        record.taskId = request.toolCallId;
+        record.agentId = request.acpSubagentSessionId;
+        record.isolation = u"acp"_s;
+        record.startedAtMs = QDateTime::currentMSecsSinceEpoch();
+        if (!request.acpSubagentSessionId.isEmpty()) {
+            appendAcpSubtaskCall(request.toolCallId, request.details);
+        }
+    }
+    const QJsonObject args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+    record.agentName = firstStringToolArgument(args, {u"agent"_s, u"subagent_type"_s, u"agent_type"_s, u"subagent"_s, u"name"_s});
+    record.modeId = firstStringToolArgument(args, {u"mode"_s});
+    const QString task = firstStringToolArgument(args, {u"prompt"_s, u"message"_s, u"task"_s, u"description"_s});
+    if (!task.isEmpty()) {
+        record.description = task.left(64 * 1024);
+    } else if (record.description.isEmpty() && canonicalToolName(request.summary) != subtaskToolName()
+               && request.summary != request.originalToolName) {
+        record.description = request.summary.left(8192);
+    }
+    pruneSubagentRecords();
+}
+
 void AgentLoop::handleAcpHostTool(const QString &toolName,
                                   const QJsonObject &params,
                                   const QString &trackedToolCallId,
@@ -7974,11 +8037,22 @@ void AgentLoop::handleAcpHostTool(const QString &toolName,
 
     const bool emitCard = trackedToolCallId.isEmpty();
     if (emitCard) {
+        if (toolName == subtaskToolName()) {
+            appendAcpSubtaskCall(call.id, call.argumentsJson);
+        }
         Q_EMIT toolStarted(describeTool(call));
     }
 
-    auto finish = [this, done, emitCard](const ToolResult &result) {
+    auto finish = [this, done, emitCard, toolName](const ToolResult &result) {
         if (emitCard) {
+            if (toolName == subtaskToolName()) {
+                ChatMessage tool;
+                tool.role = ChatMessage::Role::Tool;
+                tool.toolCallId = result.toolCallId;
+                tool.name = toolName;
+                tool.content = result.rawOutput.isEmpty() ? result.output : result.rawOutput;
+                appendMessage(tool);
+            }
             Q_EMIT toolFinished(result);
         }
         if (done) {
@@ -8053,6 +8127,10 @@ void AgentLoop::handleAcpHostTool(const QString &toolName,
 
 void AgentLoop::cancelSubtask(const QString &taskId)
 {
+    if (m_acp.hasRunningSubagent(taskId)) {
+        m_acp.cancelSubagent(taskId);
+        return;
+    }
     if (taskId.isEmpty()) {
         const QList<AgentLoop *> children = m_activeSubtasks.values();
         const QStringList ids = m_activeSubtasks.keys();
@@ -8239,6 +8317,12 @@ void AgentLoop::resolvePermission(PermissionDecision decision, const QString &to
             }
             return;
         }
+    }
+    if (!toolCallId.isEmpty() && usesAcpNative(m_settings)
+        && m_acp.pendingSubagentPermissionCallId() == toolCallId
+        && (!m_busy || m_waitingRequest.toolCallId != toolCallId)) {
+        m_acp.resolvePermission(decision, toolCallId);
+        return;
     }
     if (!m_busy || m_state != State::WaitingForPermission || m_waitingCall.name.isEmpty()) {
         return;

@@ -667,6 +667,8 @@ private:
     // the check stats every node.
     void applyProjectGraph(bool checkStale = false);
     void pruneSubagentRecords();
+    void recordAcpSubtaskRequest(const PermissionRequest &request);
+    void appendAcpSubtaskCall(const QString &id, const QString &arguments);
 
     Settings m_settings;
     QString m_workspace;

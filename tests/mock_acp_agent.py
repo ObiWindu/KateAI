@@ -161,8 +161,8 @@ def call_client(method, params):
     return wait_for_client_reply(request_no_wait(method, params))
 
 
-def session_update(update):
-    notify("session/update", {"sessionId": SESSION_ID, "update": update})
+def session_update(update, session_id=SESSION_ID):
+    notify("session/update", {"sessionId": session_id, "update": update})
 
 
 def request_no_wait(method, params):
@@ -218,6 +218,71 @@ def handle_prompt(request_id, params):
     ]
     text = "\n".join(texts)
     user_text = texts[0] if texts else ""
+
+    if SCENARIO == "subagent-sessions":
+        def announce(child, title, state, **fields):
+            session_update(dict(sessionUpdate="subagent_update", sessionId=child,
+                                title=title, state=state, **fields))
+
+        def text_block(text):
+            return {"type": "text", "text": text}
+
+        for child, title in (("scout", "Scout"), ("reviewer", "Reviewer")):
+            announce(child, title, {"state": "running"},
+                     capabilities={"cancel": {}} if child == "reviewer" else {})
+            session_update({"sessionUpdate": "session_message", "messageId": "task",
+                            "senderSessionId": SESSION_ID, "recipientSessionId": child,
+                            "content": [text_block(f"Check the {child} assignment.")]}, child)
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "shared-id",
+                            "status": "in_progress", "title": f"Inspecting {child} files"}, child)
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "shared-id",
+                            "status": "in_progress",
+                            "content": [{"type": "content", "content": text_block(f"Read {child} data.\n")}]}, child)
+            session_update({"sessionUpdate": "agent_message_chunk",
+                            "content": text_block(f"Live {child} finding.")}, child)
+
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "spawn", "title": "spawn_agent",
+                        "kind": "other", "status": "in_progress"})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "spawn", "status": "completed",
+                        "content": [{"type": "session", "sessionId": "scout"}]})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": text_block("Wrong session")}, "stale")
+        session_update({"sessionUpdate": "agent_message_chunk", "content": text_block("Parent response.")})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "flat-subagent":
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "task", "title": "task",
+                        "kind": "other", "status": "pending", "rawInput": {}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "task", "status": "in_progress",
+                        "rawInput": {"subagent_type": "Explorer", "description": "Investigate the parser"}})
+        meta = {"claudeCode": {"parentToolUseId": "task", "toolName": "Read"}}
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read",
+                        "title": "Reading parser.cpp", "status": "in_progress", "_meta": meta})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"})
+        session_update({"sessionUpdate": "agent_message_chunk", "_meta": meta,
+                        "content": {"type": "text", "text": "Found the parser."}})
+        time.sleep(0.8)
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "task", "status": "completed",
+                        "rawOutput": {"result": "The parser handles multiline input."}})
+        session_update({"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Parent response."}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "host-subagent":
+        if user_text == "Delegate through Kate.":
+            response = call_client("_kateai/new_task", {"sessionId": SESSION_ID,
+                                   "agent": "scout", "description": "Locate the parser"})
+            answer = (response.get("result") or {}).get("content", "Delegation failed.")
+        else:
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "read", "name": "read",
+                            "title": "Reading parser.cpp", "status": "in_progress"})
+            time.sleep(0.5)
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"})
+            answer = "The parser lives in parser.cpp."
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
 
     if SCENARIO == "agy-protocol":
         # Verify null-id notification is ignored cleanly as a notification,
@@ -1698,6 +1763,15 @@ def handle(message):
     elif method == "session/prompt":
         handle_prompt(request_id, params)
     elif method == "session/cancel":
+        if SCENARIO == "subagent-sessions" and params.get("sessionId") == "reviewer":
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "reviewer",
+                            "state": {"state": "idle", "stopReason": "cancelled"}})
+            session_update({"sessionUpdate": "session_message", "messageId": "report", "senderSessionId": "scout",
+                            "recipientSessionId": SESSION_ID, "content": [{"type": "text", "text": "Scout final"}]}, "scout")
+            session_update({"sessionUpdate": "session_message_chunk",
+                            "content": {"type": "text", "text": " report."}}, "scout")
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "scout",
+                            "state": {"state": "idle", "stopReason": "end_turn"}})
         return
     else:
         if request_id is not None:

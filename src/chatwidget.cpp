@@ -1214,6 +1214,10 @@ ChatWidget::ChatWidget(QWidget *parent)
     // Tool visibility signals (Zed-style inline tool-call cards)
     connect(&m_agent, &AgentLoop::toolStarted, this, [this](const PermissionRequest &request) {
         scheduleSessionSave();
+        if (!request.acpSubagentSessionId.isEmpty()) {
+            updateAcpSubtaskCard(request);
+            return;
+        }
         freezeStreaming();
         m_workingLabelBase = workingLabelForTool(request.toolName, request, m_agent.workspace());
         setWorkingIndicator(true);
@@ -1230,38 +1234,10 @@ ChatWidget::ChatWidget(QWidget *parent)
         // ACP _kateai/new_task) and an ACP agent's built-in task/subagent tool
         // get a live sub-agent card.
         if (canonicalToolName(request.toolName) == subtaskToolName()) {
-            auto *subtaskWidget = new SubtaskWidget(request.toolCallId, m_intentDock);
-            connect(subtaskWidget, &SubtaskWidget::cancelRequested, this, [this](const QString &taskId) {
-                m_agent.cancelSubtask(taskId);
-            });
-            wireSubtaskWorktreeActions(subtaskWidget);
-            m_subtaskWidgets.insert(request.toolCallId, subtaskWidget);
-            m_subtaskOrder.append(subtaskWidget);
-            // Where the sub-agent's card belongs in the transcript once it
-            // retires: right below whatever was last when it started.
-            m_subtaskAnchors.insert(request.toolCallId, lastTranscriptContentWidget());
-            addIntentWidget(subtaskWidget);
-            // For an ACP agent's own task/subagent tool (where Kate does not
-            // own the child AgentLoop), initialize the card immediately from
-            // the tool call arguments so it shows the agent name, mode, task,
-            // and live progress instead of waiting for subtaskStarted(). If
-            // Kate's own _kateai/new_task handler starts right after,
-            // subtaskStarted() overwrites this with the exact team profile.
-            if (usesAcpNative(m_settings) && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
-                QString agentName;
-                QString modeId;
-                QString desc;
-                const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-                if (argsDoc.isObject()) {
-                    const QJsonObject args = argsDoc.object();
-                    agentName = firstStringToolArgument(args, {u"agent"_s, u"subagent_type"_s, u"subagent"_s, u"name"_s});
-                    modeId = firstStringToolArgument(args, {u"mode"_s});
-                    desc = firstStringToolArgument(args, {u"description"_s, u"prompt"_s, u"task"_s});
-                }
-                if (desc.isEmpty() && request.summary != request.toolName && request.summary != request.originalToolName) {
-                    desc = request.summary;
-                }
-                subtaskWidget->startAgent(agentName, modeId, desc);
+            if (m_agent.subagent(request.toolCallId).isolation == u"acp"_s) {
+                updateAcpSubtaskCard(request);
+            } else {
+                ensureSubtaskCard(request.toolCallId);
             }
             return;
         }
@@ -1412,8 +1388,16 @@ ChatWidget::ChatWidget(QWidget *parent)
                 }
             }
         }
-        if (auto *subtaskWidget = m_subtaskWidgets.value(result.toolCallId)) {
-            subtaskWidget->finishAgent(result);
+        if (SubtaskWidget *subtaskWidget = m_subtaskWidgets.value(result.toolCallId)) {
+            const auto pending = m_pendingProgress.take(result.toolCallId);
+            if (!pending.isEmpty()) {
+                subtaskWidget->setPartialOutput(pending);
+            }
+            ToolResult display = result;
+            if (!result.rawOutput.isEmpty()) {
+                display.output = result.rawOutput;
+            }
+            subtaskWidget->finishAgent(display);
             // Done: the card no longer needs the user's attention, so hand it
             // back to the transcript instead of letting it sit above the
             // input. It returns to where the sub-agent started, so the thread
@@ -1525,12 +1509,16 @@ ChatWidget::ChatWidget(QWidget *parent)
                 }
             }
         } else if (canonical == subtaskToolName()) {
-            if (auto *subtask = m_subtaskWidgets.value(request.toolCallId);
-                subtask && subtask->isRunning() && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
-                if (!request.summary.isEmpty() && request.summary != request.toolName
-                    && request.summary != request.originalToolName) {
-                    subtask->appendActivity(request.summary, false);
-                }
+            if (m_agent.subagent(request.toolCallId).isolation == u"acp"_s) {
+                updateAcpSubtaskCard(request);
+            }
+        } else if (canonical == u"delegate"_s && m_subtaskDock) {
+            if (SubtaskWidget *card = m_subtaskWidgets.value(request.toolCallId)) {
+                m_subtaskDock->removeCard(card);
+                releaseVirtualTranscriptWidget(card);
+                card->hide();
+                card->deleteLater();
+                updateIntentDockVisibility();
             }
         }
 
@@ -1773,6 +1761,7 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
 
     connect(&m_agent, &AgentLoop::turnFinished, this, [this]() {
+        const QString childApproval = m_agent.acpClient()->pendingSubagentPermissionCallId();
         // Freeze the live card first, whatever ended the turn. A stop does
         // not emit assistantFinished, so without this the streaming card
         // stays active: the thinking pacer and the coalesced render timer
@@ -1781,7 +1770,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         // sits in the middle of the transcript, above the newer user
         // message, breaking the time order of the whole thread.
         freezeStreaming();
-        m_prompt->setEnabled(true);
+        m_prompt->setEnabled(childApproval.isEmpty());
         updateSendButtonState();
         m_prompt->setFocus();
         setThinkingIndicator(false);
@@ -1792,7 +1781,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         // settle whatever is left as cancelled.
         for (auto it = m_toolCallWidgets.begin(); it != m_toolCallWidgets.end(); ++it) {
             ToolCallWidget *card = it.value();
-            if (card && card->isRunning()) {
+            if (card && card->isRunning() && it.key() != childApproval) {
                 ToolResult cancelled;
                 cancelled.toolCallId = it.key();
                 cancelled.name = card->toolName();
@@ -1805,18 +1794,23 @@ ChatWidget::ChatWidget(QWidget *parent)
         // Keep the ACP questions that are still answerable beyond this turn.
         const QString backgroundQuestion = m_agent.acpClient()->pendingBackgroundQuestionId();
         clearQuestionCards(backgroundQuestion.isEmpty() ? m_agent.pendingAcpToolQuestionId() : backgroundQuestion);
-        // A queued approval belonged to a turn that has ended; there is no
-        // request left to route its answer to.
-        m_queuedPermissionRequests.clear();
-        if (ToolCallWidget *card = m_toolCallWidgets.value(m_activePermissionCallId)) {
-            card->cancelApproval();
+        // ACP children can keep working and awaiting approval after the
+        // parent returns its answer.
+        m_queuedPermissionRequests.removeIf([&childApproval](const PermissionRequest &request) {
+            return request.toolCallId != childApproval;
+        });
+        if (m_activePermissionCallId != childApproval) {
+            if (ToolCallWidget *card = m_toolCallWidgets.value(m_activePermissionCallId)) {
+                card->cancelApproval();
+            }
+            m_activePermissionCallId.clear();
+            showNextQueuedPermission();
         }
-        m_activePermissionCallId.clear();
         // Tool payloads that never produced a result are no longer routable;
         // drop them instead of retaining one entry per aborted call.
         m_subtaskQuestionTaskIds.clear();
         m_pendingSuggestions.clear();
-        m_pendingProgress.clear();
+        flushToolProgress();
         // An edit whose result never arrived can no longer be reviewed. Drop
         // the snapshot now instead of retaining a full old file until the next
         // conversation switch.
@@ -1870,20 +1864,8 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
     connect(&m_agent, &AgentLoop::subtaskStarted, this, [this](const QString &taskId, const QString &agentId, const QString &agentName, const QString &modeId, const QString &description) {
         Q_UNUSED(agentId)
-        // Create the card on demand if it was not already created in toolStarted
-        // (for example, a forked skill launched under the "skill" tool name).
-        SubtaskWidget *widget = m_subtaskWidgets.value(taskId);
-        if (!widget) {
-            widget = new SubtaskWidget(taskId, m_intentDock);
-            connect(widget, &SubtaskWidget::cancelRequested, this, [this](const QString &id) {
-                m_agent.cancelSubtask(id);
-            });
-            wireSubtaskWorktreeActions(widget);
-            m_subtaskWidgets.insert(taskId, widget);
-            m_subtaskOrder.append(widget);
-            m_subtaskAnchors.insert(taskId, lastTranscriptContentWidget());
-            addIntentWidget(widget);
-        }
+        SubtaskWidget *widget = ensureSubtaskCard(taskId);
+        widget->setCanCancel(true);
         widget->startAgent(agentName, modeId, description);
         m_turnStatus->setSubtaskCount(m_agent.runningSubtaskCount());
         updateTeamButton();
@@ -1903,7 +1885,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         if (auto *widget = m_subtaskWidgets.value(taskId)) {
             widget->setPartialOutput(partial);
         }
-        forceScrollToBottom();
+        scrollToBottom();
     });
     connect(&m_agent, &AgentLoop::subtaskFinished, this, [this](const QString &taskId, bool ok) {
         Q_UNUSED(taskId)
@@ -6686,6 +6668,47 @@ void ChatWidget::retirePermissionRequest(const QString &toolCallId)
     QTimer::singleShot(0, this, &ChatWidget::showNextQueuedPermission);
 }
 
+SubtaskWidget *ChatWidget::ensureSubtaskCard(const QString &taskId)
+{
+    if (SubtaskWidget *card = m_subtaskWidgets.value(taskId); card && m_subtaskAnchors.contains(taskId)) {
+        return card;
+    }
+    QWidget *anchor = lastTranscriptContentWidget();
+    if (ToolCallWidget *tool = m_toolCallWidgets.value(taskId)) {
+        const int index = m_transcriptLayout->indexOf(tool);
+        if (index >= 0) {
+            anchor = index > 0 ? m_transcriptLayout->itemAt(index - 1)->widget() : nullptr;
+            m_transcriptLayout->removeWidget(tool);
+        }
+        releaseVirtualTranscriptWidget(tool);
+        tool->hide();
+        tool->deleteLater();
+    }
+    auto *card = new SubtaskWidget(taskId, m_intentDock);
+    connect(card, &SubtaskWidget::cancelRequested, this, [this](const QString &id) {
+        m_agent.cancelSubtask(id);
+    });
+    wireSubtaskWorktreeActions(card);
+    m_subtaskWidgets.insert(taskId, card);
+    m_subtaskOrder.append(card);
+    m_subtaskAnchors.insert(taskId, anchor);
+    addIntentWidget(card);
+    return card;
+}
+
+void ChatWidget::updateAcpSubtaskCard(const PermissionRequest &request)
+{
+    const SubagentRecord record = m_agent.subagent(request.toolCallId);
+    const bool nativeSession = !request.acpSubagentSessionId.isEmpty();
+    SubtaskWidget *card = ensureSubtaskCard(request.toolCallId);
+    card->setCanCancel(request.canCancelSubagent);
+    card->startAgent(record.agentName, record.modeId, record.description);
+    if (!nativeSession && request.summary != record.description
+        && request.summary != request.toolName && request.summary != request.originalToolName) {
+        card->appendActivity(request.summary, false);
+    }
+}
+
 void ChatWidget::wireSubtaskWorktreeActions(SubtaskWidget *subtaskWidget)
 {
     if (!subtaskWidget) {
@@ -6745,7 +6768,7 @@ void ChatWidget::markRunningSubtasksAbandoned()
     bool changed = false;
     const QList<QPointer<SubtaskWidget>> cards = m_subtaskOrder;
     for (const QPointer<SubtaskWidget> &card : cards) {
-        if (!card || !card->isRunning()) {
+        if (!card || !card->isRunning() || m_agent.acpClient()->hasRunningSubagent(card->taskId())) {
             continue;
         }
         card->markAbandoned(i18n("Stopped when the turn ended."));
@@ -7918,22 +7941,24 @@ void ChatWidget::rebuildTranscript()
             connect(subtaskWidget, &SubtaskWidget::cancelRequested, this, [this, liveTaskId](const QString &) {
                 m_agent.cancelSubtask(liveTaskId);
             });
-            const QString agentName = restoredArgs.value(u"agent"_s).toString();
-            subtaskWidget->startAgent(agentName.isEmpty() ? i18n("Sub-agent") : agentName,
-                                      restoredArgs.value(u"mode"_s).toString(),
-                                      restoredArgs.value(u"description"_s).toString());
-            if (!m_subtaskWidgets.contains(widgetKey)) {
+            const SubagentRecord restoredRecord = m_agent.subagent(spec.id);
+            subtaskWidget->startAgent(restoredRecord.agentName.isEmpty() ? restoredArgs.value(u"agent"_s).toString() : restoredRecord.agentName,
+                                      restoredRecord.modeId.isEmpty() ? restoredArgs.value(u"mode"_s).toString() : restoredRecord.modeId,
+                                      restoredRecord.description.isEmpty() ? restoredArgs.value(u"description"_s).toString() : restoredRecord.description);
+            if (!m_subtaskWidgets.value(widgetKey)) {
                 m_subtaskWidgets.insert(widgetKey, subtaskWidget);
             }
             m_subtaskOrder.append(subtaskWidget);
-            const SubagentRecord restoredRecord = m_agent.subagent(spec.id);
             if (spec.hasResult) {
                 ToolResult result;
                 result.toolCallId = widgetKey;
                 result.name = spec.resultName.isEmpty() ? toolName : spec.resultName;
                 result.output = spec.output;
-                result.cancelled = restoredResultWasCancelled(spec.output);
-                result.ok = !result.cancelled && !spec.output.contains(u"STATUS: failure"_s);
+                const bool recordedOutcome = !restoredRecord.taskId.isEmpty() && restoredRecord.status != u"running"_s;
+                result.cancelled = recordedOutcome ? restoredRecord.status == u"cancelled"_s : restoredResultWasCancelled(spec.output);
+                result.interrupted = recordedOutcome && restoredRecord.status == u"interrupted"_s;
+                result.ok = recordedOutcome ? restoredRecord.status == u"ok"_s
+                                            : !result.cancelled && !spec.output.contains(u"STATUS: failure"_s);
                 subtaskWidget->finishAgent(result);
                 restoreSubtaskWorktree(subtaskWidget, restoredRecord);
                 // A restored sub-agent that already reported back belongs to
@@ -7943,7 +7968,10 @@ void ChatWidget::rebuildTranscript()
                 subtaskWidget->setHeightBudget(0);
                 appendTranscriptWidget(subtaskWidget);
                 subtaskWidget->show();
-            } else if (m_agent.runningSubtaskIds().contains(spec.id)) {
+            } else if (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id)) {
+                if (restoredRecord.isolation == u"acp"_s) {
+                    subtaskWidget->setCanCancel(m_agent.acpClient()->canCancelSubagent(spec.id));
+                }
                 // Still running (a rebuild during the turn): the card below
                 // whatever was placed just before it in the rebuild order,
                 // which is the position it ran in.
@@ -8191,7 +8219,8 @@ void ChatWidget::rebuildTranscript()
                     entry.toolKeys.append(spec.widgetKey);
                 }
                 entry.estimatedHeight += spec.output.size() > 0 || spec.hasResult ? 130 : 90;
-                if (canonical == subtaskToolName() && m_agent.runningSubtaskIds().contains(spec.id)) {
+                if (canonical == subtaskToolName()
+                    && (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id))) {
                     entry.pinned = true;
                 }
             }

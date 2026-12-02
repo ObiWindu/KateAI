@@ -20,6 +20,7 @@
 #include "chatwidget.h"
 #include "sessionstoreisolation.h"
 #include "settings.h"
+#include "subtaskwidget.h"
 #include "toolcallwidget.h"
 #include "todowidget.h"
 #include "questionwidget.h"
@@ -163,6 +164,34 @@ private:
         delete m_widget;
         m_widget = nullptr;
         m_workspace.reset();
+    }
+
+    void startAcpSubagentScenario(const QString &scenario)
+    {
+        setup();
+        const QString mock = QFINDTESTDATA("mock_acp_agent.py");
+        QVERIFY(!mock.isEmpty());
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.apiFormat = ApiFormat::AcpNative;
+        settings.acpAgentId = u"custom"_s;
+        settings.acpCommand = python3Command();
+        settings.acpArgs = u"\"%1\" %2"_s.arg(mock, scenario);
+        settings.agentMode = u"code"_s;
+        settings.sandbox = SandboxProfile::Off;
+        settings.permissionMode = PermissionMode::AlwaysApprove;
+        settings.checkpointsEnabled = false;
+        m_widget->setSettings(settings);
+    }
+
+    SubtaskWidget *findSubagent(const QString &name) const
+    {
+        for (SubtaskWidget *card : m_widget->findChildren<SubtaskWidget *>()) {
+            if (card->displayName() == name) {
+                return card;
+            }
+        }
+        return nullptr;
     }
 
 private Q_SLOTS:
@@ -560,6 +589,92 @@ private Q_SLOTS:
         QCOMPARE(reply.first().first().toString(), u"accept:None of the above:Use a staged rollout."_s);
         QVERIFY(question->isAnswered());
         QCOMPARE(body->toPlainText(), u"Which strategy should I use?"_s);
+    }
+
+    void acpSubagentSessionsKeepStreamingAfterTheParentTurn()
+    {
+        startAcpSubagentScenario(u"subagent-sessions"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Run two workers."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent response."_s);
+
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 2);
+        auto *scout = findSubagent(u"Scout"_s);
+        auto *reviewer = findSubagent(u"Reviewer"_s);
+        QVERIFY(scout && scout->isRunning());
+        QVERIFY(reviewer && reviewer->isRunning());
+        auto *scoutBody = scout->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        auto *reviewerBody = reviewer->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_COMPARE(scoutBody->toPlainText(), u"Live scout finding."_s);
+        QTRY_COMPARE(reviewerBody->toPlainText(), u"Live reviewer finding."_s);
+        auto *activity = scout->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QTRY_VERIFY(activity->toPlainText().contains(u"Read scout data."_s));
+        QVERIFY(!activity->toPlainText().contains(u"reviewer"_s));
+        QVERIFY(scout->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden());
+        auto *cancel = reviewer->findChild<QPushButton *>(u"subtaskCancel"_s);
+        QVERIFY(!cancel->isHidden());
+        cancel->click();
+        QTRY_VERIFY(!scout->isRunning() && !reviewer->isRunning());
+        QCOMPARE(scoutBody->toPlainText(), u"Scout final report."_s);
+        QVERIFY(reviewer->statusText().startsWith(u"Cancelled"_s));
+        auto *task = scout->findChild<QPushButton *>(u"subtaskTaskToggle"_s);
+        task->click();
+        QCOMPARE(scoutBody->toPlainText(), u"Check the scout assignment."_s);
+        task->click();
+        QCOMPARE(scoutBody->toPlainText(), u"Scout final report."_s);
+
+        m_widget->rebuildTranscript();
+        scout = findSubagent(u"Scout"_s);
+        reviewer = findSubagent(u"Reviewer"_s);
+        QVERIFY(scout && reviewer);
+        QCOMPARE(scout->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Scout final report."_s);
+        QVERIFY(reviewer->statusText().startsWith(u"Cancelled"_s));
+    }
+
+    void acpLegacyTaskUpdatesUseTheSameCard()
+    {
+        startAcpSubagentScenario(u"flat-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Delegate the parser investigation."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Explorer"_s), 10000);
+        auto *card = findSubagent(u"Explorer"_s);
+        QVERIFY(card->isRunning());
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_COMPARE(body->toPlainText(), u"Found the parser."_s);
+        QVERIFY(card->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Reading parser.cpp"_s));
+        QVERIFY(card->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden());
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent response."_s);
+        QCOMPARE(body->toPlainText(), u"The parser handles multiline input."_s);
+        QCOMPARE(card->description(), u"Investigate the parser"_s);
+    }
+
+    void acpHostedNewTaskKeepsItsCardAndResult()
+    {
+        startAcpSubagentScenario(u"host-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate through Kate."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 15000);
+        const auto cards = m_widget->findChildren<SubtaskWidget *>();
+        QCOMPARE(cards.size(), 1);
+        QVERIFY(!cards.first()->isRunning());
+        QCOMPARE(cards.first()->description(), u"Locate the parser"_s);
+        QVERIFY(cards.first()->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Reading parser.cpp"_s));
+        QVERIFY(cards.first()->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText().contains(u"The parser lives in parser.cpp."_s));
+
+        m_widget->rebuildTranscript();
+        const auto restored = m_widget->findChildren<SubtaskWidget *>();
+        QCOMPARE(restored.size(), 1);
+        QVERIFY(restored.first()->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText().contains(u"The parser lives in parser.cpp."_s));
     }
 
     // A user turn is shown verbatim so long or structured prompts keep every
