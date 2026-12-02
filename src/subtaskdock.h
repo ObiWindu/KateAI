@@ -11,6 +11,7 @@
 
 class QHBoxLayout;
 class QPushButton;
+class QScrollArea;
 class QVBoxLayout;
 
 namespace KateAi
@@ -72,6 +73,7 @@ private:
     };
     QList<Entry> m_cards;
     QPointer<SubtaskWidget> m_active;
+    QScrollArea *m_tabScroll = nullptr;
     QWidget *m_tabRow = nullptr;
     QHBoxLayout *m_tabLayout = nullptr;
     QVBoxLayout *m_cardLayout = nullptr;

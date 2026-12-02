@@ -20,6 +20,7 @@
 #include <QString>
 
 #include <functional>
+#include <memory>
 
 class QShortcut;
 class QTimer;
@@ -154,8 +155,7 @@ private:
     struct ViewAttachment
     {
         QPointer<KTextEditor::View> view;
-        QList<QMetaObject::Connection> documentConnections;
-        QMetaObject::Connection cursorConnection;
+        QMetaObject::Connection documentConnection;
         QPointer<DebugInlineNoteProvider> debugNoteProvider;
         QPointer<AiEditAnnotationModel> annotationModel;
     };
@@ -182,7 +182,7 @@ private:
     DebugProvider *m_debug = nullptr;
     QList<QMetaObject::Connection> m_debugConnections;
     GhostNoteProvider *m_noteProvider = nullptr;
-    EditHintProvider *m_hintProvider = nullptr;
+    std::unique_ptr<EditHintProvider> m_hintProvider;
     AiCompletionModel *m_popupModel = nullptr;
 
     bool m_debugPaused = false;

@@ -120,6 +120,7 @@ public:
     explicit GhostNoteProvider(EditorAssist *assist)
         : m_assist(assist)
     {
+        setParent(assist);
     }
 
     QList<int> inlineNotes(int line) const override
@@ -464,7 +465,7 @@ EditorAssist::EditorAssist(QObject *parent)
     , m_engine(new CompletionEngine(this))
     , m_editRanges(new EditRangeTracker(this))
     , m_noteProvider(new GhostNoteProvider(this))
-    , m_hintProvider(new EditHintProvider(this))
+    , m_hintProvider(std::make_unique<EditHintProvider>(this))
     , m_popupModel(new AiCompletionModel(this))
     , m_autoTimer(new QTimer(this))
 {
@@ -507,7 +508,7 @@ EditorAssist::~EditorAssist()
             if (attachment.debugNoteProvider) {
                 attachment.view->unregisterInlineNoteProvider(attachment.debugNoteProvider);
             }
-            attachment.view->unregisterTextHintProvider(m_hintProvider);
+            attachment.view->unregisterTextHintProvider(m_hintProvider.get());
             if (attachment.annotationModel
                 && attachment.view->annotationModel() == attachment.annotationModel) {
                 attachment.view->setAnnotationModel(nullptr);
@@ -661,41 +662,45 @@ void EditorAssist::attachView(KTextEditor::View *view)
     auto *debugNotes = new DebugInlineNoteProvider(this, view);
     view->registerInlineNoteProvider(m_noteProvider);
     view->registerInlineNoteProvider(debugNotes);
-    view->registerTextHintProvider(m_hintProvider);
+    view->registerTextHintProvider(m_hintProvider.get());
     view->setTextHintDelay(kTextHintDelayMs);
 
     ViewAttachment attachment;
     attachment.view = view;
     attachment.debugNoteProvider = debugNotes;
-    attachment.cursorConnection =
-        connect(view, &KTextEditor::View::cursorPositionChanged, this, [this, view]() {
-            // A suggestion only ever belongs to the position it was built at.
-            if (hasSuggestion()
-                && CompletionEngine::isStale(m_suggestionContext,
-                                             view->cursorPosition().line(),
-                                             view->cursorPosition().column())) {
-                clearSuggestion();
-            }
-        });
+    connect(view, &KTextEditor::View::cursorPositionChanged, this, [this, view]() {
+        // A suggestion only ever belongs to the position it was built at.
+        if (hasSuggestion()
+            && CompletionEngine::isStale(m_suggestionContext,
+                                         view->cursorPosition().line(),
+                                         view->cursorPosition().column())) {
+            clearSuggestion();
+        }
+    });
     // Any typing invalidates a showing suggestion and (in auto mode) starts
     // the idle timer.
     if (KTextEditor::Document *document = view->document()) {
-        attachment.documentConnections.append(
-            connect(document, &KTextEditor::Document::textChanged, this, [this, view]() {
+        const QPointer<KTextEditor::View> guardedView(view);
+        attachment.documentConnection =
+            connect(document, &KTextEditor::Document::textChanged, this, [this, guardedView]() {
+                if (!guardedView) {
+                    return;
+                }
                 clearSuggestion();
-                scheduleAutoTrigger(view);
-            }));
+                scheduleAutoTrigger(guardedView);
+            });
     }
     if (m_annotationGutterEnabled) {
         applyAnnotationGutter(attachment);
     }
-    // A destroyed view otherwise leaves a permanent attachment entry (with
-    // dead connection handles) for the rest of the editor session.
+    // The document and EditorAssist can both outlive this view.
     connect(view, &QObject::destroyed, this, [this, view]() {
         for (int i = m_attachments.size() - 1; i >= 0; --i) {
-            if (m_attachments.at(i).view.isNull()
-                || m_attachments.at(i).view.data() == view) {
-                m_attachments.removeAt(i);
+            if (m_attachments.at(i).view.isNull() || m_attachments.at(i).view.data() == view) {
+                const ViewAttachment closed = m_attachments.takeAt(i);
+                disconnect(closed.documentConnection);
+                delete closed.debugNoteProvider.data();
+                delete closed.annotationModel.data();
             }
         }
     });

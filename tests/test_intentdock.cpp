@@ -16,6 +16,7 @@
 #include <QApplication>
 #include <QColor>
 #include <QLabel>
+#include <QLayout>
 #include <QPushButton>
 #include <QTest>
 #include <QTextBrowser>
@@ -45,23 +46,23 @@ private Q_SLOTS:
     void testAgentTaskCardStaysCompact()
     {
         SubtaskWidget widget(u"task-2"_s);
+        widget.startAgent(u"Reviewer"_s, u"code"_s, u"Review the diff"_s);
+        widget.resize(480, widget.sizeHint().height());
+        widget.show();
+        QApplication::processEvents();
 
-        const QString style = widget.styleSheet();
-        // 10px padding was the old transcript-sized card; the docked variant
-        // keeps well under that.
-        QVERIFY2(!style.contains(u"10px"_s), qPrintable(style));
+        const QMargins padding = widget.layout()->contentsMargins();
+        QVERIFY(padding.left() < 10 && padding.right() < 10 && padding.top() < 10 && padding.bottom() < 10);
 
-        // The header row is the part always on screen, so that is what has to
-        // stay small: 11px title, 10px status.
-        QVERIFY2(findLabelStyle(widget, QStringLiteral("font-size: 11px; font-weight: 600")),
-                 qPrintable(style));
-        QVERIFY2(findLabelStyle(widget, QStringLiteral("font-size: 10px;")), qPrintable(style));
+        const auto *title = widget.findChild<QLabel *>(u"subtaskTitle"_s);
+        const auto *status = widget.findChild<QLabel *>(u"subtaskStatus"_s);
+        const auto *cancel = widget.findChild<QPushButton *>(u"subtaskCancel"_s);
+        QVERIFY(title && status && cancel);
+        QVERIFY(title->isVisible() && status->isVisible() && cancel->isVisible());
 
-        // The Cancel button is the reason the card lives in the dock; it has
-        // to stay short enough not to dominate the strip.
-        auto *cancel = widget.findChild<QPushButton *>();
-        QVERIFY(cancel);
-        QVERIFY2(cancel->maximumHeight() <= 22, qPrintable(QString::number(cancel->maximumHeight())));
+        const QRect header = title->geometry().united(status->geometry()).united(cancel->geometry());
+        QVERIFY2(header.height() <= 22,
+                 qPrintable(QStringLiteral("The running card header is %1 px tall").arg(header.height())));
     }
 
     void testAgentTaskCardActuallyPaintsItsBackground()
@@ -234,17 +235,6 @@ private Q_SLOTS:
     }
 
 private:
-    static bool findLabelStyle(const QWidget &root, const QString &needle)
-    {
-        const auto labels = root.findChildren<QLabel *>();
-        for (const QLabel *label : labels) {
-            if (label->styleSheet().contains(needle)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     static bool hasVisibleLabelContaining(QWidget &root, const QString &needle)
     {
         const auto labels = root.findChildren<QLabel *>();

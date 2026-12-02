@@ -675,6 +675,19 @@ private Q_SLOTS:
         QVERIFY(client.testStoredMessages().isEmpty());
     }
 
+    void abortClearsRequestWithoutAnActiveReply()
+    {
+        TestableLlmClient client;
+        ChatMessage message;
+        message.role = ChatMessage::Role::User;
+        message.content = u"A request awaiting retry"_s;
+        client.storeRequestForRetry({message});
+
+        client.abort();
+
+        QVERIFY(client.testStoredMessages().isEmpty());
+    }
+
     void testRetrySettingsDefaultValues()
     {
         Settings settings;

@@ -672,7 +672,7 @@ private Q_SLOTS:
         // The current agent's models arrive on the Models tab in normal mode.
         QVERIFY2(waitFor([&] {
                      QListWidget *list = modelsList(&widget);
-                     return list && listText(list).contains(u"grok-4.7"_s);
+                     return list && listText(list).contains(u"grok-4.5"_s);
                  }),
                  "current agent models never appeared on the Models tab");
 
@@ -734,7 +734,9 @@ private Q_SLOTS:
         QVERIFY2(clickAgent(u"Mock One"_s), qPrintable(clickDiag));
 
         QVERIFY2(waitFor([&] {
-                     return listText(modelsList(&widget)).contains(u"grok-4.7"_s);
+                     QListWidget *list = modelsList(&widget);
+                     const QString text = list ? listText(list) : QString();
+                     return text.contains(u"Models for Mock One"_s) && text.contains(u"grok-4.5"_s);
                  }),
                  "models for the current agent never switched into the model view");
 

@@ -277,6 +277,11 @@ struct PermissionRequest {
     // True when an ACP agent invoked one of Kate's client methods rather than
     // reporting one of the external agent's own tools.
     bool acpClientMethod = false;
+    // ACP subagent session and its per-session cancellation capability.
+    QString acpSubagentSessionId;
+    bool canCancelSubagent = false;
+    // Legacy adapters can publish a child's tool calls on the parent session.
+    QString parentSubtaskId;
 
     // Filled only for the `question` tool: what is being asked, the answers
     // offered as one-tap chips, and whether the user may type their own. The
@@ -294,6 +299,8 @@ struct ToolResult {
     bool ok = true;
     // True when the operation was stopped deliberately rather than failing.
     bool cancelled = false;
+    // The provider lost track of the work before reporting an outcome.
+    bool interrupted = false;
 };
 
 // One suggestion the agent wants the user to see, optionally anchored to a
@@ -714,8 +721,6 @@ struct AcpAgentQuirks {
     // Append an "acp" subcommand when the recorded args have none (opencode and
     // friends start their TUI instead of the ACP server otherwise).
     bool needsAcpSubcommand = false;
-    // Drop npm-only tokens ("--yes", "@scope/pkg") from recorded args.
-    bool stripNpmTokens = false;
     // The agent accepts "--model <id>".
     bool modelFlag = false;
     // Always appended (e.g. antigravity's sanitizer-disabling flags).
@@ -743,10 +748,11 @@ QStringList acpAgentAvailableModels(const Settings &settings, const QString &age
 // construction and tool validation share these so a synonym cannot leave a
 // question or suggestion card blank.
 QString firstStringToolArgument(const QJsonObject &args, const QStringList &keys);
-QString questionTextFromToolArguments(const QJsonObject &args);
+QString questionTextFromToolArguments(const QJsonObject &args, bool allowFallback = true);
 QStringList questionOptionsFromToolArguments(const QJsonObject &args);
 bool questionAllowFreeformFromToolArguments(const QJsonObject &args, bool fallback = true);
-QString suggestionTextFromToolArguments(const QJsonObject &args);
+QString suggestionTextFromToolArguments(const QJsonObject &args, bool allowFallback = true);
+Suggestion suggestionFromToolArguments(const QJsonObject &args, bool *validLine = nullptr);
 
 QString permissionModeId(PermissionMode mode);QString permissionModeLabel(PermissionMode mode);
 PermissionMode permissionModeFromId(const QString &id);

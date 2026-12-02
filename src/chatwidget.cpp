@@ -117,46 +117,39 @@ QString thinkingPillText(const QString &dots)
 // repeated in the handler that only sees the finished result.
 static KateAi::Suggestion suggestionFromRequest(const KateAi::PermissionRequest &request)
 {
-    KateAi::Suggestion suggestion;
-    const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-    if (!argsDoc.isNull() && argsDoc.isObject()) {
-        const QJsonObject args = argsDoc.object();
-        suggestion.text = KateAi::suggestionTextFromToolArguments(args);
-        suggestion.path = KateAi::firstStringToolArgument(
-            args, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"target"_s, u"uri"_s});
-        if (suggestion.path.startsWith(u"file://"_s)) {
-            suggestion.path = QUrl(suggestion.path).toLocalFile();
-        }
-        // The model often sends numbers as strings ("5"); toInt() silently
-        // yields 0 for those and drops the anchor.
-        const QJsonValue lineValue = args.contains(u"line"_s)
-            ? args.value(u"line"_s)
-            : (args.contains(u"start_line"_s) ? args.value(u"start_line"_s) : args.value(u"startLine"_s));
-        if (lineValue.isDouble()) {
-            suggestion.line = lineValue.toInt();
-        } else if (lineValue.isString()) {
-            suggestion.line = lineValue.toString().trimmed().toInt();
-        } else {
-            suggestion.line = 0;
-        }
-    }
-    // ToolRunner fills path separately; prefer arguments, fall back to it.
+    const auto args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+    KateAi::Suggestion suggestion = KateAi::suggestionFromToolArguments(args);
     if (suggestion.path.isEmpty() && !request.path.isEmpty()) {
         suggestion.path = request.path;
     }
-    // ACP agents can send the advice as plain text or only a title. Never let
-    // the branch above drop the one thing the card exists to show.
-    if (suggestion.text.trimmed().isEmpty() && !request.details.trimmed().isEmpty()
-        && !request.details.trimmed().startsWith(u'{')) {
-        suggestion.text = request.details.trimmed();
-    }
-    if (suggestion.text.trimmed().isEmpty()
-        && !request.summary.isEmpty()
-        && request.summary != request.toolName
-        && request.summary != request.originalToolName) {
-        suggestion.text = request.summary;
-    }
     return suggestion;
+}
+
+static void fillSuggestionFromResult(KateAi::Suggestion &suggestion, const QString &result)
+{
+    if (!suggestion.text.isEmpty()) {
+        return;
+    }
+    auto args = QJsonDocument::fromJson(result.toUtf8()).object();
+    // A result's top-level text can be a posting acknowledgement.
+    args.remove(u"text"_s);
+    if (KateAi::suggestionTextFromToolArguments(args, /*allowFallback=*/false).isEmpty()) {
+        return;
+    }
+    const KateAi::Suggestion posted = KateAi::suggestionFromToolArguments(args);
+    suggestion.text = posted.text;
+    if (suggestion.path.isEmpty()) {
+        suggestion.path = posted.path;
+    }
+    if (suggestion.line == 0) {
+        suggestion.line = posted.line;
+    }
+}
+
+static QString suggestionPath(const QString &path, const QString &workspace)
+{
+    return !path.isEmpty() && !workspace.isEmpty() && !QFileInfo(path).isAbsolute()
+        ? QDir(workspace).absoluteFilePath(path) : path;
 }
 
 // Tools whose effects land in a file, and therefore the ones the edit tracker
@@ -1230,6 +1223,10 @@ ChatWidget::ChatWidget(QWidget *parent)
     // Tool visibility signals (Zed-style inline tool-call cards)
     connect(&m_agent, &AgentLoop::toolStarted, this, [this](const PermissionRequest &request) {
         scheduleSessionSave();
+        if (!request.acpSubagentSessionId.isEmpty()) {
+            updateAcpSubtaskCard(request);
+            return;
+        }
         freezeStreaming();
         m_workingLabelBase = workingLabelForTool(request.toolName, request, m_agent.workspace());
         setWorkingIndicator(true);
@@ -1246,67 +1243,10 @@ ChatWidget::ChatWidget(QWidget *parent)
         // ACP _kateai/new_task) and an ACP agent's built-in task/subagent tool
         // get a live sub-agent card.
         if (canonicalToolName(request.toolName) == subtaskToolName()) {
-            auto *subtaskWidget = new SubtaskWidget(request.toolCallId, m_intentDock);
-            connect(subtaskWidget, &SubtaskWidget::cancelRequested, this, [this](const QString &taskId) {
-                m_agent.cancelSubtask(taskId);
-            });
-            wireSubtaskWorktreeActions(subtaskWidget);
-            m_subtaskWidgets.insert(request.toolCallId, subtaskWidget);
-            m_subtaskOrder.append(subtaskWidget);
-            // Sub-agent cards are full transcript widgets; keep the recent
-            // ones after a very long orchestration session.
-            constexpr int kMaxSubtaskCards = 40;
-            while (m_subtaskOrder.size() > kMaxSubtaskCards
-                   && !(m_transcriptVirtualizer && m_transcriptVirtualizer->isActive())) {
-                int victimIndex = -1;
-                for (int i = 0; i < m_subtaskOrder.size(); ++i) {
-                    SubtaskWidget *candidate = m_subtaskOrder.at(i);
-                    if (candidate && !candidate->isRunning()) {
-                        victimIndex = i;
-                        break;
-                    }
-                }
-                if (victimIndex < 0) {
-                    break;
-                }
-                SubtaskWidget *victim = m_subtaskOrder.takeAt(victimIndex);
-                m_subtaskWidgets.remove(victim->taskId());
-                m_subtaskAnchors.remove(victim->taskId());
-                if (m_subtaskDock) {
-                    m_subtaskDock->removeCard(victim);
-                }
-                if (m_transcriptLayout) {
-                    m_transcriptLayout->removeWidget(victim);
-                }
-                victim->hide();
-                victim->setParent(nullptr);
-                victim->deleteLater();
-            }
-            // Where the sub-agent's card belongs in the transcript once it
-            // retires: right below whatever was last when it started.
-            m_subtaskAnchors.insert(request.toolCallId, lastTranscriptContentWidget());
-            addIntentWidget(subtaskWidget);
-            // For an ACP agent's own task/subagent tool (where Kate does not
-            // own the child AgentLoop), initialize the card immediately from
-            // the tool call arguments so it shows the agent name, mode, task,
-            // and live progress instead of waiting for subtaskStarted(). If
-            // Kate's own _kateai/new_task handler starts right after,
-            // subtaskStarted() overwrites this with the exact team profile.
-            if (usesAcpNative(m_settings) && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
-                QString agentName;
-                QString modeId;
-                QString desc;
-                const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-                if (argsDoc.isObject()) {
-                    const QJsonObject args = argsDoc.object();
-                    agentName = firstStringToolArgument(args, {u"agent"_s, u"subagent_type"_s, u"subagent"_s, u"name"_s});
-                    modeId = firstStringToolArgument(args, {u"mode"_s});
-                    desc = firstStringToolArgument(args, {u"description"_s, u"prompt"_s, u"task"_s});
-                }
-                if (desc.isEmpty() && request.summary != request.toolName && request.summary != request.originalToolName) {
-                    desc = request.summary;
-                }
-                subtaskWidget->startAgent(agentName, modeId, desc);
+            if (m_agent.subagent(request.toolCallId).isolation == u"acp"_s) {
+                updateAcpSubtaskCard(request);
+            } else {
+                ensureSubtaskCard(request.toolCallId);
             }
             return;
         }
@@ -1325,10 +1265,18 @@ ChatWidget::ChatWidget(QWidget *parent)
         // advice it was carrying.
         if (canonicalToolName(request.toolName) == u"suggest"_s) {
             const Suggestion suggestion = suggestionFromRequest(request);
+            if (!m_pendingSuggestions.contains(request.toolCallId)) {
+                m_suggestionWidgets.remove(request.toolCallId);
+            }
             m_pendingSuggestions.insert(request.toolCallId, suggestion);
             if (!suggestion.text.isEmpty()) {
                 addSuggestionCard(request.toolCallId, suggestion, true);
             }
+            return;
+        }
+
+        if (canonicalToolName(request.toolName) == u"question"_s) {
+            showQuestionCard(request, false);
             return;
         }
 
@@ -1350,33 +1298,12 @@ ChatWidget::ChatWidget(QWidget *parent)
                 });
             });
             connect(toolWidget, &ToolCallWidget::openFileRequested, this, [this](const QString &path, int line){ Q_EMIT openFileAtLineRequested(path, line); });
+            toolWidget->setRunning();
             appendTranscriptWidget(toolWidget);
-        }
-        toolWidget->setRunning();
-        // What the call is working on, up in the body while it runs. A question
-        // is the one tool whose payload is prose rather than arguments, so its
-        // card carries the question instead of a JSON blob of it. The tool name
-        // is compared canonically: an agent may ask under ask_user & friends.
-        if (canonicalToolName(request.toolName) == u"question"_s) {
-            QString asked = request.questionText;
-            if (asked.trimmed().isEmpty()) {
-                const QJsonDocument doc = QJsonDocument::fromJson(request.details.toUtf8());
-                if (doc.isObject()) {
-                    asked = questionTextFromToolArguments(doc.object());
-                }
-            }
-            if (asked.trimmed().isEmpty() && request.summary != request.toolName
-                && request.summary != request.originalToolName) {
-                asked = request.summary;
-            }
-            // Kept for the finished card: setFinished clears the running input,
-            // and the card would otherwise show the answer without the question
-            // that produced it.
-            m_questionTexts.insert(request.toolCallId, asked);
-            toolWidget->setRunningInput(asked);
         } else {
-            toolWidget->setRunningInput(request.details);
+            toolWidget->setRunning();
         }
+        toolWidget->setRunningInput(request.details);
         applyTranscriptCollapse();
 
         // Track write/edit tool calls for edit tracking. The pre-edit snapshot
@@ -1438,30 +1365,48 @@ ChatWidget::ChatWidget(QWidget *parent)
         // screen: a success settles it, and a failure has to land on that same
         // card rather than advise the user on something that never arrived.
         if (m_pendingSuggestions.contains(result.toolCallId)) {
-            const Suggestion suggestion = m_pendingSuggestions.take(result.toolCallId);
-            Suggestion finalSuggestion = suggestion;
-            if (finalSuggestion.text.trimmed().isEmpty() && result.ok) {
-                const QString out = result.output.trimmed();
-                if (!out.isEmpty() && out != u"Suggestion recorded."_s) {
-                    finalSuggestion.text = out;
-                }
+            Suggestion suggestion = m_pendingSuggestions.take(result.toolCallId);
+            if (result.ok) {
+                fillSuggestionFromResult(suggestion, result.output);
             }
             if (auto *card = m_suggestionWidgets.value(result.toolCallId)) {
                 if (result.ok) {
-                    card->setSuggestion(finalSuggestion.text, finalSuggestion.path, finalSuggestion.line);
+                    card->setSuggestion(suggestion.text, suggestionPath(suggestion.path, m_agent.workspace()),
+                                        suggestion.line);
                 } else {
-                    card->setError(result.output);
+                    card->setError(suggestion.text.isEmpty()
+                        ? i18n("The agent could not post the suggestion.") : suggestion.text);
                 }
                 applyTranscriptCollapse();
                 scrollToBottom();
-            } else if (result.ok && !finalSuggestion.text.isEmpty()) {
-                addSuggestionCard(result.toolCallId, finalSuggestion);
-            } else if (!result.ok) {
-                addSuggestionErrorCard(result.toolCallId, result.output);
+            } else if (result.ok && !suggestion.text.isEmpty()) {
+                addSuggestionCard(result.toolCallId, suggestion);
+            } else if (!result.ok && !result.cancelled) {
+                addSuggestionErrorCard(result.toolCallId, i18n("The agent could not post the suggestion."));
             }
         }
-        if (auto *subtaskWidget = m_subtaskWidgets.value(result.toolCallId)) {
-            subtaskWidget->finishAgent(result);
+        if (auto *card = m_questionWidgets.value(result.toolCallId);
+            card && (!result.ok || result.cancelled || m_agent.pendingAcpToolQuestionId() != result.toolCallId)) {
+            if (result.cancelled || !result.ok) {
+                removeQuestionCard(result.toolCallId);
+            } else {
+                m_questionWidgets.remove(result.toolCallId);
+                card->markAnswered({});
+                if (m_intentDockLayout->indexOf(card) >= 0) {
+                    retireIntentWidget(card);
+                }
+            }
+        }
+        if (SubtaskWidget *subtaskWidget = m_subtaskWidgets.value(result.toolCallId)) {
+            const auto pending = m_pendingProgress.take(result.toolCallId);
+            if (!pending.isEmpty()) {
+                subtaskWidget->setPartialOutput(pending);
+            }
+            ToolResult display = result;
+            if (!result.rawOutput.isEmpty()) {
+                display.output = result.rawOutput;
+            }
+            subtaskWidget->finishAgent(display);
             // Done: the card no longer needs the user's attention, so hand it
             // back to the transcript instead of letting it sit above the
             // input. It returns to where the sub-agent started, so the thread
@@ -1473,19 +1418,6 @@ ChatWidget::ChatWidget(QWidget *parent)
             ToolResult displayResult = result;
             if (!result.rawOutput.isEmpty()) {
                 displayResult.output = result.rawOutput;
-            }
-            // A question's payload is prose, not arguments: setFinished clears
-            // the running input, so without this the finished card shows only
-            // the answer and the question that prompted it is lost. The
-            // restored card keeps it (see restoreHistoricalTool); a live card
-            // has to read the same.
-            const QString asked = m_questionTexts.take(result.toolCallId);
-            if (!asked.trimmed().isEmpty()) {
-                if (displayResult.output.trimmed().isEmpty()) {
-                    displayResult.output = asked;
-                } else if (!displayResult.output.contains(asked.left(40))) {
-                    displayResult.output = asked + u"\n\n— Answer: "_s + displayResult.output;
-                }
             }
             widget->setFinished(displayResult);
         }
@@ -1555,73 +1487,47 @@ ChatWidget::ChatWidget(QWidget *parent)
             }
         }
 
-        // ACP agents often announce a question or suggest tool with empty
-        // rawInput ("{}") and deliver the real question/options or suggestion
-        // text in a later tool_call_update. Refresh the live cards so they
-        // never stay blank or generic.
         const QString canonical = canonicalToolName(request.toolName);
         if (canonical == u"question"_s) {
-            QJsonObject args;
-            const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-            if (argsDoc.isObject()) {
-                args = argsDoc.object();
-            }
-            QString asked = request.questionText.trimmed();
-            if (asked.isEmpty() && !args.isEmpty()) {
-                asked = questionTextFromToolArguments(args);
-            }
-            if (asked.isEmpty() && !request.details.trimmed().isEmpty()
-                && !request.details.trimmed().startsWith(u'{')) {
-                asked = request.details.trimmed();
-            }
-            if (asked.isEmpty() && !request.summary.isEmpty()
-                && request.summary != request.toolName && request.summary != request.originalToolName) {
-                asked = request.summary;
-            }
-            if (!asked.isEmpty()) {
-                m_questionTexts.insert(request.toolCallId, asked);
-                if (auto *toolWidget = m_toolCallWidgets.value(request.toolCallId)) {
-                    toolWidget->setRunningInput(asked);
-                }
-            }
-            if (auto *qCard = m_questionWidgets.value(request.toolCallId); qCard && !qCard->isAnswered()) {
-                const bool hadExplicitOptions = !request.questionOptions.isEmpty();
-                QStringList options = request.questionOptions;
-                if (options.isEmpty() && !args.isEmpty()) {
-                    options = questionOptionsFromToolArguments(args);
-                }
-                bool allowFreeform = request.allowFreeform;
-                if (options.isEmpty()) {
-                    allowFreeform = true;
-                } else if (!hadExplicitOptions
-                           && (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s))) {
-                    allowFreeform = questionAllowFreeformFromToolArguments(args, request.allowFreeform);
-                }
-                if (!asked.isEmpty() || !options.isEmpty()) {
-                    qCard->setQuestion(asked.isEmpty() ? i18n("The agent is waiting for your answer.") : asked,
-                                       options, allowFreeform);
-                }
+            if (auto *card = m_questionWidgets.value(request.toolCallId)) {
+                showQuestionCard(request, m_intentDockLayout->indexOf(card) >= 0);
             }
         } else if (canonical == u"suggest"_s) {
-            const Suggestion updated = suggestionFromRequest(request);
-            if (!updated.text.isEmpty() || !updated.path.isEmpty()) {
-                m_pendingSuggestions.insert(request.toolCallId, updated);
+            auto pending = m_pendingSuggestions.find(request.toolCallId);
+            if (pending != m_pendingSuggestions.end()) {
+                const Suggestion updated = suggestionFromRequest(request);
+                if (!updated.text.isEmpty()) {
+                    pending->text = updated.text;
+                }
+                if (!updated.path.isEmpty()) {
+                    pending->path = updated.path;
+                }
+                if (updated.line > 0) {
+                    pending->line = updated.line;
+                }
+                if (pending->text.isEmpty()) {
+                    return;
+                }
                 if (auto *sCard = m_suggestionWidgets.value(request.toolCallId)) {
-                    if (!updated.text.isEmpty()) {
-                        sCard->setSuggestion(updated.text, updated.path, updated.line);
-                        sCard->setRunning();
-                    }
-                } else if (!updated.text.isEmpty()) {
-                    addSuggestionCard(request.toolCallId, updated, true);
+                    sCard->setSuggestion(pending->text, suggestionPath(pending->path, m_agent.workspace()),
+                                         pending->line);
+                    sCard->setRunning();
+                } else {
+                    const Suggestion suggestion = pending.value();
+                    addSuggestionCard(request.toolCallId, suggestion, true);
                 }
             }
         } else if (canonical == subtaskToolName()) {
-            if (auto *subtask = m_subtaskWidgets.value(request.toolCallId);
-                subtask && subtask->isRunning() && !m_agent.runningSubtaskIds().contains(request.toolCallId)) {
-                if (!request.summary.isEmpty() && request.summary != request.toolName
-                    && request.summary != request.originalToolName) {
-                    subtask->appendActivity(request.summary, false);
-                }
+            if (m_agent.subagent(request.toolCallId).isolation == u"acp"_s) {
+                updateAcpSubtaskCard(request);
+            }
+        } else if (canonical == u"delegate"_s && m_subtaskDock) {
+            if (SubtaskWidget *card = m_subtaskWidgets.value(request.toolCallId)) {
+                m_subtaskDock->removeCard(card);
+                releaseVirtualTranscriptWidget(card);
+                card->hide();
+                card->deleteLater();
+                updateIntentDockVisibility();
             }
         }
 
@@ -1807,7 +1713,7 @@ ChatWidget::ChatWidget(QWidget *parent)
 
     connect(&m_agent, &AgentLoop::failed, this, [this](const QString &error) {
         freezeStreaming();
-        if (!m_acpModelsLoading.isEmpty()) {
+        if (!m_acpModelsLoading.isEmpty() && !m_acpModelProbe) {
             m_acpModelsLoading.clear();
             if (m_modelPopup) {
                 fillModelResultList();
@@ -1864,6 +1770,7 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
 
     connect(&m_agent, &AgentLoop::turnFinished, this, [this]() {
+        const QString childApproval = m_agent.acpClient()->pendingSubagentPermissionCallId();
         // Freeze the live card first, whatever ended the turn. A stop does
         // not emit assistantFinished, so without this the streaming card
         // stays active: the thinking pacer and the coalesced render timer
@@ -1872,7 +1779,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         // sits in the middle of the transcript, above the newer user
         // message, breaking the time order of the whole thread.
         freezeStreaming();
-        m_prompt->setEnabled(true);
+        m_prompt->setEnabled(childApproval.isEmpty());
         updateSendButtonState();
         m_prompt->setFocus();
         setThinkingIndicator(false);
@@ -1883,7 +1790,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         // settle whatever is left as cancelled.
         for (auto it = m_toolCallWidgets.begin(); it != m_toolCallWidgets.end(); ++it) {
             ToolCallWidget *card = it.value();
-            if (card && card->isRunning()) {
+            if (card && card->isRunning() && it.key() != childApproval) {
                 ToolResult cancelled;
                 cancelled.toolCallId = it.key();
                 cancelled.name = card->toolName();
@@ -1893,23 +1800,26 @@ ChatWidget::ChatWidget(QWidget *parent)
                 card->setFinished(cancelled);
             }
         }
-        // A turn that ended with a question still on screen (abort, budget stop)
-        // must not leave it docked: nothing can answer it now. The exception is
-        // an agent-side ACP question, whose answer starts a fresh turn.
-        clearQuestionCards(m_agent.pendingAcpToolQuestionId());
-        // A queued approval belonged to a turn that has ended; there is no
-        // request left to route its answer to.
-        m_queuedPermissionRequests.clear();
-        if (ToolCallWidget *card = m_toolCallWidgets.value(m_activePermissionCallId)) {
-            card->cancelApproval();
+        // Keep the ACP questions that are still answerable beyond this turn.
+        const QString backgroundQuestion = m_agent.acpClient()->pendingBackgroundQuestionId();
+        clearQuestionCards(backgroundQuestion.isEmpty() ? m_agent.pendingAcpToolQuestionId() : backgroundQuestion);
+        // ACP children can keep working and awaiting approval after the
+        // parent returns its answer.
+        m_queuedPermissionRequests.removeIf([&childApproval](const PermissionRequest &request) {
+            return request.toolCallId != childApproval;
+        });
+        if (m_activePermissionCallId != childApproval) {
+            if (ToolCallWidget *card = m_toolCallWidgets.value(m_activePermissionCallId)) {
+                card->cancelApproval();
+            }
+            m_activePermissionCallId.clear();
+            showNextQueuedPermission();
         }
-        m_activePermissionCallId.clear();
         // Tool payloads that never produced a result are no longer routable;
         // drop them instead of retaining one entry per aborted call.
-        m_questionTexts.clear();
         m_subtaskQuestionTaskIds.clear();
         m_pendingSuggestions.clear();
-        m_pendingProgress.clear();
+        flushToolProgress();
         // An edit whose result never arrived can no longer be reviewed. Drop
         // the snapshot now instead of retaining a full old file until the next
         // conversation switch.
@@ -1963,20 +1873,8 @@ ChatWidget::ChatWidget(QWidget *parent)
     });
     connect(&m_agent, &AgentLoop::subtaskStarted, this, [this](const QString &taskId, const QString &agentId, const QString &agentName, const QString &modeId, const QString &description) {
         Q_UNUSED(agentId)
-        // Create the card on demand if it was not already created in toolStarted
-        // (for example, a forked skill launched under the "skill" tool name).
-        SubtaskWidget *widget = m_subtaskWidgets.value(taskId);
-        if (!widget) {
-            widget = new SubtaskWidget(taskId, m_intentDock);
-            connect(widget, &SubtaskWidget::cancelRequested, this, [this](const QString &id) {
-                m_agent.cancelSubtask(id);
-            });
-            wireSubtaskWorktreeActions(widget);
-            m_subtaskWidgets.insert(taskId, widget);
-            m_subtaskOrder.append(widget);
-            m_subtaskAnchors.insert(taskId, lastTranscriptContentWidget());
-            addIntentWidget(widget);
-        }
+        SubtaskWidget *widget = ensureSubtaskCard(taskId);
+        widget->setCanCancel(true);
         widget->startAgent(agentName, modeId, description);
         m_turnStatus->setSubtaskCount(m_agent.runningSubtaskCount());
         updateTeamButton();
@@ -1996,7 +1894,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         if (auto *widget = m_subtaskWidgets.value(taskId)) {
             widget->setPartialOutput(partial);
         }
-        forceScrollToBottom();
+        scrollToBottom();
     });
     connect(&m_agent, &AgentLoop::subtaskFinished, this, [this](const QString &taskId, bool ok) {
         Q_UNUSED(taskId)
@@ -2128,9 +2026,11 @@ ChatWidget::ChatWidget(QWidget *parent)
         // The live client only knows the agent the settings point at. A click
         // on a different installed agent probes that agent on its own, and this
         // signal must not clear that probe's in-flight flag.
-        if (provider == Provider::Acp
-            && m_acpModelsLoading == m_settings.acpAgentId
-            && !m_acpModelProbe) {
+        if (provider == Provider::Acp) {
+            if (m_acpModelsLoading == m_settings.acpAgentId && !m_acpModelProbe) {
+                m_acpModelsLoading.clear();
+            }
+        } else if (!m_acpModelProbe) {
             m_acpModelsLoading.clear();
         }
         const QString prevModel = modelFor(m_settings).trimmed();
@@ -3280,9 +3180,8 @@ void ChatWidget::applyTranscriptCollapse()
 
 void ChatWidget::pruneOldTranscriptCards()
 {
-    if (m_transcriptVirtualizer && m_transcriptVirtualizer->isActive()) {
-        return;
-    }
+    // Mounted historical cards belong to virtual rows. The live tail remains
+    // directly in the transcript layout and needs its own retention budget.
     // Every tool card owns a QTextBrowser and its document. A long session
     // could otherwise retain thousands of them, so the oldest finished cards
     // are dropped from the live widget tree once a retention cap is passed.
@@ -3297,23 +3196,30 @@ void ChatWidget::pruneOldTranscriptCards()
     constexpr qsizetype kMaxRetainedToolChars =
         RetainedCost::richCharsForBudget(kMaxRetainedToolBytes);
     qsizetype toolChars = 0;
+    int toolCards = 0;
     for (ToolCallWidget *widget : std::as_const(m_toolCallOrder)) {
-        if (widget) {
+        if (widget && widget->parentWidget() == m_transcriptContainer) {
+            ++toolCards;
             toolChars += widget->retainedChars();
         }
     }
     for (int i = 0; i < m_toolCallOrder.size()
-         && (m_toolCallOrder.size() > kMaxRetainedToolCards || toolChars > kMaxRetainedToolChars);) {
+         && (toolCards > kMaxRetainedToolCards || toolChars > kMaxRetainedToolChars);) {
         ToolCallWidget *widget = m_toolCallOrder.at(i);
-        if (!widget || widget->isRunning()) {
+        if (!widget || widget->parentWidget() != m_transcriptContainer || widget->isRunning()
+            || widget->toolCallId() == m_activePermissionCallId) {
             ++i;
             continue;
         }
         if (m_pinnedViewportWidget == widget) {
             m_pinnedViewportWidget = nullptr;
         }
+        --toolCards;
         toolChars -= widget->retainedChars();
-        m_toolCallWidgets.remove(widget->toolCallId());
+        if (m_toolCallWidgets.value(widget->toolCallId()) == widget) {
+            m_toolCallWidgets.remove(widget->toolCallId());
+            m_toolExpansionState.remove(widget->toolCallId());
+        }
         m_toolCallOrder.removeAt(i);
         m_focusedToolCardIndex = -1;
         widget->hide();
@@ -3361,10 +3267,38 @@ void ChatWidget::pruneOldTranscriptCards()
         --textCards;
         textChars -= bodyChars(widget);
         m_transcriptLayout->takeAt(i);
+        releaseVirtualTranscriptWidget(widget);
         widget->hide();
         widget->setParent(nullptr);
         widget->deleteLater();
         delete item;
+    }
+
+    constexpr int kMaxSubtaskCards = 40;
+    constexpr int kMaxSuggestionCards = 100;
+    constexpr int kMaxQuestionCards = 100;
+    int subtasks = 0;
+    int suggestions = 0;
+    int questions = 0;
+    for (int i = m_transcriptLayout->count() - 1; i >= 0; --i) {
+        QLayoutItem *item = m_transcriptLayout->itemAt(i);
+        QWidget *widget = item ? item->widget() : nullptr;
+        bool discard = false;
+        if (auto *card = qobject_cast<SubtaskWidget *>(widget)) {
+            discard = !card->isRunning() && ++subtasks > kMaxSubtaskCards;
+        } else if (auto *card = qobject_cast<SuggestionWidget *>(widget)) {
+            discard = !m_pendingSuggestions.contains(card->suggestionId()) && ++suggestions > kMaxSuggestionCards;
+        } else if (auto *card = qobject_cast<QuestionWidget *>(widget)) {
+            discard = m_questionWidgets.value(card->questionCallId()) != card && ++questions > kMaxQuestionCards;
+        }
+        if (discard) {
+            m_transcriptLayout->takeAt(i);
+            releaseVirtualTranscriptWidget(widget);
+            widget->hide();
+            widget->setParent(nullptr);
+            widget->deleteLater();
+            delete item;
+        }
     }
 }
 
@@ -3579,8 +3513,7 @@ void ChatWidget::resizeEvent(QResizeEvent *event)
     updateScrollButtonPosition();
     updateIndicatorsPosition();
     reflowTranscriptMedia();
-    // The docked sub-agent cards are capped to a fraction of the panel, so the
-    // cap follows the panel.
+    // Keep the docked cards' height budget in step with the panel.
     applySubtaskHeightBudget();
 }
 
@@ -3827,6 +3760,7 @@ void ChatWidget::releaseVirtualTranscriptWidget(QWidget *widget)
     } else if (auto *card = qobject_cast<SubtaskWidget *>(widget)) {
         if (m_subtaskWidgets.value(card->taskId()) == card) {
             m_subtaskWidgets.remove(card->taskId());
+            m_subtaskAnchors.remove(card->taskId());
         }
         m_subtaskOrder.removeAll(card);
         for (auto it = m_subtaskAnchors.begin(); it != m_subtaskAnchors.end();) {
@@ -3865,10 +3799,6 @@ void ChatWidget::appendTranscriptWidget(QWidget *widget)
     }
     if (m_transcriptVirtualizer && m_transcriptVirtualizer->isMaterializing()) {
         m_transcriptVirtualizer->appendToCurrent(widget);
-        return;
-    }
-    if (m_transcriptVirtualizer && m_transcriptVirtualizer->isActive()) {
-        m_transcriptLayout->insertWidget(m_transcriptVirtualizer->appendIndex(), widget);
         return;
     }
     m_transcriptLayout->insertWidget(transcriptInsertIndex(), widget);
@@ -4527,7 +4457,9 @@ void ChatWidget::setSettings(const Settings &settings)
             || m_settings.acpArgs != updated.acpArgs
             || m_settings.acpApiKeyEnv != updated.acpApiKeyEnv;
         if (agentChanged) {
-            QJsonDocument doc = QJsonDocument::fromJson(updated.acpAgentModels.toUtf8());
+            m_acpEfforts.clear();
+            m_acpCurrentEffort.clear();
+            QJsonDocument doc = QJsonDocument::fromJson(settings.acpAgentModels.toUtf8());
             QJsonObject agentModels = doc.isObject() ? doc.object() : QJsonObject();
             agentModels.remove(updated.acpAgentId);
             updated.acpAgentModels = QString::fromUtf8(QJsonDocument(agentModels).toJson(QJsonDocument::Compact));
@@ -5055,14 +4987,12 @@ void ChatWidget::showReasoningEffortMenu()
         return;
     }
     if (usesAcpNative(m_settings)) {
-        // No session yet: start the ACP client so it advertises its effort
-        // levels, then the next click (or the auto-reopen below) shows the
-        // menu. A forced level survives without a session, so only fetch
-        // when nothing is configured either.
-        if (m_acpEfforts.isEmpty() && m_settings.acpEffort.trimmed().isEmpty()) {
-            m_agent.fetchAcpModels();
-            showInfoMessage(i18n("Connecting to agent to get reasoning levels…"), false);
-            return;
+        if (m_acpEfforts.isEmpty()) {
+            requestAcpAgentModels(m_settings.acpAgentId);
+            if (m_acpModelsLoading == m_settings.acpAgentId && m_settings.acpEffort.trimmed().isEmpty()) {
+                showInfoMessage(i18n("Connecting to agent to get reasoning levels…"), false);
+                return;
+            }
         }
         showAcpEffortMenu();
         return;
@@ -5882,10 +5812,9 @@ void ChatWidget::selectModel(Provider provider, const QString &model)
                 // stdio streams; selecting one must not retain an HTTP mode.
                 m_settings.apiFormat = ApiFormat::AcpNative;
                 m_settings.acpAgentId = agent.value(u"id"_s).toString();
-                m_settings.acpCommand = agent.value(u"command"_s).toString();
-                QStringList args;
-                for (const QJsonValue &arg : agent.value(u"args"_s).toArray()) args.append(arg.toString());
-                m_settings.acpArgs = args.join(u" "_s);
+                const AcpAgentPreset launch = acpAgentLaunchLine(m_settings, m_settings.acpAgentId);
+                m_settings.acpCommand = launch.command;
+                m_settings.acpArgs = launch.args;
                 break;
             }
         }
@@ -5923,26 +5852,11 @@ Settings ChatWidget::settingsForAcpAgent(const QString &agentId) const
         // advertises a catalogue, and its live models are never fetched.
         agentSettings.acpModel.clear();
     }
-    const QJsonArray installed = QJsonDocument::fromJson(m_settings.acpInstalledAgents.toUtf8()).array();
-    for (const QJsonValue &value : installed) {
-        const QJsonObject agent = value.toObject();
-        if (agent.value(u"id"_s).toString() != agentId) {
-            continue;
-        }
-        agentSettings.acpCommand = agent.value(u"command"_s).toString();
-        QStringList args;
-        for (const QJsonValue &arg : agent.value(u"args"_s).toArray()) {
-            args.append(arg.toString());
-        }
-        agentSettings.acpArgs = args.join(u" "_s);
-        agentSettings.acpApiKeyEnv = agent.value(u"apiKeyEnv"_s).toString();
-        return agentSettings;
-    }
-    const AcpAgentPreset preset = acpAgentPreset(agentId);
-    if (preset.id != u"custom"_s && !preset.command.isEmpty()) {
-        agentSettings.acpCommand = preset.command;
-        agentSettings.acpArgs = preset.args;
-        agentSettings.acpApiKeyEnv = preset.apiKeyEnv;
+    const AcpAgentPreset launch = acpAgentLaunchLine(m_settings, agentId);
+    if (!launch.command.isEmpty()) {
+        agentSettings.acpCommand = launch.command;
+        agentSettings.acpArgs = launch.args;
+        agentSettings.acpApiKeyEnv = launch.apiKeyEnv;
     }
     return agentSettings;
 }
@@ -5972,18 +5886,9 @@ bool ChatWidget::ensureAcpBinaryInstalled(const QString &agentId)
             return false;
         }
         const Settings agentSettings = settingsForAcpAgent(agentId);
-        // When Antigravity resolves to the native `agy` CLI instead of the
-        // legacy `agy_acp_server.par` archive, no archive unpack or 4KB page
-        // shim is needed.
-        if (acpAgentIsLegacyAntigravityServer(agentSettings)) {
-            const QString resolved = AcpClient::resolvedCommand(agentSettings);
-            if (!resolved.isEmpty()
-                && !QFileInfo(resolved).fileName().contains(u"agy_acp_server"_s, Qt::CaseInsensitive)) {
-                return false;
-            }
-        }
-        if (!acpInstalledBinaryCommand(agentSettings).isEmpty()) {
-            if (acpAgentIsLegacyAntigravityServer(agentSettings) && acpNeedsPageShim()) {
+        const QFileInfo resolved(AcpClient::resolvedCommand(agentSettings));
+        if (resolved.isAbsolute()) {
+            if (resolved.fileName().contains(u"agy_acp_server"_s, Qt::CaseInsensitive) && acpNeedsPageShim()) {
                 acpEnsurePageShim(acpBinaryInstallDir(agentId));
             }
             return false;
@@ -6050,9 +5955,9 @@ void ChatWidget::requestAcpAgentModels(const QString &agentId)
     if (ensureAcpBinaryInstalled(agentId)) {
         return;
     }
-    if (agentId == m_settings.acpAgentId && m_agent.acpClient()) {
+    if (usesAcpNative(m_settings) && agentId == m_settings.acpAgentId) {
         AcpClient *live = m_agent.acpClient();
-        const bool liveHasModels = !m_modelCatalog.value(Provider::Acp).isEmpty();
+        const bool liveHasModels = m_acpModelCatalogAgentId == agentId && !m_modelCatalog.value(Provider::Acp).isEmpty();
         if (live->isReady() && liveHasModels) {
             // The running session already reported its catalogue. Re-read it
             // instead of spawning a second copy of the agent.
@@ -6060,19 +5965,11 @@ void ChatWidget::requestAcpAgentModels(const QString &agentId)
             m_agent.fetchAcpModels();
             return;
         }
-        if (!live->isReady()) {
-            // Stopped, failed, or still handshaking. start() (or the in-flight
-            // session/new) is what delivers this agent's models.
-            m_acpModelsLoading = agentId;
-            m_agent.fetchAcpModels();
-            return;
-        }
-        // Ready, but the session advertised nothing. Fall through and ask a
-        // fresh process; re-emitting the empty list is what left the menu on
-        // "No models" after the click.
     }
 
-    if (!acpAgentAvailableModels(settingsForAcpAgent(agentId), agentId).isEmpty()) {
+    const Settings agentSettings = usesAcpNative(m_settings) && agentId == m_settings.acpAgentId
+        ? m_settings : settingsForAcpAgent(agentId);
+    if (agentId != m_settings.acpAgentId && !acpAgentAvailableModels(agentSettings, agentId).isEmpty()) {
         return;
     }
     if (m_acpModelProbe) {
@@ -6084,11 +5981,25 @@ void ChatWidget::requestAcpAgentModels(const QString &agentId)
     auto *client = new AcpClient(this);
     m_acpModelProbe = client;
     m_acpModelsLoading = agentId;
-    client->setSettings(settingsForAcpAgent(agentId));
+    updateModelSelectorLabel();
+    client->setSettings(agentSettings);
     client->setWorkspace(m_agent.workspace());
     connect(client, &AcpClient::modelsReceived, this, [this, client, agentId, popupWeak = QPointer<QWidget>(m_modelPopup)](const QStringList &models) {
         if (m_acpModelsLoading == agentId) {
             m_acpModelsLoading.clear();
+        }
+        if (usesAcpNative(m_settings) && agentId == m_settings.acpAgentId) {
+            AcpClient *live = m_agent.acpClient();
+            if (!live->isReady() || live->agentEfforts().isEmpty()) {
+                m_acpEfforts = client->agentEfforts();
+                m_acpCurrentEffort = client->currentEffortId();
+                updateReasoningEffortButton();
+            }
+            if (!models.isEmpty() && (!live->isReady() || m_modelCatalog.value(Provider::Acp).isEmpty())) {
+                m_modelCatalog.insert(Provider::Acp, models);
+                m_acpModelCatalogAgentId = agentId;
+            }
+            updateModelSelectorLabel();
         }
         if (!models.isEmpty()) {
             QJsonDocument doc = QJsonDocument::fromJson(m_settings.acpAgentModels.toUtf8());
@@ -6114,6 +6025,7 @@ void ChatWidget::requestAcpAgentModels(const QString &agentId)
         if (m_acpModelsLoading == agentId) {
             m_acpModelsLoading.clear();
         }
+        updateModelSelectorLabel();
         showInfoMessage(i18n("Could not load models: %1", error), true);
         if (popupWeak) {
             fillModelResultList();
@@ -6123,46 +6035,22 @@ void ChatWidget::requestAcpAgentModels(const QString &agentId)
             m_acpModelProbe = nullptr;
         }
     });
-    client->start();
+    client->probeModels();
 }
 
 void ChatWidget::selectAcpAgentAndModel(const QString &agentId, const QString &model)
 {
-    // First select the agent (sets up command, args, etc.)
-    // Try installed agents first
-    const QJsonArray installed = QJsonDocument::fromJson(m_settings.acpInstalledAgents.toUtf8()).array();
-    bool foundInInstalled = false;
-    for (const QJsonValue &value : installed) {
-        const QJsonObject agent = value.toObject();
-        if (agent.value(u"id"_s).toString() != agentId) continue;
-        // Registry agents speak native ACP over the child process's
-        // stdio streams; selecting one must not retain an HTTP mode.
-        m_settings.apiFormat = ApiFormat::AcpNative;
-        m_settings.acpAgentId = agent.value(u"id"_s).toString();
-        m_settings.acpCommand = agent.value(u"command"_s).toString();
-        QStringList args;
-        for (const QJsonValue &arg : agent.value(u"args"_s).toArray()) args.append(arg.toString());
-        m_settings.acpArgs = args.join(u" "_s);
-        m_settings.acpApiKeyEnv = agent.value(u"apiKeyEnv"_s).toString();
-        foundInInstalled = true;
-        break;
+    if (agentId != m_settings.acpAgentId) {
+        m_acpEfforts.clear();
+        m_acpCurrentEffort.clear();
     }
-
-    // If not found in installed agents, try presets
-    if (!foundInInstalled) {
-        const AcpAgentPreset preset = acpAgentPreset(agentId);
-        if (preset.id != u"custom"_s) {
-            m_settings.apiFormat = ApiFormat::AcpNative;
-            m_settings.acpAgentId = preset.id;
-            m_settings.acpCommand = preset.command;
-            m_settings.acpArgs = preset.args;
-            m_settings.acpApiKeyEnv = preset.apiKeyEnv;
-        } else {
-            // Custom agent - use the provided agentId
-            m_settings.apiFormat = ApiFormat::AcpNative;
-            m_settings.acpAgentId = agentId;
-            // Keep existing command and args from settings
-        }
+    const AcpAgentPreset launch = acpAgentLaunchLine(m_settings, agentId);
+    m_settings.apiFormat = ApiFormat::AcpNative;
+    m_settings.acpAgentId = agentId;
+    if (!launch.command.isEmpty()) {
+        m_settings.acpCommand = launch.command;
+        m_settings.acpArgs = launch.args;
+        m_settings.acpApiKeyEnv = launch.apiKeyEnv;
     }
 
     // Then set the model for this agent
@@ -6283,10 +6171,13 @@ void ChatWidget::showSettingsMenu()
             acpModelMenu->addSeparator();
         }
 
-        // Refresh models from running ACP agent
         auto *refreshModelsAction = acpModelMenu->addAction(i18n("Refresh from Agent…"));
         connect(refreshModelsAction, &QAction::triggered, this, [this, &menu]() {
-            m_agent.fetchAcpModels();
+            if (usesAcpNative(m_settings)) {
+                requestAcpAgentModels(m_settings.acpAgentId);
+            } else {
+                m_agent.fetchAcpModels();
+            }
             showInfoMessage(i18n("Fetching models from ACP agent…"), false);
             menu.close();
         });
@@ -6599,14 +6490,7 @@ void ChatWidget::addSuggestionCard(const QString &id, const Suggestion &suggesti
     auto *card = new SuggestionWidget(id, m_transcriptContainer);
     // The agent may anchor the suggestion to a workspace-relative path; resolve
     // it so Accept opens the right file even when the agent wrote "src/…".
-    Suggestion anchored = suggestion;
-    if (!anchored.path.isEmpty() && !QFileInfo(anchored.path).isAbsolute()) {
-        const QString workspace = m_agent.workspace();
-        if (!workspace.isEmpty()) {
-            anchored.path = QDir(workspace).absoluteFilePath(anchored.path);
-        }
-    }
-    card->setSuggestion(anchored.text, anchored.path, anchored.line);
+    card->setSuggestion(suggestion.text, suggestionPath(suggestion.path, m_agent.workspace()), suggestion.line);
     // Live while its tool is still running: the advice is on screen already,
     // but the call carrying it has not reported back yet.
     if (running) {
@@ -6620,32 +6504,12 @@ void ChatWidget::addSuggestionCard(const QString &id, const Suggestion &suggesti
             Q_EMIT openFileAtLineRequested(path, line);
         }
     });
-    connect(card, &SuggestionWidget::dismissed, this, [this](const QString &cardId) {
-        removeSuggestionCard(cardId);
+    connect(card, &SuggestionWidget::dismissed, this, [this, card]() {
+        removeSuggestionCard(card);
     });
     m_suggestionWidgets.insert(id, card);
     m_suggestionOrder.append(card);
     appendTranscriptWidget(card);
-    // Suggestion cards are transcript widgets with their own browsers; keep
-    // only the recent ones in a very long session.
-    constexpr int kMaxSuggestionCards = 100;
-    while (m_suggestionOrder.size() > kMaxSuggestionCards
-           && !(m_transcriptVirtualizer && m_transcriptVirtualizer->isActive())) {
-        SuggestionWidget *oldest = m_suggestionOrder.first();
-        if (!oldest) {
-            m_suggestionOrder.removeFirst();
-            continue;
-        }
-        const QString oldestId = oldest->suggestionId();
-        m_suggestionWidgets.remove(oldestId);
-        m_suggestionOrder.removeFirst();
-        if (m_transcriptLayout) {
-            m_transcriptLayout->removeWidget(oldest);
-        }
-        oldest->hide();
-        oldest->setParent(nullptr);
-        oldest->deleteLater();
-    }
     applyTranscriptCollapse();
     scrollToBottom();
 }
@@ -6660,40 +6524,20 @@ void ChatWidget::addSuggestionErrorCard(const QString &id, const QString &messag
     m_suggestionWidgets.insert(id, card);
     m_suggestionOrder.append(card);
     appendTranscriptWidget(card);
-    // Suggestion cards are transcript widgets with their own browsers; keep
-    // only the recent ones in a very long session.
-    constexpr int kMaxSuggestionCards = 100;
-    while (m_suggestionOrder.size() > kMaxSuggestionCards
-           && !(m_transcriptVirtualizer && m_transcriptVirtualizer->isActive())) {
-        SuggestionWidget *oldest = m_suggestionOrder.first();
-        if (!oldest) {
-            m_suggestionOrder.removeFirst();
-            continue;
-        }
-        const QString oldestId = oldest->suggestionId();
-        m_suggestionWidgets.remove(oldestId);
-        m_suggestionOrder.removeFirst();
-        if (m_transcriptLayout) {
-            m_transcriptLayout->removeWidget(oldest);
-        }
-        oldest->hide();
-        oldest->setParent(nullptr);
-        oldest->deleteLater();
-    }
     applyTranscriptCollapse();
     scrollToBottom();
 }
 
-void ChatWidget::removeSuggestionCard(const QString &id)
+void ChatWidget::removeSuggestionCard(SuggestionWidget *card)
 {
-    auto *card = m_suggestionWidgets.take(id);
-    if (!card) {
-        return;
+    if (m_suggestionWidgets.value(card->suggestionId()) == card) {
+        m_suggestionWidgets.remove(card->suggestionId());
     }
     m_suggestionOrder.removeAll(card);
     if (m_transcriptLayout) {
         m_transcriptLayout->removeWidget(card);
     }
+    card->hide();
     card->deleteLater();
     applyTranscriptCollapse();
 }
@@ -6702,95 +6546,64 @@ void ChatWidget::clearSuggestionCards()
 {
     // The generic transcript teardown deletes the widgets, but the hashes would
     // keep pointing at freed cards unless they are emptied here.
-    const QList<SuggestionWidget *> cards = m_suggestionWidgets.values();
-    for (auto *card : cards) {
-        m_suggestionOrder.removeAll(card);
-        if (m_transcriptLayout) {
+    for (auto *card : std::as_const(m_suggestionOrder)) {
+        if (card && m_transcriptLayout && m_transcriptLayout->indexOf(card) >= 0) {
             m_transcriptLayout->removeWidget(card);
+            card->hide();
+            card->deleteLater();
         }
-        card->deleteLater();
     }
     m_suggestionWidgets.clear();
     m_suggestionOrder.clear();
 }
 
-void ChatWidget::showQuestionCard(const PermissionRequest &request)
+void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
 {
-    QJsonObject args;
-    const QJsonDocument argsDoc = QJsonDocument::fromJson(request.details.toUtf8());
-    if (argsDoc.isObject()) {
-        args = argsDoc.object();
-    }
-    QString questionText = request.questionText.trimmed();
-    if (questionText.isEmpty() && !args.isEmpty()) {
-        questionText = questionTextFromToolArguments(args);
-    }
-    // ACP can carry the question as plain text rather than JSON. Never render
-    // a card whose only content is the literal tool name.
-    if (questionText.isEmpty() && !request.details.trimmed().isEmpty()
-        && !request.details.trimmed().startsWith(u'{')) {
-        questionText = request.details.trimmed();
-    }
-    if (questionText.isEmpty() && !request.summary.isEmpty()
-        && request.summary != request.toolName && request.summary != request.originalToolName) {
-        questionText = request.summary;
-    }
-    if (questionText.isEmpty()) {
-        questionText = i18n("The agent is waiting for your answer.");
-    }
-    const bool hadExplicitOptions = !request.questionOptions.isEmpty();
-    QStringList options = request.questionOptions;
-    if (options.isEmpty() && !args.isEmpty()) {
-        options = questionOptionsFromToolArguments(args);
-    }
-    bool allowFreeform = request.allowFreeform;
-    if (options.isEmpty()) {
-        // A card with neither chips nor a text box cannot be answered.
-        allowFreeform = true;
-    } else if (!hadExplicitOptions
-               && (args.contains(u"allow_freeform"_s) || args.contains(u"allowFreeform"_s))) {
-        allowFreeform = questionAllowFreeformFromToolArguments(args, request.allowFreeform);
+    auto *card = m_questionWidgets.value(request.toolCallId);
+    if (!card) {
+        card = new QuestionWidget(request.toolCallId, m_transcriptContainer);
+        m_questionWidgets.insert(request.toolCallId, card);
+        m_questionOrder.append(card);
+        connect(card, &QuestionWidget::answered, this, [this, card](const QString &questionCallId, const QString &answer) {
+            // Retire the card before answering, which can finish the tool synchronously.
+            m_questionWidgets.remove(questionCallId);
+            retireIntentWidget(card);
+            const QString taskId = m_subtaskQuestionTaskIds.take(questionCallId);
+            if (taskId.isEmpty()) {
+                m_agent.answerQuestion(answer);
+            } else {
+                m_agent.answerSubtaskQuestion(taskId, answer);
+            }
+            updateSendButtonState();
+            m_prompt->setFocus();
+        });
+        if (!dock) {
+            appendTranscriptWidget(card);
+        }
     }
 
-    if (auto *existing = m_questionWidgets.value(request.toolCallId)) {
-        if (!existing->isAnswered()) {
-            existing->setQuestion(questionText, options, allowFreeform);
-            existing->show();
-            updateIntentDockVisibility();
+    const QJsonObject args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+    const QString text = request.questionText.trimmed().isEmpty()
+        ? questionTextFromToolArguments(args) : request.questionText.trimmed();
+    const QStringList options = request.questionOptions.isEmpty()
+        ? questionOptionsFromToolArguments(args) : request.questionOptions;
+    // Explicit options on the request include the provider's interaction mode.
+    const bool allowFreeform = options.isEmpty() || (request.questionOptions.isEmpty()
+        ? questionAllowFreeformFromToolArguments(args, request.allowFreeform) : request.allowFreeform);
+    const QString displayText = text.isEmpty()
+        ? (options.isEmpty() ? i18n("Waiting for question text…") : i18n("Choose an answer."))
+        : text;
+    card->setQuestion(displayText, options, allowFreeform, dock && (!text.isEmpty() || !options.isEmpty()));
+    if (dock) {
+        if (m_intentDockLayout->indexOf(card) < 0) {
+            addIntentWidget(card);
+        }
+        if (m_agent.acpClient()->pendingBackgroundQuestionId() != request.toolCallId) {
             m_turnStatus->setActivity(i18n("Waiting for your answer"));
             setWorkingIndicator(false);
-            scrollToBottom();
-            return;
         }
-        m_questionWidgets.remove(request.toolCallId);
+        scrollToBottom();
     }
-
-    auto *card = new QuestionWidget(request.toolCallId, m_intentDock);
-    card->setQuestion(questionText, options, allowFreeform);
-    connect(card, &QuestionWidget::answered, this, [this, card](const QString &questionCallId, const QString &answer) {
-        // The agent resumes from the answer: the tool result *is* the user's
-        // words, so there is nothing else to hand back. A sub-agent's question
-        // is routed to that child instead of the parent's parked turn.
-        if (m_subtaskQuestionTaskIds.contains(questionCallId)) {
-            const QString taskId = m_subtaskQuestionTaskIds.take(questionCallId);
-            m_agent.answerSubtaskQuestion(taskId, answer);
-        } else {
-            m_agent.answerQuestion(answer);
-        }
-        // The card is becoming transcript history, not a live request. Drop it
-        // from the routing map so turn-end cleanup cannot delete an answered
-        // card and so the map cannot grow one entry per question.
-        m_questionWidgets.remove(questionCallId);
-        retireIntentWidget(card);
-        updateSendButtonState();
-        m_prompt->setFocus();
-    });
-    m_questionWidgets.insert(request.toolCallId, card);
-    m_questionOrder.append(card);
-    addIntentWidget(card);
-    m_turnStatus->setActivity(i18n("Waiting for your answer"));
-    setWorkingIndicator(false);
-    scrollToBottom();
 }
 
 void ChatWidget::removeQuestionCard(const QString &toolCallId)
@@ -6800,8 +6613,8 @@ void ChatWidget::removeQuestionCard(const QString &toolCallId)
         return;
     }
     m_questionOrder.removeAll(card);
-    if (m_intentDockLayout) {
-        m_intentDockLayout->removeWidget(card);
+    if (QWidget *parent = card->parentWidget(); parent && parent->layout()) {
+        parent->layout()->removeWidget(card);
     }
     card->hide();
     card->deleteLater();
@@ -6814,23 +6627,12 @@ void ChatWidget::clearQuestionCards(const QString &keepId)
     // in the dock offering buttons that can no longer resume anything. The
     // exception is an agent-side ACP question tool: its turn may end before the
     // user answers, and the answer still becomes the next prompt.
-    const QList<QuestionWidget *> cards = m_questionWidgets.values();
-    for (auto *card : cards) {
-        if (card->questionCallId() == keepId) {
-            continue;
+    const auto ids = m_questionWidgets.keys();
+    for (const QString &id : ids) {
+        if (id != keepId) {
+            removeQuestionCard(id);
         }
-        m_questionWidgets.remove(card->questionCallId());
-        m_questionOrder.removeAll(card);
-        if (m_intentDockLayout) {
-            m_intentDockLayout->removeWidget(card);
-        }
-        // removeWidget() only unregisters the card: it stays a visible child
-        // of the dock until deleteLater() runs, so a stale question would keep
-        // painting over the composer in the meantime. Hide it as it goes.
-        card->hide();
-        card->deleteLater();
     }
-    updateIntentDockVisibility();
 }
 
 void ChatWidget::enqueuePermissionRequest(const PermissionRequest &request)
@@ -6972,6 +6774,47 @@ void ChatWidget::retirePermissionRequest(const QString &toolCallId)
     QTimer::singleShot(0, this, &ChatWidget::showNextQueuedPermission);
 }
 
+SubtaskWidget *ChatWidget::ensureSubtaskCard(const QString &taskId)
+{
+    if (SubtaskWidget *card = m_subtaskWidgets.value(taskId); card && m_subtaskAnchors.contains(taskId)) {
+        return card;
+    }
+    QWidget *anchor = lastTranscriptContentWidget();
+    if (ToolCallWidget *tool = m_toolCallWidgets.value(taskId)) {
+        const int index = m_transcriptLayout->indexOf(tool);
+        if (index >= 0) {
+            anchor = index > 0 ? m_transcriptLayout->itemAt(index - 1)->widget() : nullptr;
+            m_transcriptLayout->removeWidget(tool);
+        }
+        releaseVirtualTranscriptWidget(tool);
+        tool->hide();
+        tool->deleteLater();
+    }
+    auto *card = new SubtaskWidget(taskId, m_intentDock);
+    connect(card, &SubtaskWidget::cancelRequested, this, [this](const QString &id) {
+        m_agent.cancelSubtask(id);
+    });
+    wireSubtaskWorktreeActions(card);
+    m_subtaskWidgets.insert(taskId, card);
+    m_subtaskOrder.append(card);
+    m_subtaskAnchors.insert(taskId, anchor);
+    addIntentWidget(card);
+    return card;
+}
+
+void ChatWidget::updateAcpSubtaskCard(const PermissionRequest &request)
+{
+    const SubagentRecord record = m_agent.subagent(request.toolCallId);
+    const bool nativeSession = !request.acpSubagentSessionId.isEmpty();
+    SubtaskWidget *card = ensureSubtaskCard(request.toolCallId);
+    card->setCanCancel(request.canCancelSubagent);
+    card->startAgent(record.agentName, record.modeId, record.description);
+    if (!nativeSession && request.summary != record.description
+        && request.summary != request.toolName && request.summary != request.originalToolName) {
+        card->appendActivity(request.summary, false);
+    }
+}
+
 void ChatWidget::wireSubtaskWorktreeActions(SubtaskWidget *subtaskWidget)
 {
     if (!subtaskWidget) {
@@ -7031,7 +6874,7 @@ void ChatWidget::markRunningSubtasksAbandoned()
     bool changed = false;
     const QList<QPointer<SubtaskWidget>> cards = m_subtaskOrder;
     for (const QPointer<SubtaskWidget> &card : cards) {
-        if (!card || !card->isRunning()) {
+        if (!card || !card->isRunning() || m_agent.acpClient()->hasRunningSubagent(card->taskId())) {
             continue;
         }
         card->markAbandoned(i18n("Stopped when the turn ended."));
@@ -7608,7 +7451,6 @@ void ChatWidget::clearTranscriptContents()
     m_pendingProgress.clear();
     m_activityPills.clear();
     m_pinnedViewportWidget = nullptr;
-    m_questionTexts.clear();
     if (m_streamRenderTimer) {
         m_streamRenderTimer->stop();
     }
@@ -7990,20 +7832,6 @@ void ChatWidget::restoreHistoricalTool(const QString &toolCallId, const QString 
     result.output = hasResult ? output : QString();
     result.cancelled = hasResult && restoredResultWasCancelled(result.output);
     result.ok = !result.cancelled && !result.output.contains(u"STATUS: failure"_s);
-    // A question's payload is prose, not arguments: without this the restored
-    // card shows only the answer and the question that prompted it is lost.
-    // setFinished clears the running input, so the question is folded into the
-    // finished body instead.
-    if (canonicalName == u"question"_s || toolName == u"question"_s) {
-        const QString asked = questionTextFromToolArguments(argsObj);
-        if (!asked.isEmpty()) {
-            if (result.output.trimmed().isEmpty()) {
-                result.output = asked;
-            } else if (!result.output.contains(asked.left(40))) {
-                result.output = asked + u"\n\n— Answer: "_s + result.output;
-            }
-        }
-    }
     toolWidget->setFinished(result);
 
     if (!m_toolCallWidgets.contains(toolCallId)) {
@@ -8219,52 +8047,24 @@ void ChatWidget::rebuildTranscript()
             connect(subtaskWidget, &SubtaskWidget::cancelRequested, this, [this, liveTaskId](const QString &) {
                 m_agent.cancelSubtask(liveTaskId);
             });
-            const QString agentName = restoredArgs.value(u"agent"_s).toString();
-            subtaskWidget->startAgent(agentName.isEmpty() ? i18n("Sub-agent") : agentName,
-                                      restoredArgs.value(u"mode"_s).toString(),
-                                      restoredArgs.value(u"description"_s).toString());
-            if (!m_subtaskWidgets.contains(widgetKey)) {
+            const SubagentRecord restoredRecord = m_agent.subagent(spec.id);
+            subtaskWidget->startAgent(restoredRecord.agentName.isEmpty() ? restoredArgs.value(u"agent"_s).toString() : restoredRecord.agentName,
+                                      restoredRecord.modeId.isEmpty() ? restoredArgs.value(u"mode"_s).toString() : restoredRecord.modeId,
+                                      restoredRecord.description.isEmpty() ? restoredArgs.value(u"description"_s).toString() : restoredRecord.description);
+            if (!m_subtaskWidgets.value(widgetKey)) {
                 m_subtaskWidgets.insert(widgetKey, subtaskWidget);
             }
             m_subtaskOrder.append(subtaskWidget);
-            // The live path caps sub-agent cards; a restored conversation must
-            // obey the same budget or reopening a long orchestration session
-            // materializes every historical card at once.
-            constexpr int kMaxRestoredSubtaskCards = 40;
-            while (m_subtaskOrder.size() > kMaxRestoredSubtaskCards
-                   && !(m_transcriptVirtualizer && m_transcriptVirtualizer->isActive())) {
-                int victimIndex = -1;
-                for (int i = 0; i < m_subtaskOrder.size(); ++i) {
-                    SubtaskWidget *candidate = m_subtaskOrder.at(i);
-                    if (candidate && !candidate->isRunning()) {
-                        victimIndex = i;
-                        break;
-                    }
-                }
-                if (victimIndex < 0) {
-                    break;
-                }
-                SubtaskWidget *victim = m_subtaskOrder.takeAt(victimIndex);
-                m_subtaskWidgets.remove(victim->taskId());
-                m_subtaskAnchors.remove(victim->taskId());
-                if (m_subtaskDock) {
-                    m_subtaskDock->removeCard(victim);
-                }
-                if (m_transcriptLayout) {
-                    m_transcriptLayout->removeWidget(victim);
-                }
-                victim->hide();
-                victim->setParent(nullptr);
-                victim->deleteLater();
-            }
-            const SubagentRecord restoredRecord = m_agent.subagent(spec.id);
             if (spec.hasResult) {
                 ToolResult result;
                 result.toolCallId = widgetKey;
                 result.name = spec.resultName.isEmpty() ? toolName : spec.resultName;
                 result.output = spec.output;
-                result.cancelled = restoredResultWasCancelled(spec.output);
-                result.ok = !result.cancelled && !spec.output.contains(u"STATUS: failure"_s);
+                const bool recordedOutcome = !restoredRecord.taskId.isEmpty() && restoredRecord.status != u"running"_s;
+                result.cancelled = recordedOutcome ? restoredRecord.status == u"cancelled"_s : restoredResultWasCancelled(spec.output);
+                result.interrupted = recordedOutcome && restoredRecord.status == u"interrupted"_s;
+                result.ok = recordedOutcome ? restoredRecord.status == u"ok"_s
+                                            : !result.cancelled && !spec.output.contains(u"STATUS: failure"_s);
                 subtaskWidget->finishAgent(result);
                 restoreSubtaskWorktree(subtaskWidget, restoredRecord);
                 // A restored sub-agent that already reported back belongs to
@@ -8274,7 +8074,10 @@ void ChatWidget::rebuildTranscript()
                 subtaskWidget->setHeightBudget(0);
                 appendTranscriptWidget(subtaskWidget);
                 subtaskWidget->show();
-            } else if (m_agent.runningSubtaskIds().contains(spec.id)) {
+            } else if (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id)) {
+                if (restoredRecord.isolation == u"acp"_s) {
+                    subtaskWidget->setCanCancel(m_agent.acpClient()->canCancelSubagent(spec.id));
+                }
                 // Still running (a rebuild during the turn): the card below
                 // whatever was placed just before it in the rebuild order,
                 // which is the position it ran in.
@@ -8313,56 +8116,54 @@ void ChatWidget::rebuildTranscript()
             return;
         }
 
-        if (canonicalToolName == u"suggest"_s || toolName == u"suggest"_s) {
-            QJsonObject restoredArgs;
-            const QJsonDocument restoredDoc = QJsonDocument::fromJson(argumentsJson.toUtf8());
-            if (!restoredDoc.isNull() && restoredDoc.isObject()) {
-                restoredArgs = restoredDoc.object();
+        if (canonicalToolName == u"question"_s) {
+            const auto args = QJsonDocument::fromJson(argumentsJson.toUtf8()).object();
+            const QString question = questionTextFromToolArguments(args);
+            if (question.isEmpty()) {
+                return;
             }
-            Suggestion suggestion;
-            suggestion.text = suggestionTextFromToolArguments(restoredArgs);
-            suggestion.path = firstStringToolArgument(
-                restoredArgs, {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"target"_s, u"uri"_s});
-            if (suggestion.path.startsWith(u"file://"_s)) {
-                suggestion.path = QUrl(suggestion.path).toLocalFile();
+            auto *card = new QuestionWidget(widgetKey, m_transcriptContainer);
+            card->setQuestion(question, {}, false, false);
+            // ACP tools may return a status message while the human answer is
+            // still pending. Native question results are the user's own text.
+            if (spec.hasResult && !restoredResultWasCancelled(spec.output)
+                && !spec.output.contains(u"STATUS: failure"_s)) {
+                const QJsonDocument result = QJsonDocument::fromJson(spec.output.toUtf8());
+                if (result.isObject()) {
+                    card->markAnswered(firstStringToolArgument(result.object(), {u"answer"_s}));
+                } else if (spec.output.startsWith(u"TOOL: "_s)) {
+                    // Native tool history wraps the user's answer in an observation.
+                    const QString marker = u"\nOBSERVATION:\n"_s;
+                    const qsizetype start = spec.output.indexOf(marker);
+                    const qsizetype end = spec.output.lastIndexOf(u"\nNEXT: "_s);
+                    if (start >= 0 && end >= start + marker.size()) {
+                        card->markAnswered(spec.output.mid(start + marker.size(), end - start - marker.size()).trimmed());
+                    }
+                } else if (!usesAcpNative(m_settings)) {
+                    card->markAnswered(spec.output.trimmed());
+                }
             }
-            const QJsonValue restoredLine = restoredArgs.contains(u"line"_s)
-                ? restoredArgs.value(u"line"_s)
-                : (restoredArgs.contains(u"start_line"_s) ? restoredArgs.value(u"start_line"_s)
-                                                          : restoredArgs.value(u"startLine"_s));
-            if (restoredLine.isDouble()) {
-                suggestion.line = restoredLine.toInt();
-            } else if (restoredLine.isString()) {
-                suggestion.line = restoredLine.toString().trimmed().toInt();
-            } else {
-                suggestion.line = 0;
+            m_questionOrder.append(card);
+            appendTranscriptWidget(card);
+            return;
+        }
+
+        if (canonicalToolName == u"suggest"_s) {
+            PermissionRequest request;
+            request.details = argumentsJson;
+            Suggestion suggestion = suggestionFromRequest(request);
+            if (suggestion.text.isEmpty() && spec.hasResult) {
+                fillSuggestionFromResult(suggestion, spec.output);
             }
             if (suggestion.text.isEmpty()) {
                 return;
             }
             auto *card = new SuggestionWidget(widgetKey, m_transcriptContainer);
-            card->setSuggestion(suggestion.text, suggestion.path, suggestion.line);
+            card->setSuggestion(suggestion.text, suggestionPath(suggestion.path, m_agent.workspace()),
+                                suggestion.line);
             card->markDecided();
-            if (!m_suggestionWidgets.contains(widgetKey)) {
-                m_suggestionWidgets.insert(widgetKey, card);
-            }
             m_suggestionOrder.append(card);
             appendTranscriptWidget(card);
-            constexpr int kMaxRestoredSuggestionCards = 100;
-            while (m_suggestionOrder.size() > kMaxRestoredSuggestionCards
-                   && !(m_transcriptVirtualizer && m_transcriptVirtualizer->isActive())) {
-                SuggestionWidget *oldest = m_suggestionOrder.takeFirst();
-                if (!oldest) {
-                    continue;
-                }
-                m_suggestionWidgets.remove(oldest->suggestionId());
-                if (m_transcriptLayout) {
-                    m_transcriptLayout->removeWidget(oldest);
-                }
-                oldest->hide();
-                oldest->setParent(nullptr);
-                oldest->deleteLater();
-            }
             return;
         }
 
@@ -8520,11 +8321,12 @@ void ChatWidget::rebuildTranscript()
                 const HistoricalTool &spec = callsStorage->at(occurrence);
                 const QString toolName = !spec.specName.isEmpty() ? spec.specName : spec.resultName;
                 const QString canonical = canonicalToolName(toolName);
-                if (canonical != subtaskToolName() && canonical != u"suggest"_s) {
+                if (canonical != subtaskToolName() && canonical != u"suggest"_s && canonical != u"question"_s) {
                     entry.toolKeys.append(spec.widgetKey);
                 }
                 entry.estimatedHeight += spec.output.size() > 0 || spec.hasResult ? 130 : 90;
-                if (canonical == subtaskToolName() && m_agent.runningSubtaskIds().contains(spec.id)) {
+                if (canonical == subtaskToolName()
+                    && (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id))) {
                     entry.pinned = true;
                 }
             }

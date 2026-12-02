@@ -113,15 +113,20 @@ static QHash<QString, QString> buildToolAliasMap()
     map[u"plan/write"_s] = u"write_plan_file"_s;
     map[u"project/query"_s] = u"query_project_graph"_s;
     map[u"suggest"_s] = u"suggest"_s;
+    map[u"_kateai/suggest"_s] = u"suggest"_s;
     map[u"suggestion"_s] = u"suggest"_s;
     map[u"suggest_change"_s] = u"suggest"_s;
     map[u"suggest_edit"_s] = u"suggest"_s;
     map[u"suggest_improvement"_s] = u"suggest"_s;
+    map[u"post_suggestion"_s] = u"suggest"_s;
+    map[u"postSuggestion"_s] = u"suggest"_s;
     map[u"propose"_s] = u"suggest"_s;
     map[u"advice"_s] = u"suggest"_s;
     map[u"question"_s] = u"question"_s;
     // Agents ask the user under several names; all park the turn the same way.
     map[u"ask_user"_s] = u"question"_s;
+    map[u"askUser"_s] = u"question"_s;
+    map[u"_kateai/ask_user"_s] = u"question"_s;
     map[u"ask_user_question"_s] = u"question"_s;
     map[u"ask_question"_s] = u"question"_s;
     map[u"ask_user_input"_s] = u"question"_s;
@@ -240,27 +245,42 @@ QString firstTextValue(const QJsonObject &args, const QStringList &keys)
     return {};
 }
 
-QJsonObject questionSourceObject(const QJsonObject &args)
+QJsonObject interactionArguments(const QJsonObject &args)
 {
-    const QJsonValue questions = args.value(u"questions"_s);
-    if (questions.isArray()) {
-        const QJsonArray array = questions.toArray();
-        if (!array.isEmpty()) {
-            if (array.first().isObject()) {
-                return array.first().toObject();
-            }
-            if (array.first().isString()) {
-                QJsonObject source;
-                source.insert(u"question"_s, array.first().toString());
-                return source;
+    QJsonObject arguments = args;
+    for (const QString &field : {u"arguments"_s, u"input"_s}) {
+        const QJsonObject wrapped = normalizeRawInput(args.value(field));
+        for (auto it = wrapped.constBegin(); it != wrapped.constEnd(); ++it) {
+            const QJsonValue current = arguments.value(it.key());
+            if (current.isUndefined() || current.isNull()
+                || (current.isString() && current.toString().trimmed().isEmpty())
+                || (current.isArray() && current.toArray().isEmpty())
+                || (current.isObject() && current.toObject().isEmpty())) {
+                arguments.insert(it.key(), it.value());
             }
         }
     }
-    const QJsonValue question = args.value(u"question"_s);
-    if (question.isObject()) {
-        return question.toObject();
+    return arguments;
+}
+
+QJsonObject interactionItem(const QJsonObject &args, const QString &key, const QString &listKey)
+{
+    const QJsonArray items = args.value(listKey).toArray();
+    if (!items.isEmpty()) {
+        const QJsonValue first = items.first();
+        if (first.isObject()) {
+            return first.toObject();
+        }
+        if (first.isString() && !first.toString().trimmed().isEmpty()) {
+            return QJsonObject{{key, first}};
+        }
     }
-    return args;
+    return args.value(key).toObject();
+}
+
+QString interactionMessage(const QJsonObject &args)
+{
+    return firstTextValue(args, {u"message"_s, u"text"_s, u"description"_s, u"content"_s});
 }
 
 void appendOptionValues(QStringList *out, const QJsonValue &value)
@@ -318,68 +338,105 @@ QString firstStringToolArgument(const QJsonObject &args, const QStringList &keys
     return firstTextValue(args, keys);
 }
 
-QString questionTextFromToolArguments(const QJsonObject &args)
+QString questionTextFromToolArguments(const QJsonObject &args, bool allowFallback)
 {
-    const QJsonObject source = questionSourceObject(args);
-    QString text = firstTextValue(source, {u"question"_s, u"prompt"_s, u"message"_s, u"text"_s,
-                                          u"header"_s, u"title"_s, u"description"_s});
+    const QJsonObject arguments = interactionArguments(args);
+    const QJsonObject item = interactionItem(arguments, u"question"_s, u"questions"_s);
+    const QStringList keys = {u"question"_s, u"questionText"_s, u"question_text"_s, u"prompt"_s, u"text"_s};
+    QString text = firstTextValue(item, keys + QStringList{u"title"_s});
     if (text.isEmpty()) {
-        text = firstTextValue(args, {u"question"_s, u"prompt"_s, u"message"_s, u"text"_s,
-                                    u"header"_s, u"title"_s, u"description"_s});
+        text = interactionMessage(item);
     }
-    return text;
+    if (text.isEmpty()) {
+        text = firstTextValue(arguments, keys);
+    }
+    return allowFallback && text.isEmpty() ? interactionMessage(arguments) : text;
 }
 
 QStringList questionOptionsFromToolArguments(const QJsonObject &args)
 {
     QStringList options;
-    const QJsonObject source = questionSourceObject(args);
-    for (const QString &key : {u"options"_s, u"choices"_s, u"answers"_s}) {
-        appendOptionValues(&options, source.value(key));
-        appendOptionValues(&options, args.value(key));
+    const QJsonObject arguments = interactionArguments(args);
+    const QJsonObject item = interactionItem(arguments, u"question"_s, u"questions"_s);
+    const QStringList keys = {u"options"_s, u"choices"_s, u"answers"_s};
+    for (const QString &key : keys) {
+        appendOptionValues(&options, item.value(key));
+    }
+    if (options.isEmpty()) {
+        for (const QString &key : keys) {
+            appendOptionValues(&options, arguments.value(key));
+        }
     }
     return options;
 }
 
 bool questionAllowFreeformFromToolArguments(const QJsonObject &args, bool fallback)
 {
-    const QJsonObject source = questionSourceObject(args);
-    if (source.contains(u"allow_freeform"_s)) {
-        return boolishJson(source.value(u"allow_freeform"_s), fallback);
-    }
-    if (source.contains(u"allowFreeform"_s)) {
-        return boolishJson(source.value(u"allowFreeform"_s), fallback);
-    }
-    if (args.contains(u"allow_freeform"_s)) {
-        return boolishJson(args.value(u"allow_freeform"_s), fallback);
-    }
-    if (args.contains(u"allowFreeform"_s)) {
-        return boolishJson(args.value(u"allowFreeform"_s), fallback);
+    const QJsonObject arguments = interactionArguments(args);
+    const QJsonObject item = interactionItem(arguments, u"question"_s, u"questions"_s);
+    for (const QJsonObject &source : {item, arguments}) {
+        for (const QString &key : {u"allow_freeform"_s, u"allowFreeform"_s}) {
+            if (source.contains(key)) {
+                return boolishJson(source.value(key), fallback);
+            }
+        }
     }
     return fallback;
 }
 
-QString suggestionTextFromToolArguments(const QJsonObject &args)
+QString suggestionTextFromToolArguments(const QJsonObject &args, bool allowFallback)
 {
-    QString text = firstTextValue(args, {u"suggestion"_s, u"message"_s, u"text"_s, u"description"_s,
-                                        u"content"_s, u"advice"_s, u"recommendation"_s, u"title"_s,
-                                        u"prompt"_s});
-    if (!text.isEmpty()) {
-        return text;
+    const QJsonObject arguments = interactionArguments(args);
+    const QStringList keys = {u"suggestion"_s, u"suggestionText"_s, u"suggestion_text"_s,
+                              u"advice"_s, u"recommendation"_s, u"text"_s};
+    const QJsonObject item = interactionItem(arguments, u"suggestion"_s, u"suggestions"_s);
+    QString text = arguments.value(u"suggestion"_s).toString().trimmed();
+    if (text.isEmpty()) {
+        text = firstTextValue(item, keys + QStringList{u"description"_s, u"content"_s, u"title"_s, u"message"_s});
     }
-    const QJsonValue suggestions = args.value(u"suggestions"_s);
-    if (suggestions.isArray() && !suggestions.toArray().isEmpty()) {
-        const QJsonValue first = suggestions.toArray().first();
-        if (first.isString()) {
-            return first.toString().trimmed();
-        }
-        if (first.isObject()) {
-            return firstTextValue(first.toObject(),
-                                  {u"suggestion"_s, u"text"_s, u"message"_s, u"description"_s,
-                                   u"content"_s, u"advice"_s, u"recommendation"_s});
+    if (text.isEmpty()) {
+        text = firstTextValue(arguments, keys);
+    }
+    if (allowFallback && text.isEmpty()) {
+        text = firstTextValue(arguments, {u"message"_s, u"text"_s, u"description"_s, u"content"_s, u"prompt"_s});
+    }
+    return text;
+}
+
+Suggestion suggestionFromToolArguments(const QJsonObject &args, bool *validLine)
+{
+    const QJsonObject arguments = interactionArguments(args);
+    const QJsonObject item = interactionItem(arguments, u"suggestion"_s, u"suggestions"_s);
+    Suggestion suggestion;
+    suggestion.text = suggestionTextFromToolArguments(arguments);
+    const QStringList pathKeys = {u"path"_s, u"file_path"_s, u"filePath"_s, u"file"_s, u"target"_s, u"TargetFile"_s, u"uri"_s};
+    suggestion.path = firstTextValue(arguments, pathKeys);
+    if (suggestion.path.isEmpty()) {
+        suggestion.path = firstTextValue(item, pathKeys);
+    }
+    const QUrl url(suggestion.path);
+    if (url.isLocalFile()) {
+        suggestion.path = url.toLocalFile();
+    }
+
+    QJsonValue line;
+    for (const QJsonObject &source : {arguments, item}) {
+        for (const QString &key : {u"line"_s, u"start_line"_s, u"startLine"_s}) {
+            line = source.value(key);
+            if (!line.isUndefined() && !line.isNull()) {
+                const int number = line.isString() ? line.toString().trimmed().toInt() : line.toInt();
+                suggestion.line = qMax(0, number);
+                if (validLine) {
+                    *validLine = number > 0;
+                }
+                return suggestion;
+            }
         }
     }
-    return {};
+    if (validLine) {
+        *validLine = true;
+    }
+    return suggestion;
 }
 
 namespace
@@ -2390,8 +2447,7 @@ AcpAgentQuirks acpAgentQuirks(const QString &agentId, const QString &command)
     if (agentId == u"grok-build"_s || lowerBase == u"grok"_s) {
         // grok agent stdio --model <model> --always-approve
         q.modelFlag = true;
-    } else if (agentId == u"minimax-code"_s || lowerBase == u"mcode"_s) {
-        q.stripNpmTokens = true;
+    } else if (agentId == u"minimax-code"_s || agentId == u"mcode"_s || lowerBase == u"mcode"_s) {
         q.needsAcpSubcommand = true;
     } else if (lowerBase.contains(u"agy_acp_server"_s)) {
         // Legacy gflags-based standalone binary: reject Chromium's standard

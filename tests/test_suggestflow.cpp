@@ -17,6 +17,7 @@
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
 #include <QNetworkProxyFactory>
 #include <QProcess>
 #include <QTemporaryDir>
@@ -160,7 +161,7 @@ private Q_SLOTS:
         const PermissionRequest request = suggestRequestFor(Provider::OpenAICompatible, u"Suggest an improvement."_s, &arrived);
         QVERIFY2(arrived, "no suggest call arrived");
         QVERIFY2(request.details.contains(u"std::string_view"_s), qPrintable(request.details));
-        QVERIFY2(request.summary.contains(u"std::string_view"_s), qPrintable(request.summary));
+        QCOMPARE(request.summary, u"Use std::string_view here instead of a const reference."_s);
     }
 
     void argumentObjectShapeKeepsTheAdvice()
@@ -172,7 +173,10 @@ private Q_SLOTS:
         const PermissionRequest request = suggestRequestFor(Provider::OpenAICompatible, u"Suggest with object arguments."_s, &arrived);
         QVERIFY2(arrived, "no suggest call arrived");
         QVERIFY2(request.details.contains(u"std::string_view"_s), qPrintable(request.details));
-        QVERIFY2(request.summary.contains(u"std::string_view"_s), qPrintable(request.summary));
+        QCOMPARE(request.summary, u"Use std::string_view here instead of a const reference."_s);
+        const Suggestion suggestion = suggestionFromToolArguments(QJsonDocument::fromJson(request.details.toUtf8()).object());
+        QCOMPARE(suggestion.path, u"src/main.cpp"_s);
+        QCOMPARE(suggestion.line, 42);
     }
 
     void anthropicFragmentShapeKeepsTheAdvice()
@@ -181,6 +185,7 @@ private Q_SLOTS:
         const PermissionRequest request = suggestRequestFor(Provider::ClaudeCompatible, u"Suggest an improvement."_s, &arrived);
         QVERIFY2(arrived, "no suggest call arrived");
         QVERIFY2(request.details.contains(u"std::string_view"_s), qPrintable(request.details));
+        QCOMPARE(request.summary, u"Use std::string_view here instead of a const reference."_s);
     }
 };
 

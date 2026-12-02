@@ -167,8 +167,16 @@ private Q_SLOTS:
         QCOMPARE(fake->lastPrompt, u"hello"_s);
     }
 
+    void permissionRoundTrip_data()
+    {
+        QTest::addColumn<bool>("cancelBeforeReply");
+        QTest::newRow("approved") << false;
+        QTest::newRow("cancelled") << true;
+    }
+
     void permissionRoundTrip()
     {
+        QFETCH(bool, cancelBeforeReply);
         FakeSession *fake = nullptr;
         AcpServer server([&fake](const QString &, const QString &, QString *) -> AcpServerSession * {
             fake = new FakeSession;
@@ -222,8 +230,18 @@ private Q_SLOTS:
                                                 {u"optionId"_s, u"allow_session"_s}}}}},
                           })
                 .toJson(QJsonDocument::Compact);
+        if (cancelBeforeReply) {
+            const QJsonObject cancel{{u"jsonrpc"_s, u"2.0"_s}, {u"method"_s, u"session/cancel"_s},
+                                     {u"params"_s, QJsonObject{{u"sessionId"_s, sessionId}}}};
+            QVERIFY(server.handleLine(QJsonDocument(cancel).toJson(QJsonDocument::Compact), &error));
+            QVERIFY(fake->cancelled);
+        }
         QVERIFY(server.handleLine(response, &error));
         QVERIFY(fake);
+        if (cancelBeforeReply) {
+            QVERIFY(fake->lastToolCall.isEmpty());
+            return;
+        }
         QCOMPARE(fake->lastDecision, PermissionDecision::AllowSession);
         QCOMPARE(fake->lastToolCall, u"call-1"_s);
 

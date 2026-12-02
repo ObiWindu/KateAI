@@ -157,6 +157,7 @@ private:
     QLineEdit *m_acpApiKeyEnv = nullptr;
     QLineEdit *m_acpRegistrySearch = nullptr;
     QLabel *m_acpModelStatus = nullptr;
+    QPushButton *m_acpFetchButton = nullptr;
     QListWidget *m_acpRegistryResults = nullptr;
     QLabel *m_acpRegistryStatus = nullptr;
     QNetworkAccessManager *m_acpRegistryNetwork = nullptr;

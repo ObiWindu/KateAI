@@ -292,6 +292,8 @@ private:
     // and a card rebuilt from saved history, so a restored worktree patch can
     // still be applied or discarded.
     void wireSubtaskWorktreeActions(SubtaskWidget *subtaskWidget);
+    SubtaskWidget *ensureSubtaskCard(const QString &taskId);
+    void updateAcpSubtaskCard(const PermissionRequest &request);
     void restoreSubtaskWorktree(SubtaskWidget *subtaskWidget, const SubagentRecord &record);
 
     // --- Suggestion cards ------------------------------------------------------
@@ -303,14 +305,14 @@ private:
     // carrying the advice has not reported back yet.
     void addSuggestionCard(const QString &id, const Suggestion &suggestion, bool running = false);
     void addSuggestionErrorCard(const QString &id, const QString &message);
-    void removeSuggestionCard(const QString &id);
+    void removeSuggestionCard(SuggestionWidget *card);
     void clearSuggestionCards();
 
     // --- Question cards --------------------------------------------------------
     // The `question` tool stops the turn until the user answers, so its card
     // lives in the intent dock while it waits and is retired into the
     // transcript once it does. Keyed by tool call id, like the tool cards.
-    void showQuestionCard(const PermissionRequest &request);
+    void showQuestionCard(const PermissionRequest &request, bool dock = true);
     // Retires one docked question card, e.g. when a newer question replaced the
     // parked RPC or the turn stopped.
     void removeQuestionCard(const QString &toolCallId);
@@ -553,10 +555,6 @@ private:
     // Live question cards, keyed by the tool call id that asked them.
     QHash<QString, QuestionWidget *> m_questionWidgets;
     QList<QPointer<QuestionWidget>> m_questionOrder;
-    // The question each question tool asked, keyed by the tool call id. The
-    // card shows it while the question is open; when the tool finishes the
-    // answer takes the body, so the question is folded back in.
-    QHash<QString, QString> m_questionTexts;
     // A child question's card id -> task id. Answer is routed to the child,
     // not to the parent's own parked question.
     QHash<QString, QString> m_subtaskQuestionTaskIds;

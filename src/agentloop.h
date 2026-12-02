@@ -608,7 +608,9 @@ private:
     void startReadTool(const ToolCall &call);
         bool isWebTool(const QString &toolName) const;
         // Issues a web_search / web_fetch and reports back through finishAsyncTool.
-        void startWebTool(const ToolCall &call, AsyncToolCompletion onFinished = {});
+    void startWebTool(const ToolCall &call, AsyncToolCompletion onFinished = {});
+    void disconnectWebTool(const QString &requestId);
+    void abortWebTools();
     // Unified args: parseToolArgs prefers pre-parsed `arguments`, falls back to
     // `argumentsJson`. Permission, locks and cards must use this, not
     // `call.arguments` directly, or LLM-path calls bypass policy.
@@ -689,6 +691,8 @@ private:
     // the check stats every node.
     void applyProjectGraph(bool checkStale = false);
     void pruneSubagentRecords();
+    void recordAcpSubtaskRequest(const PermissionRequest &request);
+    void appendAcpSubtaskCall(const QString &id, const QString &arguments);
 
     Settings m_settings;
     QString m_workspace;
@@ -703,6 +707,11 @@ LlmClient m_client;
     // Shared by every loop in a turn, so the in-flight replies can be cancelled
     // as a unit when the turn is aborted.
     WebSearch m_web;
+    struct WebToolConnections {
+        QMetaObject::Connection progress;
+        QMetaObject::Connection finished;
+    };
+    QHash<QString, WebToolConnections> m_webToolConnections;
     PermissionPolicy m_policy;
     std::unique_ptr<Sandbox> m_sandbox;
     std::unique_ptr<ToolRunner> m_tools;

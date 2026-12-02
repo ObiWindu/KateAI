@@ -20,10 +20,12 @@
 #include "chatwidget.h"
 #include "sessionstoreisolation.h"
 #include "settings.h"
+#include "subtaskwidget.h"
 #include "toolcallwidget.h"
 #include "todowidget.h"
 #include "questionwidget.h"
 #include "suggestionwidget.h"
+#include "test_python.h"
 #include "types.h"
 
 #include <QApplication>
@@ -33,6 +35,7 @@
 #include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QSqlDatabase>
@@ -161,6 +164,34 @@ private:
         delete m_widget;
         m_widget = nullptr;
         m_workspace.reset();
+    }
+
+    void startAcpSubagentScenario(const QString &scenario)
+    {
+        setup();
+        const QString mock = QFINDTESTDATA("mock_acp_agent.py");
+        QVERIFY(!mock.isEmpty());
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.apiFormat = ApiFormat::AcpNative;
+        settings.acpAgentId = u"custom"_s;
+        settings.acpCommand = python3Command();
+        settings.acpArgs = u"\"%1\" %2"_s.arg(mock, scenario);
+        settings.agentMode = u"code"_s;
+        settings.sandbox = SandboxProfile::Off;
+        settings.permissionMode = PermissionMode::AlwaysApprove;
+        settings.checkpointsEnabled = false;
+        m_widget->setSettings(settings);
+    }
+
+    SubtaskWidget *findSubagent(const QString &name) const
+    {
+        for (SubtaskWidget *card : m_widget->findChildren<SubtaskWidget *>()) {
+            if (card->displayName() == name) {
+                return card;
+            }
+        }
+        return nullptr;
     }
 
 private Q_SLOTS:
@@ -328,14 +359,9 @@ private Q_SLOTS:
         Q_EMIT m_widget->agent()->questionAsked(req);
         QTest::qWait(80);
 
-        // The card in the transcript carries the question, not an empty row.
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-question"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body, "the question card has no body surface");
-        QVERIFY2(body->toPlainText().contains(QStringLiteral("patch it in place")), qPrintable(body->toPlainText()));
+        QCOMPARE(m_widget->findChildren<QuestionWidget *>().size(), 1);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-question"_s));
 
-        // And the prompt in the dock above the input does too.
         QuestionWidget *prompt = questionCard(u"tc-question"_s);
         QVERIFY2(prompt, "no question prompt in the intent dock");
         QVERIFY2(prompt->height() > 40, qPrintable(QStringLiteral("the prompt is header-only at %1px").arg(prompt->height())));
@@ -347,37 +373,37 @@ private Q_SLOTS:
                  qPrintable(promptBody->toPlainText()));
     }
 
-    // The question card is the only card whose payload is prose. Once the
-    // question is answered the answer takes the body, and the question that
-    // prompted it has to stay in the card: the restored card keeps it, and a
-    // live card that dropped it read as "the agent answered ok" with no
-    // question anywhere near it.
     void testQuestionCardKeepsTheQuestionAfterItIsAnswered()
     {
         setup();
-        PermissionRequest req = request(u"question"_s, u"tc-q2"_s, u"{\"question\": \"Which one?\"}"_s);
+        PermissionRequest req = request(u"question"_s, u"tc-q2"_s, u"Which one?"_s);
         req.questionText = u"Which one?"_s;
-        req.questionOptions = QStringList({u"Rewrite"_s});
-        req.allowFreeform = true;
+        req.questionOptions = {u"Rewrite"_s};
         Q_EMIT m_widget->agent()->toolStarted(req);
         Q_EMIT m_widget->agent()->questionAsked(req);
-        QTest::qWait(80);
+        auto *card = questionCard(req.toolCallId);
+        QVERIFY(card);
+        auto *body = card->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QCOMPARE(body->toPlainText(), req.questionText);
 
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-q2"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body, "the question card has no body surface");
-        QVERIFY2(body->toPlainText().contains(QStringLiteral("Which one?")),
-                 qPrintable(body->toPlainText()));
+        QPointer<QPushButton> choice;
+        for (auto *button : card->findChildren<QPushButton *>()) {
+            if (button->text() == req.questionOptions.first()) {
+                choice = button;
+                break;
+            }
+        }
+        QVERIFY(choice);
+        choice->click();
+        Q_EMIT m_widget->agent()->toolFinished(result(u"question"_s, req.toolCallId, u"Rewrite"_s));
 
-        // The answer lands in the same card, and the question stays with it.
-        Q_EMIT m_widget->agent()->toolFinished(result(u"question"_s, u"tc-q2"_s, u"Rewrite"_s));
-        QTest::qWait(80);
-        const QString finished = body->toPlainText();
-        QVERIFY2(finished.contains(QStringLiteral("Which one?")),
-                 qPrintable(QStringLiteral("the finished card lost the question: %1").arg(finished)));
-        QVERIFY2(finished.contains(QStringLiteral("Rewrite")),
-                 qPrintable(QStringLiteral("the finished card lost the answer: %1").arg(finished)));
+        QVERIFY(card->isAnswered());
+        QCOMPARE(card->parentWidget(), m_widget->findChild<QWidget *>(u"transcript"_s));
+        QCOMPARE(body->toPlainText(), req.questionText);
+        QVERIFY(!choice || !choice->isVisible());
+        QCOMPARE(m_widget->findChildren<QuestionWidget *>().size(), 1);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-q2"_s));
     }
 
     // An agent hands its advice over under a name of its own. The advice is
@@ -407,8 +433,6 @@ private Q_SLOTS:
                  "advice must not get the generic tool card");
     }
 
-    // The same for a question: the card in the transcript carries the question
-    // and the prompt above the composer repeats it.
     void testQuestionUnderAnAliasNameStillShowsTheQuestion()
     {
         setup();
@@ -419,11 +443,7 @@ private Q_SLOTS:
         Q_EMIT m_widget->agent()->questionAsked(question);
         QTest::qWait(80);
 
-        ToolCallWidget *card = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_tc-question-alias-name"));
-        QVERIFY2(card, "no card was created for the question");
-        QTextBrowser *body = cardBody(card);
-        QVERIFY2(body->toPlainText().contains(u"Which strategy should I use?"_s),
-                 qPrintable(body->toPlainText()));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_tc-question-alias-name"_s));
 
         QuestionWidget *prompt = questionCard(u"tc-question-alias-name"_s);
         QVERIFY2(prompt, "no question prompt in the intent dock");
@@ -475,9 +495,186 @@ private Q_SLOTS:
         QVERIFY2(failedCard, "the failing call produced no card");
         const QList<QTextBrowser *> failedBodies = failedCard->findChildren<QTextBrowser *>();
         QVERIFY2(!failedBodies.isEmpty(), "the failed card has no body");
-        QVERIFY2(failedBodies.first()->toPlainText().contains(QStringLiteral("must not be empty")),
+        QVERIFY2(failedBodies.first()->toPlainText().contains(u"Add a test"_s),
                  qPrintable(failedBodies.first()->toPlainText()));
         QCOMPARE(m_widget->findChildren<SuggestionWidget *>().size(), 2);
+    }
+
+    void lateInteractionTextUsesDedicatedCards()
+    {
+        setup();
+        const QString command = u"bash -c fixture-command"_s;
+        PermissionRequest question = request(u"_kateai/ask_user"_s, u"late-question"_s, command);
+        question.details = uR"({"command":"bash -c fixture-command"})"_s;
+        Q_EMIT m_widget->agent()->toolStarted(question);
+        Q_EMIT m_widget->agent()->questionAsked(question);
+        auto *prompt = questionCard(question.toolCallId);
+        QVERIFY(prompt);
+        auto *body = prompt->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QVERIFY(!body->toPlainText().contains(command));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_late-question"_s));
+
+        question.details = uR"({"question":"Keep the existing layout?","options":["Keep","Change"]})"_s;
+        Q_EMIT m_widget->agent()->toolDetailsChanged(question);
+        QCOMPARE(questionCard(question.toolCallId), prompt);
+        QCOMPARE(body->toPlainText(), u"Keep the existing layout?"_s);
+
+        PermissionRequest suggestion = request(u"_kateai/suggest"_s, u"late-suggestion"_s, command);
+        suggestion.details = uR"({"command":"bash -c fixture-command"})"_s;
+        Q_EMIT m_widget->agent()->toolStarted(suggestion);
+        QVERIFY(!suggestionCard(suggestion.toolCallId));
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_late-suggestion"_s));
+
+        suggestion.details = uR"({"suggestion":"Keep the existing layout.","path":"src/main.cpp","line":4})"_s;
+        Q_EMIT m_widget->agent()->toolDetailsChanged(suggestion);
+        Q_EMIT m_widget->agent()->toolFinished(result(suggestion.toolName, suggestion.toolCallId, command));
+        auto *advice = suggestionCard(suggestion.toolCallId);
+        QVERIFY(advice);
+        auto *adviceBody = advice->findChild<QTextBrowser *>();
+        QVERIFY(adviceBody);
+        QCOMPARE(adviceBody->toPlainText(), u"Keep the existing layout."_s);
+    }
+
+    void acpSuggestionAndBackgroundQuestionAreInteractive()
+    {
+        setup();
+        const QString mock = QFINDTESTDATA("mock_acp_agent.py");
+        QVERIFY(!mock.isEmpty());
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.apiFormat = ApiFormat::AcpNative;
+        settings.acpAgentId = u"custom"_s;
+        settings.acpCommand = python3Command();
+        settings.acpArgs = u"\"%1\" codex-background-question"_s.arg(mock);
+        settings.agentMode = u"code"_s;
+        settings.sandbox = SandboxProfile::Off;
+        settings.permissionMode = PermissionMode::AlwaysApprove;
+        settings.checkpointsEnabled = false;
+        m_widget->setSettings(settings);
+
+        AgentLoop *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        QSignalSpy anchor(m_widget, &ChatWidget::openFileAtLineRequested);
+        agent->start(u"Post a suggestion and ask a question."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+
+        auto *suggestion = m_widget->findChild<SuggestionWidget *>();
+        QVERIFY(suggestion);
+        auto *advice = suggestion->findChild<QTextBrowser *>();
+        QVERIFY(advice);
+        QCOMPARE(advice->toPlainText(), u"Use the existing helper."_s);
+        for (auto *button : suggestion->findChildren<QPushButton *>()) {
+            if (button->text() == u"Accept"_s) {
+                button->click();
+                break;
+            }
+        }
+        QCOMPARE(anchor.size(), 1);
+        QCOMPARE(anchor.first().at(0).toString(), m_workspace->path() + u"/src/main.cpp"_s);
+        QCOMPARE(anchor.first().at(1).toInt(), 7);
+
+        auto *question = m_widget->findChild<QuestionWidget *>();
+        QVERIFY(question);
+        auto *body = question->findChild<QTextBrowser *>();
+        QVERIFY(body);
+        QCOMPARE(body->toPlainText(), u"Which strategy should I use?"_s);
+        QVERIFY(question->isVisible());
+        auto *input = question->findChild<QLineEdit *>();
+        QVERIFY(input && input->isVisible());
+        input->setText(u"Use a staged rollout."_s);
+        QTest::keyClick(input, Qt::Key_Return);
+        QTRY_COMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"accept:None of the above:Use a staged rollout."_s);
+        QVERIFY(question->isAnswered());
+        QCOMPARE(body->toPlainText(), u"Which strategy should I use?"_s);
+    }
+
+    void acpSubagentSessionsKeepStreamingAfterTheParentTurn()
+    {
+        startAcpSubagentScenario(u"subagent-sessions"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Run two workers."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent response."_s);
+
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 2);
+        auto *scout = findSubagent(u"Scout"_s);
+        auto *reviewer = findSubagent(u"Reviewer"_s);
+        QVERIFY(scout && scout->isRunning());
+        QVERIFY(reviewer && reviewer->isRunning());
+        auto *scoutBody = scout->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        auto *reviewerBody = reviewer->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_COMPARE(scoutBody->toPlainText(), u"Live scout finding."_s);
+        QTRY_COMPARE(reviewerBody->toPlainText(), u"Live reviewer finding."_s);
+        auto *activity = scout->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QTRY_VERIFY(activity->toPlainText().contains(u"Read scout data."_s));
+        QVERIFY(!activity->toPlainText().contains(u"reviewer"_s));
+        QVERIFY(scout->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden());
+        auto *cancel = reviewer->findChild<QPushButton *>(u"subtaskCancel"_s);
+        QVERIFY(!cancel->isHidden());
+        cancel->click();
+        QTRY_VERIFY(!scout->isRunning() && !reviewer->isRunning());
+        QCOMPARE(scoutBody->toPlainText(), u"Scout final report."_s);
+        QVERIFY(reviewer->statusText().startsWith(u"Cancelled"_s));
+        auto *task = scout->findChild<QPushButton *>(u"subtaskTaskToggle"_s);
+        task->click();
+        QCOMPARE(scoutBody->toPlainText(), u"Check the scout assignment."_s);
+        task->click();
+        QCOMPARE(scoutBody->toPlainText(), u"Scout final report."_s);
+
+        m_widget->rebuildTranscript();
+        scout = findSubagent(u"Scout"_s);
+        reviewer = findSubagent(u"Reviewer"_s);
+        QVERIFY(scout && reviewer);
+        QCOMPARE(scout->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Scout final report."_s);
+        QVERIFY(reviewer->statusText().startsWith(u"Cancelled"_s));
+    }
+
+    void acpLegacyTaskUpdatesUseTheSameCard()
+    {
+        startAcpSubagentScenario(u"flat-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Delegate the parser investigation."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Explorer"_s), 10000);
+        auto *card = findSubagent(u"Explorer"_s);
+        QVERIFY(card->isRunning());
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_COMPARE(body->toPlainText(), u"Found the parser."_s);
+        QVERIFY(card->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Reading parser.cpp"_s));
+        QVERIFY(card->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden());
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent response."_s);
+        QCOMPARE(body->toPlainText(), u"The parser handles multiline input."_s);
+        QCOMPARE(card->description(), u"Investigate the parser"_s);
+    }
+
+    void acpHostedNewTaskKeepsItsCardAndResult()
+    {
+        startAcpSubagentScenario(u"host-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate through Kate."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 15000);
+        const auto cards = m_widget->findChildren<SubtaskWidget *>();
+        QCOMPARE(cards.size(), 1);
+        QVERIFY(!cards.first()->isRunning());
+        QCOMPARE(cards.first()->description(), u"Locate the parser"_s);
+        QVERIFY(cards.first()->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Reading parser.cpp"_s));
+        QVERIFY(cards.first()->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText().contains(u"The parser lives in parser.cpp."_s));
+
+        m_widget->rebuildTranscript();
+        const auto restored = m_widget->findChildren<SubtaskWidget *>();
+        QCOMPARE(restored.size(), 1);
+        QVERIFY(restored.first()->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText().contains(u"The parser lives in parser.cpp."_s));
     }
 
     // A user turn is shown verbatim so long or structured prompts keep every
@@ -671,6 +868,38 @@ private Q_SLOTS:
         scroll->verticalScrollBar()->setValue(scroll->verticalScrollBar()->maximum());
         QTest::qWait(50);
         QCOMPARE(m_widget->agent()->transcriptMessages().size(), 600);
+    }
+
+    void liveTailStaysBoundedAfterVirtualizedRestore()
+    {
+        setup();
+        SessionStore::SessionData data;
+        for (int i = 0; i < 260; ++i) {
+            ChatMessage message;
+            message.role = i % 2 == 0 ? ChatMessage::Role::User : ChatMessage::Role::Assistant;
+            message.content = u"Earlier message %1"_s.arg(i);
+            data.messages.append(message);
+        }
+        m_widget->agent()->restoreSession(data);
+        m_widget->rebuildTranscript();
+        QCOMPARE(m_widget->findChildren<QWidget *>(u"transcriptVirtualRow"_s).size(), 260);
+
+        for (int i = 0; i < 170; ++i) {
+            const QString answer = u"New answer %1"_s.arg(i);
+            Q_EMIT m_widget->agent()->userMessage(u"New question %1"_s.arg(i));
+            Q_EMIT m_widget->agent()->assistantDelta(answer);
+            Q_EMIT m_widget->agent()->assistantFinished(answer);
+            if (i % 20 == 0) {
+                QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+            }
+        }
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QWidget *transcript = m_widget->findChild<QWidget *>(u"transcript"_s);
+        QVERIFY(transcript);
+        const auto users = transcript->findChildren<QWidget *>(u"userCard"_s, Qt::FindDirectChildrenOnly);
+        const auto assistants = transcript->findChildren<QWidget *>(u"assistantCard"_s, Qt::FindDirectChildrenOnly);
+        QCOMPARE(users.size() + assistants.size(), 300);
+        QCOMPARE(m_widget->findChildren<QWidget *>(u"transcriptVirtualRow"_s).size(), 260);
     }
 
     void sparseLongHistoryFallsBackToTheEagerRenderer()
@@ -941,22 +1170,22 @@ private Q_SLOTS:
         assistant.role = ChatMessage::Role::Assistant;
         assistant.content = u"Posting advice and asking a question."_s;
         assistant.toolCalls = QJsonArray{
-            functionCall(u"call-suggest"_s, u"suggest"_s,
-                         u"{\"suggestion\":\"Use std::string_view here\",\"path\":\"src/main.cpp\",\"line\":42}"_s),
+            functionCall(u"call-suggest"_s, u"suggest"_s, u"{}"_s),
             functionCall(u"call-question"_s, u"question"_s,
-                         u"{\"question\":\"Rewrite the file, or patch it in place?\",\"options\":[\"Rewrite\",\"Patch\"]}"_s)};
+                         uR"({"message":"Choose a response.","questions":[{"title":"Rewrite the file, or patch it in place?","options":["Rewrite","Patch"]}]})"_s)};
 
         ChatMessage suggestResult;
         suggestResult.role = ChatMessage::Role::Tool;
         suggestResult.name = u"suggest"_s;
         suggestResult.toolCallId = u"call-suggest"_s;
-        suggestResult.content = u"Suggestion posted for the user to accept or dismiss."_s;
+        suggestResult.content =
+            uR"({"message":"Review the advice.","suggestions":[{"description":"Use std::string_view here","path":"src/main.cpp","line":42}]})"_s;
 
         ChatMessage questionResult;
         questionResult.role = ChatMessage::Role::Tool;
         questionResult.name = u"question"_s;
         questionResult.toolCallId = u"call-question"_s;
-        questionResult.content = u"Rewrite"_s;
+        questionResult.content = u"TOOL: question\nSTATUS: success\nOBSERVATION:\nRewrite\nNEXT: Continue.\n"_s;
 
         data.messages = {assistant, suggestResult, questionResult};
         m_widget->agent()->restoreSession(data);
@@ -970,12 +1199,19 @@ private Q_SLOTS:
         QVERIFY2(suggestionBody->toPlainText().contains(u"std::string_view"_s),
                  qPrintable(suggestionBody->toPlainText()));
 
-        ToolCallWidget *question = cardOfClass<ToolCallWidget>(QStringLiteral("ToolCallWidget_call-question"));
+        QuestionWidget *question = questionCard(u"call-question"_s);
         QVERIFY2(question, "history restore dropped the question card");
-        QTextBrowser *questionBody = cardBody(question);
+        QVERIFY(!cardOfClass<ToolCallWidget>(u"ToolCallWidget_call-question"_s));
+        QVERIFY(question->isAnswered());
+        QTextBrowser *questionBody = question->findChild<QTextBrowser *>();
         QVERIFY(questionBody);
         QVERIFY2(questionBody->toPlainText().contains(u"Rewrite the file, or patch it in place?"_s),
                  qPrintable(questionBody->toPlainText()));
+        QStringList labels;
+        for (const QLabel *label : question->findChildren<QLabel *>()) {
+            labels.append(label->text());
+        }
+        QVERIFY(labels.contains(u"answered: Rewrite"_s));
     }
 
     // Providers do not all use the canonical field names. A card that only

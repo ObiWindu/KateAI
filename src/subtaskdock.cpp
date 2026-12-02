@@ -10,7 +10,11 @@
 
 #include <QHBoxLayout>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QVBoxLayout>
+
+#include <KLocalizedString>
 
 using namespace Qt::Literals::StringLiterals;
 
@@ -41,15 +45,22 @@ SubtaskDock::SubtaskDock(QWidget *parent)
     m_tabLayout = new QHBoxLayout(m_tabRow);
     m_tabLayout->setContentsMargins(0, 0, 0, 0);
     m_tabLayout->setSpacing(4);
+    m_tabLayout->setSizeConstraint(QLayout::SetMinimumSize);
     m_tabLayout->addStretch(1);
-    root->addWidget(m_tabRow);
+    m_tabScroll = new QScrollArea(this);
+    m_tabScroll->setAccessibleName(i18n("Running sub-agents"));
+    m_tabScroll->setFrameShape(QFrame::NoFrame);
+    m_tabScroll->setWidgetResizable(true);
+    m_tabScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_tabScroll->setWidget(m_tabRow);
+    root->addWidget(m_tabScroll);
 
     m_cardLayout = new QVBoxLayout;
     m_cardLayout->setContentsMargins(0, 0, 0, 0);
     m_cardLayout->setSpacing(4);
     root->addLayout(m_cardLayout);
 
-    m_tabRow->hide();
+    m_tabScroll->hide();
     // Nothing is docked yet, so the host takes no space in the strip. addCard()
     // shows it, removeCard() hides it again.
     hide();
@@ -135,7 +146,7 @@ void SubtaskDock::clearCards()
     }
     m_cards.clear();
     m_active.clear();
-    m_tabRow->hide();
+    m_tabScroll->hide();
     hide();
 }
 
@@ -182,6 +193,12 @@ void SubtaskDock::activateCard(SubtaskWidget *card)
     // strip's width before its body is sized.
     card->reflowNow();
     refreshTabs();
+    for (const Entry &entry : std::as_const(m_cards)) {
+        if (entry.card == card && entry.tab) {
+            m_tabScroll->ensureWidgetVisible(entry.tab, 4, 0);
+            break;
+        }
+    }
 }
 
 QString SubtaskDock::tabSheet(bool active, const QString &stateColor) const
@@ -219,7 +236,7 @@ void SubtaskDock::refreshTabs()
     // One card has nothing to switch to, so the strip only exists for a
     // second one.
     const bool showTabs = m_cards.size() > 1;
-    m_tabRow->setVisible(showTabs);
+    m_tabScroll->setVisible(showTabs);
 
     for (int i = 0; i < m_cards.size(); ++i) {
         Entry &entry = m_cards[i];
@@ -256,6 +273,9 @@ void SubtaskDock::refreshTabs()
         tab->setToolTip(tip);
         tab->setChecked(active);
         tab->setStyleSheet(tabSheet(active, card->stateColor()));
+    }
+    if (showTabs) {
+        m_tabScroll->setFixedHeight(m_tabRow->sizeHint().height() + m_tabScroll->horizontalScrollBar()->sizeHint().height());
     }
 }
 

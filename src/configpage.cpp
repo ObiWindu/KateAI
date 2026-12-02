@@ -311,9 +311,9 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     m_acpArgs->setPlaceholderText(u"agent stdio"_s);
     m_acpApiKeyEnv = new QLineEdit(this);
     m_acpApiKeyEnv->setPlaceholderText(u"XAI_API_KEY"_s);
-    auto *fetchModelsBtn = new QPushButton(i18n("Fetch Models"), this);
-    fetchModelsBtn->setToolTip(i18n("Start the agent temporarily to query available models"));
-    connect(fetchModelsBtn, &QPushButton::clicked, this, &KateAiConfigPage::fetchAcpModels);
+    m_acpFetchButton = new QPushButton(i18n("Fetch Models"), this);
+    m_acpFetchButton->setToolTip(i18n("Query available models and reasoning levels from the agent"));
+    connect(m_acpFetchButton, &QPushButton::clicked, this, &KateAiConfigPage::fetchAcpModels);
     m_acpModelStatus = new QLabel(this);
     m_acpModelStatus->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     m_acpModelStatus->setStyleSheet(QStringLiteral(u"color: %1; font-size: 11px;").arg(ChatTheme::textMuted()));
@@ -321,7 +321,7 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     auto *modelLayout = new QHBoxLayout(modelRow);
     modelLayout->setContentsMargins(0, 0, 0, 0);
     modelLayout->addWidget(m_acpModel, 1);
-    modelLayout->addWidget(fetchModelsBtn);
+    modelLayout->addWidget(m_acpFetchButton);
     modelLayout->addWidget(m_acpModelStatus);
     // Effort/thought level forced onto the live agent session. The agent's
     // own option ids are the real values (minimal/low/medium/high for some,
@@ -797,8 +797,10 @@ QWidget *KateAiConfigPage::buildAcpRegistryTab()
             settings.acpInstalledAgents = QString::fromUtf8(QJsonDocument(agents).toJson(QJsonDocument::Compact));
             m_plugin->setSettings(settings);
             refreshAcpAgentCombo();
-            m_acpRegistryStatus->setText(i18n("Installed %1 (launched via %2, no global install needed). Select it under ACP in the model selector.",
-                                               agent.value(u"name"_s).toString(), npm ? u"npx --yes"_s : u"uvx"_s));
+            const QString name = agent.value(u"name"_s).toString();
+            m_acpRegistryStatus->setText(npm
+                ? i18n("Added %1. Kate uses an installed ACP CLI if available, with npm as a fallback. Select it under ACP in the model selector.", name)
+                : i18n("Installed %1 via uvx. Select it under ACP in the model selector.", name));
             showRegistryResults(m_acpRegistrySearch->text());
         } else if (installType == u"binary"_s) {
             auto *installer = new AcpBinaryInstaller(agent, getBinaryPlatformKey(),
@@ -2707,12 +2709,8 @@ void KateAiConfigPage::fetchAcpModels()
         m_acpFetchClient = nullptr;
     }
 
-    // Disable the button while fetching
-    QPushButton *btn = qobject_cast<QPushButton *>(sender());
-    if (btn) {
-        btn->setEnabled(false);
-        btn->setText(i18n("Fetching..."));
-    }
+    m_acpFetchButton->setEnabled(false);
+    m_acpFetchButton->setText(i18n("Fetching..."));
     if (m_acpModelStatus) {
         m_acpModelStatus->setText(i18n("Loading models from agent..."));
         m_acpModelStatus->setToolTip(QString());
@@ -2731,26 +2729,35 @@ void KateAiConfigPage::fetchAcpModels()
     tempSettings.acpCommand = m_acpCommand->text().trimmed();
     tempSettings.acpArgs = m_acpArgs->text().trimmed();
     tempSettings.acpApiKeyEnv = m_acpApiKeyEnv->text().trimmed();
-    if (m_acpKey && !m_acpKey->text().trimmed().isEmpty()) {
-        tempSettings.acpApiKey = m_acpKey->text().trimmed();
-    }
+    tempSettings.acpApiKey = m_acpKey->text().trimmed();
     client->setSettings(tempSettings);
     client->setWorkspace(m_workspace);
 
-    QPointer<QPushButton> btnWeak(btn);
+    QPointer<QPushButton> btnWeak(m_acpFetchButton);
     QPointer<QLabel> statusWeak(m_acpModelStatus);
     QPointer<QComboBox> modelComboWeak(m_acpModel);
-    QPointer<QComboBox> agentComboWeak(m_acpAgent);
 
-    connect(client, &AcpClient::modelsReceived, this, [this, client, btnWeak, statusWeak, modelComboWeak, agentComboWeak](const QStringList &models) {
+    connect(client, &AcpClient::modelsReceived, this, [this, client, btnWeak, statusWeak, modelComboWeak, agentId](const QStringList &models) {
         if (btnWeak) {
             btnWeak->setEnabled(true);
             btnWeak->setText(i18n("Fetch Models"));
         }
 
+        if (m_acpAgent->currentData().toString() == agentId) {
+            const QSignalBlocker blocker(m_acpEffort);
+            const bool useDefault = m_acpEffort->currentIndex() == 0
+                && m_acpEffort->currentText() == m_acpEffort->itemText(0);
+            const QString effort = m_acpEffort->currentText();
+            m_acpEffort->clear();
+            m_acpEffort->addItem(i18n("Auto (agent default)"), QString());
+            m_acpEffort->addItems(client->agentEfforts());
+            if (!useDefault && !effort.isEmpty()) {
+                m_acpEffort->setCurrentText(effort);
+            }
+        }
         if (!models.isEmpty()) {
             // Update the combo box
-            if (modelComboWeak) {
+            if (modelComboWeak && m_acpAgent->currentData().toString() == agentId) {
                 const QString currentText = modelComboWeak->currentText();
                 modelComboWeak->clear();
                 modelComboWeak->addItems(models);
@@ -2761,7 +2768,6 @@ void KateAiConfigPage::fetchAcpModels()
 
             // Save to settings
             Settings s = m_plugin->settings();
-            const QString agentId = agentComboWeak ? agentComboWeak->currentData().toString() : QString();
             QJsonDocument doc = QJsonDocument::fromJson(s.acpAgentModels.toUtf8());
             QJsonObject agentModels = doc.isObject() ? doc.object() : QJsonObject();
             QJsonArray modelsArray;
@@ -2804,9 +2810,7 @@ void KateAiConfigPage::fetchAcpModels()
         client->deleteLater();
     });
 
-    // Start the client to trigger initialization and session creation
-    // Models will be fetched via configOptions in session/new response
-    client->start();
+    client->probeModels();
 }
 
 void KateAiConfigPage::updateThemePresetEnabled()

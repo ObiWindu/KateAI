@@ -21,7 +21,10 @@ AUTH_API_KEY_SEEN = None
 SYSTEM_PROMPT_APPEND_SEEN = None
 PROMPT_COUNT = 0
 TOOL_QUESTION_COUNT = 0
-EFFORT_CONFIG_ID = "thinking" if SCENARIO == "mistral-thinking" else "thinking_level"
+EFFORT_CONFIG_ID = {
+    "mistral-thinking": "thinking",
+    "codex-options": "reasoning_effort",
+}.get(SCENARIO, "thinking_level")
 
 
 def model_config(current, extra=False):
@@ -144,11 +147,7 @@ def read_message():
     return None
 
 
-def call_client(method, params):
-    global NEXT_ID
-    request_id = NEXT_ID
-    NEXT_ID += 1
-    send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+def wait_for_client_reply(request_id):
     while True:
         message = read_message()
         if message is None:
@@ -158,8 +157,12 @@ def call_client(method, params):
         handle(message)
 
 
-def session_update(update):
-    notify("session/update", {"sessionId": SESSION_ID, "update": update})
+def call_client(method, params):
+    return wait_for_client_reply(request_no_wait(method, params))
+
+
+def session_update(update, session_id=SESSION_ID):
+    notify("session/update", {"sessionId": session_id, "update": update})
 
 
 def request_no_wait(method, params):
@@ -215,6 +218,71 @@ def handle_prompt(request_id, params):
     ]
     text = "\n".join(texts)
     user_text = texts[0] if texts else ""
+
+    if SCENARIO == "subagent-sessions":
+        def announce(child, title, state, **fields):
+            session_update(dict(sessionUpdate="subagent_update", sessionId=child,
+                                title=title, state=state, **fields))
+
+        def text_block(text):
+            return {"type": "text", "text": text}
+
+        for child, title in (("scout", "Scout"), ("reviewer", "Reviewer")):
+            announce(child, title, {"state": "running"},
+                     capabilities={"cancel": {}} if child == "reviewer" else {})
+            session_update({"sessionUpdate": "session_message", "messageId": "task",
+                            "senderSessionId": SESSION_ID, "recipientSessionId": child,
+                            "content": [text_block(f"Check the {child} assignment.")]}, child)
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "shared-id",
+                            "status": "in_progress", "title": f"Inspecting {child} files"}, child)
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "shared-id",
+                            "status": "in_progress",
+                            "content": [{"type": "content", "content": text_block(f"Read {child} data.\n")}]}, child)
+            session_update({"sessionUpdate": "agent_message_chunk",
+                            "content": text_block(f"Live {child} finding.")}, child)
+
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "spawn", "title": "spawn_agent",
+                        "kind": "other", "status": "in_progress"})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "spawn", "status": "completed",
+                        "content": [{"type": "session", "sessionId": "scout"}]})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": text_block("Wrong session")}, "stale")
+        session_update({"sessionUpdate": "agent_message_chunk", "content": text_block("Parent response.")})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "flat-subagent":
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "task", "title": "task",
+                        "kind": "other", "status": "pending", "rawInput": {}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "task", "status": "in_progress",
+                        "rawInput": {"subagent_type": "Explorer", "description": "Investigate the parser"}})
+        meta = {"claudeCode": {"parentToolUseId": "task", "toolName": "Read"}}
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read",
+                        "title": "Reading parser.cpp", "status": "in_progress", "_meta": meta})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"})
+        session_update({"sessionUpdate": "agent_message_chunk", "_meta": meta,
+                        "content": {"type": "text", "text": "Found the parser."}})
+        time.sleep(0.8)
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "task", "status": "completed",
+                        "rawOutput": {"result": "The parser handles multiline input."}})
+        session_update({"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "Parent response."}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "host-subagent":
+        if user_text == "Delegate through Kate.":
+            response = call_client("_kateai/new_task", {"sessionId": SESSION_ID,
+                                   "agent": "scout", "description": "Locate the parser"})
+            answer = (response.get("result") or {}).get("content", "Delegation failed.")
+        else:
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "read", "name": "read",
+                            "title": "Reading parser.cpp", "status": "in_progress"})
+            time.sleep(0.5)
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"})
+            answer = "The parser lives in parser.cpp."
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": answer}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
 
     if SCENARIO == "agy-protocol":
         # Verify null-id notification is ignored cleanly as a notification,
@@ -614,11 +682,12 @@ def handle_prompt(request_id, params):
             "session/request_permission",
             {
                 "sessionId": SESSION_ID,
+                "question": "Which strategy should I use?",
                 "toolCall": {
                     "toolCallId": "call_question",
                     "title": "Ask a question",
                     "kind": "other",
-                    "rawInput": {"question": "Which strategy should I use?"},
+                    "rawInput": {"message": "An answer is required."},
                 },
                 "options": [
                     {"optionId": "opt-conservative", "name": "conservative"},
@@ -1013,36 +1082,85 @@ def handle_prompt(request_id, params):
         result(request_id, {"stopReason": "end_turn"})
         return
 
-    if SCENARIO == "elicitation":
+    if SCENARIO in ("elicitation", "codex-elicitation", "codex-background-question"):
         # ACP v2 elicitation: the response uses {action, content}, not Kate's
         # extension shape.
-        reply = call_client(
-            "elicitation/create",
-            {
-                "sessionId": SESSION_ID,
-                "message": "Which strategy should I use?",
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": {
-                        "strategy": {
-                            "type": "string",
-                            "enum": ["conservative", "balanced"],
-                        }
-                    },
-                    "required": ["strategy"],
+        codex = SCENARIO != "elicitation"
+        background = SCENARIO == "codex-background-question"
+        field = "question_0" if codex else "strategy"
+        question = "Which strategy should I use?"
+        labels = ["conservative", "balanced"]
+        property_schema = {"type": "string"}
+        schema = {"type": "object", "properties": {field: property_schema}}
+        request = {
+            "sessionId": SESSION_ID,
+            "mode": "form",
+            "message": question,
+            "requestedSchema": schema,
+        }
+        if codex:
+            request["message"] = "Codex keeps working while you answer. Your answer continues the conversation."
+            request["_meta"] = {"codex": {"delivery": "async"}}
+            property_schema["title"] = question
+            property_schema["oneOf"] = [{"const": label, "title": label} for label in labels]
+            property_schema["oneOf"].append({"const": "None of the above", "title": "None of the above"})
+            schema["properties"]["question_0_note"] = {
+                "type": "string",
+                "title": "Additional answer or note",
+                "_meta": {"codex": {"role": "user_note", "questionId": field}},
+            }
+        else:
+            request["message"] = "Pick one of the options."
+            property_schema["title"] = question
+            property_schema["enum"] = labels
+            schema["required"] = [field]
+            schema["properties"]["annotation"] = {"type": "string", "title": "Annotation"}
+        if background:
+            call_client(
+                "_kateai/suggest",
+                {
+                    "sessionId": SESSION_ID,
+                    "message": "A suggestion is ready for review.",
+                    "suggestions": [
+                        {"text": "Use the existing helper.", "file_path": "src/main.cpp", "start_line": "7"},
+                    ],
                 },
-            },
-        )
+            )
+            question_id = request_no_wait("elicitation/create", request)
+            approval = call_client(
+                "session/request_permission",
+                {
+                    "sessionId": SESSION_ID,
+                    "toolCall": {"toolCallId": "read-context", "title": "Read context", "kind": "read"},
+                    "options": [
+                        {"optionId": "allow", "name": "Allow once", "kind": "allow_once"},
+                        {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+                    ],
+                },
+            )
+            outcome = ((approval or {}).get("result") or {}).get("outcome") or {}
+            if outcome.get("optionId") != "allow":
+                error(request_id, "Expected the approval to complete while the question is open")
+                return
+            result(request_id, {"stopReason": "end_turn"})
+            reply = wait_for_client_reply(question_id)
+        else:
+            reply = call_client("elicitation/create", request)
         response = ((reply or {}).get("result") or {})
         action = response.get("action", "")
-        strategy = (response.get("content") or {}).get("strategy", "")
+        content = response.get("content") or {}
+        strategy = content.get(field, "")
+        reply_text = "%s:%s" % (action, strategy)
+        if background:
+            reply_text += ":" + content.get("question_0_note", "")
         session_update(
             {
                 "sessionUpdate": "agent_message_chunk",
-                "content": {"type": "text", "text": "%s:%s" % (action, strategy)},
+                "content": {"type": "text", "text": reply_text},
             }
         )
-        result(request_id, {"stopReason": "end_turn"})
+        if not background:
+            result(request_id, {"stopReason": "end_turn"})
         return
 
     if SCENARIO == "todo":
@@ -1492,6 +1610,9 @@ def handle(message):
             "sessionCapabilities": {"resume": {}, "close": {}},
         }
         auth_methods = []
+        if SCENARIO == "codex-options":
+            agent_capabilities["sessionCapabilities"]["options"] = {}
+            auth_methods = [{"id": "chat-gpt", "name": "ChatGPT"}]
         if SCENARIO == "commands":
             # v2-draft capability advertised by the commands scenario.
             agent_capabilities["elicitation"] = {}
@@ -1514,6 +1635,19 @@ def handle(message):
                 "authMethods": auth_methods,
             },
         )
+    elif method == "session/options" and SCENARIO == "codex-options":
+        cwd = params.get("cwd")
+        if not isinstance(cwd, str) or not cwd.startswith("/"):
+            error(request_id, "Expected an absolute cwd", -32602)
+            return
+        models = model_config("gpt-6.2-sol")
+        models["options"] = [
+            {"value": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
+            {"value": "gpt-6.2-astra", "name": "GPT-6.2 Astra"},
+        ]
+        result(request_id, {"configOptions": full_options(models, "medium")})
+    elif SCENARIO == "codex-options" and method in ("authenticate", "session/new"):
+        error(request_id, "Discovery must not authenticate or create a session", -32000)
     elif method == "authenticate":
         AUTH_METHOD_SEEN = params.get("methodId")
         AUTH_API_KEY_SEEN = (params.get("_meta") or {}).get("apiKey")
@@ -1729,6 +1863,15 @@ def handle(message):
     elif method == "session/prompt":
         handle_prompt(request_id, params)
     elif method == "session/cancel":
+        if SCENARIO == "subagent-sessions" and params.get("sessionId") == "reviewer":
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "reviewer",
+                            "state": {"state": "idle", "stopReason": "cancelled"}})
+            session_update({"sessionUpdate": "session_message", "messageId": "report", "senderSessionId": "scout",
+                            "recipientSessionId": SESSION_ID, "content": [{"type": "text", "text": "Scout final"}]}, "scout")
+            session_update({"sessionUpdate": "session_message_chunk",
+                            "content": {"type": "text", "text": " report."}}, "scout")
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "scout",
+                            "state": {"state": "idle", "stopReason": "end_turn"}})
         return
     else:
         if request_id is not None:

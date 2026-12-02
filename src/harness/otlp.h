@@ -31,6 +31,7 @@ class OtlpExporter : public QObject
 
 public:
     explicit OtlpExporter(QObject *parent = nullptr);
+    ~OtlpExporter() override;
 
     void setNetworkManager(QNetworkAccessManager *network);
     void setEndpoint(const QUrl &endpoint);
@@ -71,7 +72,7 @@ private:
     int m_maxAttempts = 3;
     int m_attempt = 0;
     int m_requestId = 0;
-    QNetworkReply *m_reply = nullptr;
+    QPointer<QNetworkReply> m_reply;
     QList<Span> m_pending;
     bool m_cancelled = false;
 };

@@ -68,6 +68,11 @@ OtlpExporter::OtlpExporter(QObject *parent)
 {
 }
 
+OtlpExporter::~OtlpExporter()
+{
+    cancel();
+}
+
 void OtlpExporter::setNetworkManager(QNetworkAccessManager *network)
 {
     m_sharedNetwork = network;

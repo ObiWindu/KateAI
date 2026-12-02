@@ -45,6 +45,7 @@ public:
 
     // Begins the run. agentName/modeId describe who is being started.
     void startAgent(const QString &agentName, const QString &modeId, const QString &description);
+    void setCanCancel(bool canCancel);
     // One line of progress from the sub-agent's own tool activity.
     void appendActivity(const QString &line, bool isError);
     // Live partial output from a running child tool (bash stream, fetch
@@ -114,9 +115,10 @@ private:
     // Streams complete lines of a running child tool's output into the
     // activity log at a coalesced cadence, so a long command reads live instead
     // of only appearing when it exits.
-    void flushStreamOutput();
+    void flushStreamOutput(bool flushTail = false);
     // Renders the coalesced answer text accumulated by appendMessageDelta().
     void flushStreamedAnswer();
+    void refreshBody();
     void appendLogLine(const QString &line, bool isError, bool countStep = true);
     // The part of the card that is not the two scrolling documents -- header,
     // caption, status line -- which a height budget has to leave room for.
@@ -158,6 +160,10 @@ protected:
     bool m_running = false;
     bool m_failed = false;
     bool m_cancelled = false;
+    bool m_interrupted = false;
+    bool m_canCancel = true;
+    bool m_showTask = false;
+    qint64 m_durationMs = -1;
     int m_stepCount = 0;
     // Tool starts (lines beginning with "→"), so the headline can say how much
     // work actually ran instead of counting every status note as a step.
@@ -175,7 +181,6 @@ protected:
 
     QElapsedTimer m_elapsed;
 
-    QLabel *m_badge = nullptr;
     QLabel *m_icon = nullptr;
     QLabel *m_title = nullptr;
     QLabel *m_modeChip = nullptr;
@@ -186,6 +191,7 @@ protected:
     QLabel *m_current = nullptr;
     QPushButton *m_cancel = nullptr;
     QPushButton *m_toggle = nullptr;
+    QPushButton *m_taskToggle = nullptr;
     QPushButton *m_copyResult = nullptr;
     QPushButton *m_applyWorktree = nullptr;
     QPushButton *m_discardWorktree = nullptr;
@@ -195,7 +201,6 @@ protected:
     QWidget *m_activityContainer = nullptr;
     QTimer *m_ticker = nullptr;
     QTimer *m_streamTimer = nullptr;
-    QPointer<QWidget> m_expandedActivity = nullptr;
 };
 
 } // namespace KateAi

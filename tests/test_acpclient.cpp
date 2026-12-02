@@ -16,6 +16,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QScopeGuard>
+#include <QSignalSpy>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -133,7 +135,7 @@ private Q_SLOTS:
         settings.acpArgs = u"--acp"_s;
         settings.acpModel = u"gemini-2.5-pro"_s;
         settings.permissionMode = PermissionMode::AlwaysApprove;
-        QCOMPARE(AcpClient::agentArguments(settings),
+        QCOMPARE(AcpClient::agentArguments(settings).last(3),
                  (QStringList{u"--model"_s, u"gemini-2.5-pro"_s, u"--acp"_s}));
         QVERIFY(!acpAgentIsGrok(settings));
 
@@ -152,8 +154,13 @@ private Q_SLOTS:
 
         settings.acpAgentId = u"claude-acp"_s;
         QCOMPARE(acpEffectiveCommand(settings), u"npx"_s);
-        QCOMPARE(AcpClient::agentArguments(settings),
-                 (QStringList{u"-y"_s, u"@agentclientprotocol/claude-agent-acp"_s}));
+        const QString command = QFileInfo(AcpClient::resolvedCommand(settings)).completeBaseName();
+        const QStringList claudeArgs = AcpClient::agentArguments(settings);
+        if (command == u"claude-agent-acp"_s) {
+            QVERIFY(claudeArgs.isEmpty());
+        } else {
+            QCOMPARE(claudeArgs.last(), u"@agentclientprotocol/claude-agent-acp"_s);
+        }
         QVERIFY(!acpAgentIsGrok(settings));
     }
 
@@ -1576,6 +1583,27 @@ private Q_SLOTS:
         client.stop();
     }
 
+    void probesCodexModelsAndEffortsBeforeAuthentication()
+    {
+        AcpClient client;
+        Settings settings = mockSettings(u"codex-options"_s);
+        settings.acpAgentId = u"codex-acp"_s;
+        settings.acpApiKey = u"test-key"_s;
+        client.setSettings(settings);
+
+        QSignalSpy models(&client, &AcpClient::modelsReceived);
+        QSignalSpy failures(&client, &AcpClient::failed);
+        client.probeModels();
+        QVERIFY(waitFor([&] { return !models.isEmpty() || !failures.isEmpty(); }));
+        QVERIFY2(failures.isEmpty(), qPrintable(client.statusText()));
+        QCOMPARE(models.first().first().toStringList(), (QStringList{u"gpt-6.2-sol"_s, u"gpt-6.2-astra"_s}));
+        QCOMPARE(client.currentModelId(), u"gpt-6.2-sol"_s);
+        QCOMPARE(client.agentEfforts(), (QStringList{u"minimal"_s, u"low"_s, u"medium"_s, u"high"_s}));
+        QCOMPARE(client.currentEffortId(), u"medium"_s);
+        QVERIFY(client.sessionId().isEmpty());
+        client.stop();
+    }
+
     // The config page's Fetch Models flow owns no workspace (the standard Kate
     // config page is created without one), yet agents reject a non-absolute
     // cwd -- opencode answers "cwd must be an absolute path". The client must
@@ -1594,7 +1622,7 @@ private Q_SLOTS:
             error = message;
         });
 
-        client.fetchModels();
+        client.probeModels();
         QVERIFY2(waitFor([&] {
             return !models.isEmpty() || !error.isEmpty();
         }), qPrintable(error.isEmpty() ? u"timed out"_s : error));
@@ -1678,12 +1706,12 @@ private Q_SLOTS:
         settings.acpArgs = u"acp --print-logs"_s;
         QCOMPARE(AcpClient::agentArguments(settings), (QStringList{u"acp"_s, u"--print-logs"_s}));
 
-        // The registry npx line already carries `acp`; it must pass through
-        // unchanged instead of gaining a second one.
+        // Both the local and package launch lines need a single ACP subcommand.
         settings.acpCommand = u"npx"_s;
         settings.acpArgs = u"--yes @kilocode/cli@7.8.32 acp"_s;
-        QCOMPARE(AcpClient::agentArguments(settings),
-                 (QStringList{u"--yes"_s, u"@kilocode/cli@7.8.32"_s, u"acp"_s}));
+        const QStringList args = AcpClient::agentArguments(settings);
+        QCOMPARE(args.count(u"acp"_s), 1);
+        QCOMPARE(args.last(), u"acp"_s);
     }
 
     // Kilo CLI's installer uses the same ~/.kilo/bin layout as OpenCode; a
@@ -1726,25 +1754,13 @@ private Q_SLOTS:
         settings.acpCommand = u"npx"_s;
         settings.acpArgs = u"--yes @minimax-ai/code@0.2.7 acp"_s;
 
-        // Without a standalone install the recorded npx launch is kept, still
-        // resolved through PATH like any other agent command.
-        const QString localInstall = QDir::homePath() + u"/.minimax-code/bin/mcode"_s;
-        const bool standalone = QFileInfo(localInstall).exists() && QFileInfo(localInstall).isExecutable();
-        const QString npxOnPath = QStandardPaths::findExecutable(u"npx"_s);
-        const QString expectedNpx = npxOnPath.isEmpty() ? u"npx"_s : npxOnPath;
-        if (standalone) {
-            QCOMPARE(AcpClient::resolvedCommand(settings), localInstall);
+        const QString command = QFileInfo(AcpClient::resolvedCommand(settings)).completeBaseName();
+        const QStringList args = AcpClient::agentArguments(settings);
+        if (command == u"mcode"_s) {
+            QCOMPARE(args, (QStringList{u"acp"_s}));
         } else {
-            QCOMPARE(AcpClient::resolvedCommand(settings), expectedNpx);
+            QCOMPARE(args.last(2), (QStringList{u"@minimax-ai/code@0.2.7"_s, u"acp"_s}));
         }
-
-        // npm-only tokens from the registry entry are dropped and the ACP
-        // subcommand is kept when the standalone binary is what launches. With
-        // the npx launch line the package must stay: "npx acp" would fetch an
-        // unrelated package instead of MiniMax Code.
-        QCOMPARE(AcpClient::agentArguments(settings),
-                 (standalone ? QStringList{u"acp"_s}
-                             : QStringList{u"--yes"_s, u"@minimax-ai/code@0.2.7"_s, u"acp"_s}));
 
         // A bare "mcode" with no arguments must run the ACP server, not the
         // interactive TUI that never answers the handshake.
@@ -1752,6 +1768,104 @@ private Q_SLOTS:
         bare.acpCommand = u"mcode"_s;
         bare.acpArgs.clear();
         QCOMPARE(AcpClient::agentArguments(bare), (QStringList{u"acp"_s}));
+    }
+
+    void registryAgentsLaunchLocalCliAndKeepPinnedPackageFallback()
+    {
+#ifndef Q_OS_UNIX
+        QSKIP("Uses POSIX executable scripts");
+#else
+        const QString python = QStandardPaths::findExecutable(python3Command());
+        QVERIFY(!python.isEmpty());
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString tools = temp.filePath(u"tools"_s);
+        QVERIFY(QDir().mkpath(tools));
+        const QByteArray oldPath = qgetenv("PATH");
+        const auto restorePath = qScopeGuard([&] { qputenv("PATH", oldPath); });
+        qputenv("PATH", tools.toUtf8());
+
+        const auto writeAgent = [](const QString &path) {
+            QFile file(path);
+            return file.open(QIODevice::WriteOnly)
+                && file.write("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$KATEAI_TEST_LAUNCH_LOG\"\n"
+                              "exec \"$KATEAI_TEST_PYTHON\" \"$KATEAI_TEST_AGENT\" echo\n") > 0
+                && file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+        };
+        const QString local = QDir(tools).filePath(u"kateai-test-registry-agent"_s);
+        const QString npx = QDir(tools).filePath(u"npx"_s);
+        const QString npm = QDir(tools).filePath(u"npm"_s);
+        QVERIFY(writeAgent(local));
+        QVERIFY(writeAgent(npx));
+        QVERIFY(writeAgent(npm));
+
+        Settings settings;
+        settings.acpAgentId = u"kateai-test-acp"_s;
+        settings.acpCommand.clear();
+        settings.acpArgs.clear();
+        const QString package = u"@example/kateai-test-registry-agent"_s;
+        const QString pinned = package + u"@1.2.3"_s;
+        const QString label = u"two \"quoted\" words"_s;
+        const QString logPath = temp.filePath(u"launch.log"_s);
+        const QJsonObject distribution{{u"npx"_s, QJsonObject{
+            {u"package"_s, package}, {u"args"_s, QJsonArray{u"--label"_s, label}}}}};
+        const QJsonObject record{
+            {u"id"_s, settings.acpAgentId}, {u"version"_s, u"1.2.3"_s},
+            {u"command"_s, u"npx"_s}, {u"distributionType"_s, u"npx"_s},
+            {u"args"_s, QJsonArray{u"--yes"_s, pinned, u"--label"_s, label}},
+            {u"distribution"_s, distribution},
+            {u"env"_s, QJsonObject{{u"KATEAI_TEST_PYTHON"_s, python}, {u"KATEAI_TEST_AGENT"_s, m_agent},
+                                   {u"KATEAI_TEST_LAUNCH_LOG"_s, logPath}}}
+        };
+        const auto save = [&](const QJsonObject &entry) {
+            settings.acpInstalledAgents = QString::fromUtf8(QJsonDocument(QJsonArray{entry}).toJson(QJsonDocument::Compact));
+        };
+        save(record);
+        const auto checkLaunch = [&](const QString &command, const QStringList &args) {
+            QCOMPARE(AcpClient::resolvedCommand(settings), command);
+            QCOMPARE(AcpClient::agentArguments(settings), args);
+            AcpClient client;
+            client.setSettings(settings);
+            client.start();
+            QVERIFY2(waitFor([&] { return client.isReady(); }, 5000), qPrintable(client.statusText()));
+            QFile log(logPath);
+            QVERIFY(log.open(QIODevice::ReadOnly));
+            QCOMPARE(QString::fromUtf8(log.readAll()), args.join(u'\n') + u'\n');
+        };
+        checkLaunch(local, {u"--label"_s, label});
+
+        // The model picker previously saved registry arguments joined by spaces.
+        settings.acpCommand = u"npx"_s;
+        settings.acpArgs = u"--yes "_s + pinned + u" --label "_s + label;
+        checkLaunch(local, {u"--label"_s, label});
+
+        Settings custom = settings;
+        custom.acpAgentId = u"custom"_s;
+        custom.acpCommand = u"npx"_s;
+        custom.acpArgs = u"--yes "_s + pinned + u" --custom"_s;
+        QCOMPARE(AcpClient::resolvedCommand(custom), npx);
+        QCOMPARE(AcpClient::agentArguments(custom), (QStringList{u"--yes"_s, pinned, u"--custom"_s}));
+
+        QVERIFY(QFile::remove(local));
+        checkLaunch(npx, {u"--yes"_s, pinned, u"--label"_s, label});
+
+        // Older registrations can still point at an archive that is no longer installed.
+        settings.acpCommand.clear();
+        settings.acpArgs.clear();
+        QJsonObject binaryRecord = record;
+        binaryRecord.insert(u"command"_s, u"./kateai-test-missing-registry-binary"_s);
+        binaryRecord.insert(u"distributionType"_s, u"binary"_s);
+        binaryRecord.insert(u"binaryInstallDir"_s, temp.filePath(u"missing"_s));
+        binaryRecord.insert(u"args"_s, QJsonArray{u"--binary-only"_s});
+        save(binaryRecord);
+        checkLaunch(npx, {u"--yes"_s, pinned, u"--label"_s, label});
+
+        QVERIFY(QFile::remove(npx));
+        if (QFileInfo(AcpClient::resolvedCommand(settings)).fileName() == u"npx"_s) {
+            QSKIP("A system npx remains available through the tool directories");
+        }
+        checkLaunch(npm, {u"exec"_s, u"--yes"_s, u"--"_s, pinned, u"--label"_s, label});
+#endif
     }
 
     // Binary registry agents record a command relative to the unpacked archive
@@ -2085,14 +2199,22 @@ private Q_SLOTS:
         client.stop();
     }
 
+    void elicitationUsesSpecResponseShape_data()
+    {
+        QTest::addColumn<QString>("scenario");
+        QTest::newRow("standard-form") << u"elicitation"_s;
+        QTest::newRow("codex-async-form") << u"codex-elicitation"_s;
+    }
+
     void elicitationUsesSpecResponseShape()
     {
+        QFETCH(QString, scenario);
         QTemporaryDir workspace;
         QVERIFY(workspace.isValid());
 
         DiskDocumentBridge bridge;
         AcpClient client;
-        client.setSettings(mockSettings(u"elicitation"_s));
+        client.setSettings(mockSettings(scenario));
         client.setWorkspace(workspace.path());
         client.setDocumentBridge(&bridge);
 
@@ -2117,7 +2239,11 @@ private Q_SLOTS:
             return asked || !error.isEmpty();
         }), qPrintable(error.isEmpty() ? u"timed out waiting for the elicitation"_s : error));
         QVERIFY2(error.isEmpty(), qPrintable(error));
+        const bool codex = scenario == u"codex-elicitation"_s;
+        QCOMPARE(question.questionText, codex ? u"Which strategy should I use?"_s
+                                               : u"Which strategy should I use?\n\nPick one of the options."_s);
         QCOMPARE(question.questionOptions, QStringList({u"conservative"_s, u"balanced"_s}));
+        QCOMPARE(question.allowFreeform, codex);
 
         client.answerQuestion(u"balanced"_s);
         QVERIFY2(waitFor([&] {

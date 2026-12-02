@@ -466,6 +466,8 @@ QJsonObject AcpServer::dispatch(const QJsonObject &message)
         }
         m_pendingPrompts.remove(sessionId);
         m_sessionActivity.remove(sessionId);
+        discardSessionRequests(sessionId);
+        session->disconnect(this);
         session->deleteLater();
         return ok(QJsonObject());
     }
@@ -474,6 +476,7 @@ QJsonObject AcpServer::dispatch(const QJsonObject &message)
         // Spec form is a notification, but accept a request id too.
         const QString sessionId = params.value(u"sessionId"_s).toString();
         if (AcpServerSession *session = m_sessions.value(sessionId, nullptr)) {
+            discardSessionRequests(sessionId);
             session->cancel();
         }
         return ok(QJsonObject());
@@ -504,16 +507,8 @@ QJsonObject AcpServer::dispatch(const QJsonObject &message)
 void AcpServer::handleNotification(const QJsonObject &message)
 {
     const QString method = message.value(u"method"_s).toString();
-    const QJsonObject params = message.value(u"params"_s).toObject();
     if (method == u"session/cancel"_s) {
-        const QString sessionId = params.value(u"sessionId"_s).toString();
-        if (AcpServerSession *session = m_sessions.value(sessionId, nullptr)) {
-            session->cancel();
-        }
-        return;
-    }
-    if (method == u"initialized"_s) {
-        return;
+        dispatch(message);
     }
 }
 
@@ -726,9 +721,22 @@ void AcpServer::connectSession(const QString &sessionId, AcpServerSession *sessi
             });
 }
 
+void AcpServer::discardSessionRequests(const QString &sessionId)
+{
+    m_permissionRequests.removeIf([this, &sessionId](auto it) {
+        if (it.value() != sessionId) {
+            return false;
+        }
+        m_permissionToolCalls.remove(it.key());
+        return true;
+    });
+    m_questionRequests.removeIf([&sessionId](auto it) { return it.value() == sessionId; });
+}
+
 void AcpServer::finishSessionPrompt(const QString &sessionId, bool ok,
                                     const QString &stopReason, const QString &error)
 {
+    discardSessionRequests(sessionId);
     if (!m_pendingPrompts.contains(sessionId)) {
         if (!ok && !error.isEmpty()) {
             sendNotification(u"_kateai/notice"_s,

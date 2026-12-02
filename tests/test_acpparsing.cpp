@@ -19,6 +19,65 @@ class TestAcpParsing : public QObject
     Q_OBJECT
 
 private Q_SLOTS:
+    void interactionTextComesFromArguments()
+    {
+        AcpClient client;
+        const QString command = u"bash -c fixture-command"_s;
+        const QJsonObject pending{
+            {u"toolCallId"_s, u"pending"_s},
+            {u"name"_s, u"AskUserQuestion"_s},
+            {u"title"_s, command},
+            {u"rawInput"_s, QJsonObject{{u"command"_s, command}}},
+        };
+        const PermissionRequest initial = client.permissionFromToolCall(pending);
+        QCOMPARE(initial.toolName, u"question"_s);
+        QVERIFY(initial.questionText.isEmpty());
+
+        QJsonObject update = pending;
+        update.insert(u"rawInput"_s, QJsonObject{
+            {u"arguments"_s, uR"({"questions":[{"header":"Question tool","question":"Which layout should I keep?","options":["Existing","New"],"allowFreeform":false}]})"_s},
+        });
+        const PermissionRequest merged = AcpClient::mergeToolCallDetails(
+            initial, client.permissionFromToolCall(update));
+        QCOMPARE(merged.questionText, u"Which layout should I keep?"_s);
+        QCOMPARE(merged.questionOptions, QStringList({u"Existing"_s, u"New"_s}));
+        QVERIFY(!merged.allowFreeform);
+        const auto details = QJsonDocument::fromJson(merged.details.toUtf8()).object();
+        QCOMPARE(details.value(u"question"_s).toString(), merged.questionText);
+
+        QJsonObject pendingWithGuidance = pending;
+        pendingWithGuidance.insert(u"rawInput"_s, QJsonObject{{u"message"_s, u"Pick an answer."_s}});
+        const auto refreshed = AcpClient::mergeToolCallDetails(
+            client.permissionFromToolCall(pendingWithGuidance), client.permissionFromToolCall(update));
+        QCOMPARE(refreshed.questionText, merged.questionText);
+
+        QJsonObject commandCall = pending;
+        commandCall.insert(u"name"_s, u"bash"_s);
+        commandCall.insert(u"title"_s, u"Ask a question inside a shell command"_s);
+        QCOMPARE(client.permissionFromToolCall(commandCall).toolName, u"bash"_s);
+    }
+
+    void lateSuggestionTakesPrecedenceOverGuidance()
+    {
+        AcpClient client;
+        const QJsonObject call{
+            {u"toolCallId"_s, u"advice"_s},
+            {u"name"_s, u"suggest"_s},
+            {u"rawInput"_s, QJsonObject{{u"message"_s, u"Review the suggestion."_s}}},
+        };
+        QJsonObject update = call;
+        update.insert(u"rawInput"_s, QJsonObject{
+            {u"input"_s, uR"({"suggestions":[{"description":"Use the existing helper.","filePath":"src/main.cpp","startLine":"7"}]})"_s},
+        });
+        const auto merged = AcpClient::mergeToolCallDetails(
+            client.permissionFromToolCall(call), client.permissionFromToolCall(update));
+        const auto args = QJsonDocument::fromJson(merged.details.toUtf8()).object();
+        const Suggestion suggestion = suggestionFromToolArguments(args);
+        QCOMPARE(suggestion.text, u"Use the existing helper."_s);
+        QCOMPARE(suggestion.path, u"src/main.cpp"_s);
+        QCOMPARE(suggestion.line, 7);
+    }
+
     void rawInputObject()
     {
         AcpClient client;
