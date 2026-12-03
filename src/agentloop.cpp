@@ -1043,6 +1043,12 @@ void AgentLoop::applyProjectGraph(bool checkStale)
         if (!checkStale) {
             return;
         }
+        // staleFileCount() stats every indexed file on the GUI thread. Doing
+        // that on every turn froze the UI in large workspaces.
+        if (m_graphStaleCheck.isValid() && m_graphStaleCheck.elapsed() < 30000) {
+            return;
+        }
+        m_graphStaleCheck.restart();
         const int stale = m_projectGraph->staleFileCount();
         if (stale <= 0) {
             return;
@@ -2065,6 +2071,12 @@ void AgentLoop::emitHarnessEvent(const QString &type, const QJsonObject &payload
     m_eventSeqHigh += events.size();
 }
 
+namespace {
+// Hooks that run on the GUI thread at turn start must not freeze Kate for a
+// hook's full configured timeout (up to 60 s).
+constexpr int kGuiHookBlockMs = 3000;
+}
+
 bool AgentLoop::beginHarnessTurn(const QString &userText)
 {
     m_stepNumber = 0;
@@ -2110,7 +2122,7 @@ bool AgentLoop::beginHarnessTurn(const QString &userText)
 
     if (!m_sessionStartRan && m_hooks.hasHooks(u"SessionStart"_s)) {
         m_sessionStartRan = true;
-        const HookOutcome session = m_hooks.run(u"SessionStart"_s, payload, m_sandbox.get());
+        const HookOutcome session = m_hooks.run(u"SessionStart"_s, payload, m_sandbox.get(), kGuiHookBlockMs);
         if (session.blocked) {
             emitHarnessEvent(EventTypes::HookDecision,
                              QJsonObject{{u"event"_s, u"SessionStart"_s},
@@ -2122,7 +2134,7 @@ bool AgentLoop::beginHarnessTurn(const QString &userText)
     }
 
     if (m_hooks.hasHooks(u"UserPromptSubmit"_s)) {
-        const HookOutcome prompt = m_hooks.run(u"UserPromptSubmit"_s, payload, m_sandbox.get());
+        const HookOutcome prompt = m_hooks.run(u"UserPromptSubmit"_s, payload, m_sandbox.get(), kGuiHookBlockMs);
         if (prompt.blocked) {
             emitHarnessEvent(EventTypes::HookDecision,
                              QJsonObject{{u"event"_s, u"UserPromptSubmit"_s},
@@ -3489,6 +3501,38 @@ void AgentLoop::abort()
     }
 }
 
+void AgentLoop::refreshGitStatusAsync()
+{
+    if (m_workspace.isEmpty() || !QDir(m_workspace + u"/.git"_s).exists()) {
+        m_gitStatusCache.clear();
+        return;
+    }
+    if (m_gitProcess) {
+        return; // a refresh is already running
+    }
+    auto *git = new QProcess(this);
+    m_gitProcess = git;
+    git->setWorkingDirectory(m_workspace);
+    connect(git, &QProcess::finished, this, [this, git](int, QProcess::ExitStatus) {
+        QString status = QString::fromUtf8(git->readAllStandardOutput()).trimmed();
+        if (status.size() > 1200) {
+            status = status.left(1200) + u"\n..."_s;
+        }
+        m_gitStatusCache = status;
+        git->deleteLater();
+    });
+    connect(git, &QProcess::errorOccurred, this, [git](QProcess::ProcessError) {
+        git->deleteLater();
+    });
+    // Never let a hung git keep the cache stale forever.
+    QTimer::singleShot(5000, git, [git]() {
+        if (git->state() != QProcess::NotRunning) {
+            git->kill();
+        }
+    });
+    git->start(u"git"_s, QStringList{u"status"_s, u"--short"_s, u"-uno"_s});
+}
+
 void AgentLoop::start(const QString &userText)
 {
     if (m_busy) {
@@ -3501,6 +3545,7 @@ void AgentLoop::start(const QString &userText)
     if (!m_tools) {
         setWorkspace(m_workspace);
     }
+    refreshGitStatusAsync();
     if (m_harness.skills) {
         // Pick up SKILL.md files added or edited between turns without
         // requiring a workspace switch.
@@ -3682,19 +3727,10 @@ QString AgentLoop::turnContextMessage() const
                 context += u"<workspace_root>\n"_s + listing.join(u'\n') + u"\n</workspace_root>\n"_s;
             }
         }
-        if (QDir(m_workspace + u"/.git"_s).exists()) {
-            QProcess git;
-            git.setWorkingDirectory(m_workspace);
-            git.start(u"git"_s, QStringList{u"status"_s, u"--short"_s, u"-uno"_s});
-            if (git.waitForFinished(1500)) {
-                QString status = QString::fromUtf8(git.readAllStandardOutput()).trimmed();
-                if (status.size() > 1200) {
-                    status = status.left(1200) + u"\n..."_s;
-                }
-                if (!status.isEmpty()) {
-                    context += u"<git_status>\n"_s + status + u"\n</git_status>\n"_s;
-                }
-            }
+        // The status comes from a cache refreshed in the background. Running
+        // git here blocked the GUI thread (up to 1.5 s) on every turn.
+        if (!m_gitStatusCache.isEmpty()) {
+            context += u"<git_status>\n"_s + m_gitStatusCache + u"\n</git_status>\n"_s;
         }
     }
 

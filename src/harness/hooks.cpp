@@ -270,10 +270,13 @@ QList<HookDefinition> HookRegistry::hooks(const QString &event) const
 }
 
 HookOutcome HookRegistry::run(const QString &event, const QJsonObject &payload,
-                              const Sandbox *sandbox)
+                              const Sandbox *sandbox, int maxBlockMs)
 {
     HookOutcome combined;
-    for (const HookDefinition &hook : hooks(event)) {
+    for (HookDefinition hook : hooks(event)) {
+        if (maxBlockMs > 0) {
+            hook.timeoutMs = qMin(hook.timeoutMs, maxBlockMs);
+        }
         if (!matchesEventMatcher(hook.matcher, payload)) {
             continue;
         }

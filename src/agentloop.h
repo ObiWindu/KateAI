@@ -43,7 +43,9 @@
 #include <QObject>
 #include <QMutex>
 #include <QPair>
+#include <QElapsedTimer>
 #include <QPointer>
+#include <QProcess>
 #include <QQueue>
 #include <QSet>
 #include <QHash>
@@ -847,6 +849,10 @@ LlmClient m_client;
     mutable QMutex m_rateMutex;
     QTimer m_nextModelTimer;
     QTimer m_graphSaveTimer;
+    QElapsedTimer m_graphStaleCheck;
+    QString m_gitStatusCache;
+    QPointer<QProcess> m_gitProcess;
+    void refreshGitStatusAsync();
 
     quint64 m_stateEpoch = 0;
     QHash<QString, int> m_actionRepeatCounts;
