@@ -1522,31 +1522,46 @@ GraphSymbol ProjectGraph::enclosingSymbol(const QString &filePath, int line) con
 
 int ProjectGraph::staleFileCount() const
 {
-    int stale = 0;
+    return staleCount(staleProbes(), m_workspacePath);
+}
+
+QList<ProjectGraph::StaleProbe> ProjectGraph::staleProbes() const
+{
+    QList<StaleProbe> probes;
+    probes.reserve(m_nodes.size());
     for (auto it = m_nodes.begin(); it != m_nodes.end(); ++it) {
         const GraphNode *node = it.value();
         if (!node || (node->type != u"file"_s && node->type != u"directory"_s)) {
             continue;
         }
+        probes.append({node->path, node->type, node->lastModified});
+    }
+    return probes;
+}
+
+int ProjectGraph::staleCount(const QList<StaleProbe> &probes, const QString &workspacePath)
+{
+    int stale = 0;
+    for (const StaleProbe &probe : probes) {
         // An empty path used to be skipped entirely, so a crafted cache whose
         // nodes all had path "" was never considered stale and its injected
         // names/symbols stayed in the model context forever.
-        if (node->path.isEmpty()) {
+        if (probe.path.isEmpty()) {
             ++stale;
             continue;
         }
         // A cache node naming a path outside this workspace is untrusted
         // content, not a file of this project.
-        if (!m_workspacePath.isEmpty()) {
-            const QString root = QDir::cleanPath(m_workspacePath);
-            const QString path = QDir::cleanPath(node->path);
+        if (!workspacePath.isEmpty()) {
+            const QString root = QDir::cleanPath(workspacePath);
+            const QString path = QDir::cleanPath(probe.path);
             if (path != root && !path.startsWith(root + u'/')) {
                 ++stale;
                 continue;
             }
         }
-        const QFileInfo info(node->path);
-        if (!info.exists() || info.lastModified().toSecsSinceEpoch() != node->lastModified) {
+        const QFileInfo info(probe.path);
+        if (!info.exists() || info.lastModified().toSecsSinceEpoch() != probe.lastModified) {
             ++stale;
         }
     }
