@@ -157,6 +157,7 @@ private:
         settings.sandbox = SandboxProfile::Off;
         m_widget->setSettings(settings);
         m_widget->agent()->setWorkspace(m_workspace->path());
+        m_widget->agent()->waitForProjectGraph();
     }
 
     void teardown()
@@ -242,6 +243,7 @@ private Q_SLOTS:
 
         AgentLoop agent;
         agent.setWorkspace(workspace.path());
+        agent.waitForProjectGraph();
         const QString sqlitePath = workspace.filePath(u".kateai/project_graph.sqlite"_s);
         QVERIFY(QFile::exists(sqlitePath));
         ProjectGraph migrated;
@@ -265,6 +267,7 @@ private Q_SLOTS:
         file.close();
         AgentLoop agent;
         agent.setWorkspace(workspace.path());
+        agent.waitForProjectGraph();
         ProjectGraph restored;
         restored.setWorkspacePath(workspace.path());
         QVERIFY(restored.loadFromSqlite(cache));

@@ -37,6 +37,11 @@
 #include <QSaveFile>
 #include <QStringConverter>
 #include <QTextStream>
+#include <QCoreApplication>
+#include <QEvent>
+#include <QCoreApplication>
+#include <QEvent>
+#include <QThread>
 #include <QTimer>
 #include <QUuid>
 #include <QUrl>
@@ -804,6 +809,22 @@ AgentLoop::AgentLoop(QObject *parent)
 
 AgentLoop::~AgentLoop()
 {
+    // The workers only touch their own graphs, but they must not outlive us.
+    m_graphJobRunning = false;
+    for (const QPointer<QThread> &thread : std::as_const(m_hookThreads)) {
+        if (thread) {
+            thread->disconnect(this);
+            thread->wait();
+            delete thread;
+        }
+    }
+    for (const QPointer<QThread> &thread : std::as_const(m_graphThreads)) {
+        if (thread) {
+            thread->disconnect(this);
+            thread->wait();
+            delete thread;
+        }
+    }
     abortWebTools();
     // Flush a debounced graph edit before the graph is destroyed.
     flushProjectGraph();
@@ -1018,57 +1039,17 @@ void AgentLoop::setWorkspace(const QString &workspace)
     }
 }
 
-void AgentLoop::applyProjectGraph(bool checkStale)
+namespace {
+// Loads the graph cache for a workspace, regenerating it when it is missing,
+// corrupt or stale, and writes the cache back. It touches no AgentLoop state,
+// so it can run on a worker thread: scanning a large workspace on the GUI
+// thread froze Kate every time a prompt was sent.
+std::unique_ptr<ProjectGraph> buildProjectGraph(const QString &workspace)
 {
-    if (!m_projectGraph) {
-        return;
-    }
-    // An empty workspace is not a directory to scan: QDir("") means the
-    // process working directory, which is often $HOME for a desktop launch.
-    // The graph cannot become ready for it either, so every call would rescan
-    // and try to write /.kateai again.
-    if (m_workspace.isEmpty()) {
-        m_graphDirty = false;
-        return;
-    }
-    // A sub-agent is handed the parent's graph before setWorkspace(). The
-    // graph already covers this workspace, so reloading the cache or
-    // rescanning here would duplicate the work and the memory for every
-    // delegation.
-    const bool graphReady = !m_workspace.isEmpty() && m_projectGraph->getNodeCount() > 0
-        && QDir::cleanPath(m_projectGraph->getWorkspacePath()) == QDir::cleanPath(m_workspace);
-    if (graphReady) {
-        m_graphDirty = false;
-        m_acp.setProjectGraph(m_projectGraph.get());
-        if (!checkStale) {
-            return;
-        }
-        const int stale = m_projectGraph->staleFileCount();
-        if (stale <= 0) {
-            return;
-        }
-        // Regenerate in place. ToolRunner holds a raw pointer to this graph,
-        // so replacing the object would leave that pointer dangling.
-        qWarning() << "Project graph cache is stale for" << stale
-                   << "file(s); regenerating";
-        m_projectGraph->generateGraph(m_workspace);
-        const QString graphFilePath = m_workspace + u"/.kateai/project_graph.sqlite"_s;
-        if (!m_projectGraph->saveToFile(graphFilePath)) {
-            qWarning() << "Could not write the project graph cache to" << graphFilePath;
-        }
-        m_acp.setProjectGraph(m_projectGraph.get());
-        return;
-    }
-
-    // A different workspace gets a fresh graph; the previous one may still be
-    // held by a child that started before the switch.
-    m_projectGraph = std::make_shared<ProjectGraph>();
-    // Create the metadata directory before the scan so the root directory
-    // timestamp the graph records is the one it will see on the next load.
-    QDir().mkpath(m_workspace + u"/.kateai"_s);
-    m_projectGraph->setWorkspacePath(m_workspace);
-    const QString graphFilePath = m_workspace + u"/.kateai/project_graph.sqlite"_s;
-    const QString legacyGraphFilePath = m_workspace + u"/.kateai/project_graph.json"_s;
+    auto graph = std::make_unique<ProjectGraph>();
+    graph->setWorkspacePath(workspace);
+    const QString graphFilePath = workspace + u"/.kateai/project_graph.sqlite"_s;
+    const QString legacyGraphFilePath = workspace + u"/.kateai/project_graph.json"_s;
     const auto quarantineGraphCache = [](const QString &path) {
         const QString suffix = u".corrupt-%1-%2"_s.arg(QDateTime::currentMSecsSinceEpoch())
             .arg(QUuid::createUuid().toString(QUuid::WithoutBraces).left(8));
@@ -1087,7 +1068,7 @@ void AgentLoop::applyProjectGraph(bool checkStale)
     bool migrated = false;
     if (QFile::exists(graphFilePath)) {
         ProjectGraph::SqliteLoadError cacheError = ProjectGraph::SqliteLoadError::None;
-        if (!m_projectGraph->loadFromSqlite(graphFilePath, &cacheError)) {
+        if (!graph->loadFromSqlite(graphFilePath, &cacheError)) {
             qWarning() << "Failed to load existing graph from" << graphFilePath;
             if (cacheError == ProjectGraph::SqliteLoadError::Corrupt) {
                 if (quarantineGraphCache(graphFilePath)) {
@@ -1100,32 +1081,145 @@ void AgentLoop::applyProjectGraph(bool checkStale)
             } else {
                 qWarning() << "Project graph cache has an unsupported schema; preserving it";
             }
-            m_projectGraph->generateGraph(m_workspace);
+            graph->generateGraph(workspace);
             regenerated = true;
-        } else if (m_projectGraph->staleFileCount() > 0) {
-            qWarning() << "Project graph cache is stale for" << m_projectGraph->staleFileCount()
-                       << "file(s); regenerating";
-            m_projectGraph->generateGraph(m_workspace);
+        } else if (const int stale = graph->staleFileCount(); stale > 0) {
+            qWarning() << "Project graph cache is stale for" << stale << "file(s); regenerating";
+            graph->generateGraph(workspace);
             regenerated = true;
         }
-    } else if (QFile::exists(legacyGraphFilePath)
-               && m_projectGraph->loadFromFile(legacyGraphFilePath)) {
-        migrated = m_projectGraph->staleFileCount() == 0;
+    } else if (QFile::exists(legacyGraphFilePath) && graph->loadFromFile(legacyGraphFilePath)) {
+        migrated = graph->staleFileCount() == 0;
         if (!migrated) {
             qWarning() << "Legacy project graph cache is stale; regenerating";
-            m_projectGraph->generateGraph(m_workspace);
+            graph->generateGraph(workspace);
             regenerated = true;
         }
     } else {
-        m_projectGraph->generateGraph(m_workspace);
+        graph->generateGraph(workspace);
         regenerated = true;
     }
-    if ((regenerated || migrated) && !m_projectGraph->saveToFile(graphFilePath)) {
+    if ((regenerated || migrated) && !graph->saveToFile(graphFilePath)) {
         qWarning() << "Could not write the project graph cache to" << graphFilePath;
     }
+    return graph;
+}
+} // namespace
+
+void AgentLoop::runGraphJob(const std::function<std::unique_ptr<ProjectGraph>()> &job,
+                            const std::shared_ptr<ProjectGraph> &target, const QString &workspace)
+{
+    ++m_graphJobGeneration;
+    const int generation = m_graphJobGeneration;
+    m_graphJobRunning = true;
+    auto result = std::make_shared<std::unique_ptr<ProjectGraph>>();
+    QThread *thread = QThread::create([job, result]() { *result = job(); });
+    m_graphThreads.append(thread);
+    connect(thread, &QThread::finished, this, [this, thread, result, target, workspace, generation]() {
+        thread->deleteLater();
+        if (generation != m_graphJobGeneration) {
+            return; // superseded by a newer job
+        }
+        m_graphJobRunning = false;
+        std::unique_ptr<ProjectGraph> built = std::move(*result);
+        const bool sameGraph = m_projectGraph == target
+            && QDir::cleanPath(m_workspace) == QDir::cleanPath(workspace);
+        if (!built || !sameGraph) {
+            return;
+        }
+        if (m_busy && target->getNodeCount() > 0) {
+            // Swapping nodes under a running turn would invalidate pointers the
+            // tools hold. Try again at the next turn.
+            m_graphStaleCheck.invalidate();
+            return;
+        }
+        target->adoptState(*built);
+        m_graphLoadedWorkspace = QDir::cleanPath(workspace);
+        m_acp.setProjectGraph(target.get());
+    });
+    thread->start();
+}
+
+void AgentLoop::waitForProjectGraph()
+{
+    for (const QPointer<QThread> &thread : std::as_const(m_graphThreads)) {
+        if (thread) {
+            thread->wait();
+        }
+    }
+    // The finished() handlers are queued; deliver them now.
+    QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+}
+
+void AgentLoop::applyProjectGraph(bool checkStale)
+{
+    if (!m_projectGraph) {
+        return;
+    }
+    // An empty workspace is not a directory to scan: QDir("") means the
+    // process working directory, which is often $HOME for a desktop launch.
+    // The graph cannot become ready for it either, so every call would rescan
+    // and try to write /.kateai again.
+    if (m_workspace.isEmpty()) {
+        m_graphDirty = false;
+        return;
+    }
+    const QString cleanWorkspace = QDir::cleanPath(m_workspace);
+    const bool samePath = QDir::cleanPath(m_projectGraph->getWorkspacePath()) == cleanWorkspace;
+    // A sub-agent is handed the parent's graph before setWorkspace(). The
+    // graph already covers this workspace, so reloading the cache or
+    // rescanning here would duplicate the work and the memory for every
+    // delegation.
+    const bool graphReady = samePath
+        && (m_projectGraph->getNodeCount() > 0 || m_graphLoadedWorkspace == cleanWorkspace);
+    if (graphReady || (samePath && m_graphJobRunning)) {
+        m_graphDirty = false;
+        m_acp.setProjectGraph(m_projectGraph.get());
+        if (!checkStale || !graphReady || m_graphJobRunning) {
+            return;
+        }
+        // Stat'ing every indexed file is slow in a large workspace, so it is
+        // throttled and runs on a worker thread; only a copy of the node
+        // timestamps is handed over.
+        if (m_graphStaleCheck.isValid() && m_graphStaleCheck.elapsed() < 30000) {
+            return;
+        }
+        m_graphStaleCheck.restart();
+        const auto probes = m_projectGraph->staleProbes();
+        const QString workspace = m_workspace;
+        runGraphJob(
+            [probes, workspace]() -> std::unique_ptr<ProjectGraph> {
+                if (ProjectGraph::staleCount(probes, workspace) <= 0) {
+                    return nullptr;
+                }
+                qWarning() << "Project graph cache is stale; regenerating";
+                auto graph = std::make_unique<ProjectGraph>();
+                graph->generateGraph(workspace);
+                const QString graphFilePath = workspace + u"/.kateai/project_graph.sqlite"_s;
+                if (!graph->saveToFile(graphFilePath)) {
+                    qWarning() << "Could not write the project graph cache to" << graphFilePath;
+                }
+                return graph;
+            },
+            m_projectGraph, workspace);
+        return;
+    }
+
+    // A different workspace gets a fresh graph; the previous one may still be
+    // held by a child that started before the switch. It starts empty and is
+    // filled in by a worker thread, so opening a workspace and sending a
+    // prompt never wait for the scan.
+    m_projectGraph = std::make_shared<ProjectGraph>();
+    m_graphLoadedWorkspace.clear();
+    // Create the metadata directory before the scan so the root directory
+    // timestamp the graph records is the one it will see on the next load.
+    QDir().mkpath(m_workspace + u"/.kateai"_s);
+    m_projectGraph->setWorkspacePath(m_workspace);
     m_graphDirty = false;
     // Update ACP client with the project graph
     m_acp.setProjectGraph(m_projectGraph.get());
+    const QString workspace = m_workspace;
+    runGraphJob([workspace]() { return buildProjectGraph(workspace); }, m_projectGraph, workspace);
 }
 
 void AgentLoop::setDocumentBridge(DocumentBridge *bridge)
@@ -2065,7 +2159,7 @@ void AgentLoop::emitHarnessEvent(const QString &type, const QJsonObject &payload
     m_eventSeqHigh += events.size();
 }
 
-bool AgentLoop::beginHarnessTurn(const QString &userText)
+void AgentLoop::beginHarnessTurn(const QString &userText, const std::function<void()> &proceed)
 {
     m_stepNumber = 0;
     m_currentStepId.clear();
@@ -2104,38 +2198,67 @@ bool AgentLoop::beginHarnessTurn(const QString &userText)
     payload.insert(u"workspace"_s, m_workspace);
     emitHarnessEvent(EventTypes::TurnStart, payload);
 
-    if (!m_harness.hooks) {
-        return true;
+    const bool runSessionStart = m_harness.hooks && !m_sessionStartRan && m_hooks.hasHooks(u"SessionStart"_s);
+    const bool runPromptHook = m_harness.hooks && m_hooks.hasHooks(u"UserPromptSubmit"_s);
+    if (!runSessionStart && !runPromptHook) {
+        proceed();
+        return;
+    }
+    if (runSessionStart) {
+        m_sessionStartRan = true;
     }
 
-    if (!m_sessionStartRan && m_hooks.hasHooks(u"SessionStart"_s)) {
-        m_sessionStartRan = true;
-        const HookOutcome session = m_hooks.run(u"SessionStart"_s, payload, m_sandbox.get());
-        if (session.blocked) {
+    // Hooks are external programs of unknown duration. They run on a worker
+    // thread (with a private copy of the registry and sandbox) so Kate stays
+    // responsive; the turn continues from the finished handler.
+    struct HookResult {
+        HookOutcome session;
+        HookOutcome prompt;
+    };
+    auto result = std::make_shared<HookResult>();
+    auto registry = std::make_shared<HookRegistry>(m_hooks);
+    std::shared_ptr<Sandbox> sandbox = m_sandbox ? std::make_shared<Sandbox>(*m_sandbox) : nullptr;
+    const quint64 generation = m_turnGeneration;
+    m_hooksPending = true;
+    QThread *thread = QThread::create([=]() {
+        if (runSessionStart) {
+            result->session = registry->run(u"SessionStart"_s, payload, sandbox.get());
+        }
+        if (runPromptHook && !result->session.blocked) {
+            result->prompt = registry->run(u"UserPromptSubmit"_s, payload, sandbox.get());
+        }
+    });
+    m_hookThreads.append(thread);
+    connect(thread, &QThread::finished, this, [this, thread, result, generation, runSessionStart, runPromptHook, proceed]() {
+        thread->deleteLater();
+        if (generation != m_turnGeneration) {
+            return; // the turn was stopped while the hooks ran
+        }
+        m_hooksPending = false;
+        if (runSessionStart && result->session.blocked) {
             emitHarnessEvent(EventTypes::HookDecision,
                              QJsonObject{{u"event"_s, u"SessionStart"_s},
                                          {u"decision"_s, u"block"_s},
-                                         {u"reason"_s, session.reason}});
-            finishWithFailure(u"A SessionStart hook blocked this session: "_s + session.reason);
-            return false;
+                                         {u"reason"_s, result->session.reason}});
+            finishWithFailure(u"A SessionStart hook blocked this session: "_s + result->session.reason);
+            return;
         }
-    }
-
-    if (m_hooks.hasHooks(u"UserPromptSubmit"_s)) {
-        const HookOutcome prompt = m_hooks.run(u"UserPromptSubmit"_s, payload, m_sandbox.get());
-        if (prompt.blocked) {
-            emitHarnessEvent(EventTypes::HookDecision,
-                             QJsonObject{{u"event"_s, u"UserPromptSubmit"_s},
-                                         {u"decision"_s, u"block"_s},
-                                         {u"reason"_s, prompt.reason}});
-            finishWithFailure(u"A UserPromptSubmit hook blocked this prompt: "_s + prompt.reason);
-            return false;
+        if (runPromptHook) {
+            if (result->prompt.blocked) {
+                emitHarnessEvent(EventTypes::HookDecision,
+                                 QJsonObject{{u"event"_s, u"UserPromptSubmit"_s},
+                                             {u"decision"_s, u"block"_s},
+                                             {u"reason"_s, result->prompt.reason}});
+                finishWithFailure(u"A UserPromptSubmit hook blocked this prompt: "_s + result->prompt.reason);
+                return;
+            }
+            if (!result->prompt.additionalContext.isEmpty()) {
+                m_pendingHookContext += result->prompt.additionalContext;
+            }
         }
-        if (!prompt.additionalContext.isEmpty()) {
-            m_pendingHookContext += prompt.additionalContext;
-        }
-    }
-    return true;
+        proceed();
+    });
+    thread->start();
 }
 
 void AgentLoop::endHarnessTurn(const QString &status, const QString &detail)
@@ -2797,6 +2920,12 @@ void AgentLoop::flushProjectGraph()
     if (!m_projectGraph || m_workspace.isEmpty() || !m_graphSavePending) {
         return;
     }
+    if (m_graphJobRunning) {
+        // The graph is still being (re)built on a worker thread; writing it now
+        // would replace the cache with a partial graph. Retry later.
+        m_graphSaveTimer.start();
+        return;
+    }
     m_graphSavePending = false;
     m_graphSaveTimer.stop();
     const QString graphFilePath = m_workspace + u"/.kateai/project_graph.sqlite"_s;
@@ -3349,7 +3478,8 @@ ToolResult AgentLoop::runRegistryTool(const ToolCall &call)
 void AgentLoop::abort()
 {
     const bool hadActiveTurn = m_busy || m_client.isBusy() || m_acp.isBusy() || !m_queue.isEmpty() || !m_pendingResults.isEmpty()
-        || !m_waitingCall.name.isEmpty() || m_nextModelTimer.isActive() || !m_activeSubtasks.isEmpty();
+        || !m_waitingCall.name.isEmpty() || m_nextModelTimer.isActive() || !m_activeSubtasks.isEmpty()
+        || m_hooksPending;
 
     // Report the cancellation before any awaitable teardown runs, so a UI
     // that is showing "awaiting model" does not sit there while the network
@@ -3362,6 +3492,7 @@ void AgentLoop::abort()
     // bump makes late async results recognisable as stale, and the read jobs
     // are asked to stop at their next boundary.
     ++m_turnGeneration;
+    m_hooksPending = false;
     if (m_tools) {
         m_tools->cancelReadTools();
     }
@@ -3489,6 +3620,38 @@ void AgentLoop::abort()
     }
 }
 
+void AgentLoop::refreshGitStatusAsync()
+{
+    if (m_workspace.isEmpty() || !QDir(m_workspace + u"/.git"_s).exists()) {
+        m_gitStatusCache.clear();
+        return;
+    }
+    if (m_gitProcess) {
+        return; // a refresh is already running
+    }
+    auto *git = new QProcess(this);
+    m_gitProcess = git;
+    git->setWorkingDirectory(m_workspace);
+    connect(git, &QProcess::finished, this, [this, git](int, QProcess::ExitStatus) {
+        QString status = QString::fromUtf8(git->readAllStandardOutput()).trimmed();
+        if (status.size() > 1200) {
+            status = status.left(1200) + u"\n..."_s;
+        }
+        m_gitStatusCache = status;
+        git->deleteLater();
+    });
+    connect(git, &QProcess::errorOccurred, this, [git](QProcess::ProcessError) {
+        git->deleteLater();
+    });
+    // Never let a hung git keep the cache stale forever.
+    QTimer::singleShot(5000, git, [git]() {
+        if (git->state() != QProcess::NotRunning) {
+            git->kill();
+        }
+    });
+    git->start(u"git"_s, QStringList{u"status"_s, u"--short"_s, u"-uno"_s});
+}
+
 void AgentLoop::start(const QString &userText)
 {
     if (m_busy) {
@@ -3501,6 +3664,7 @@ void AgentLoop::start(const QString &userText)
     if (!m_tools) {
         setWorkspace(m_workspace);
     }
+    refreshGitStatusAsync();
     if (m_harness.skills) {
         // Pick up SKILL.md files added or edited between turns without
         // requiring a workspace switch.
@@ -3538,10 +3702,7 @@ void AgentLoop::start(const QString &userText)
     setTurnState(TurnState::Preparing);
 
     if (usesAcpNative(m_settings)) {
-        if (!beginHarnessTurn(userText)) {
-            return;
-        }
-        startAcpTurn(userText);
+        beginHarnessTurn(userText, [this, userText]() { startAcpTurn(userText); });
         return;
     }
 
@@ -3635,10 +3796,7 @@ void AgentLoop::start(const QString &userText)
     Q_EMIT userMessage(userText);
     Q_EMIT activityUpdated(u"I’ll inspect the relevant parts of the project and work through the task step by step."_s);
 
-    if (!beginHarnessTurn(userText)) {
-        return;
-    }
-    scheduleNextModelStep();
+    beginHarnessTurn(userText, [this]() { scheduleNextModelStep(); });
 }
 
 QString AgentLoop::turnContextMessage() const
@@ -3682,19 +3840,10 @@ QString AgentLoop::turnContextMessage() const
                 context += u"<workspace_root>\n"_s + listing.join(u'\n') + u"\n</workspace_root>\n"_s;
             }
         }
-        if (QDir(m_workspace + u"/.git"_s).exists()) {
-            QProcess git;
-            git.setWorkingDirectory(m_workspace);
-            git.start(u"git"_s, QStringList{u"status"_s, u"--short"_s, u"-uno"_s});
-            if (git.waitForFinished(1500)) {
-                QString status = QString::fromUtf8(git.readAllStandardOutput()).trimmed();
-                if (status.size() > 1200) {
-                    status = status.left(1200) + u"\n..."_s;
-                }
-                if (!status.isEmpty()) {
-                    context += u"<git_status>\n"_s + status + u"\n</git_status>\n"_s;
-                }
-            }
+        // The status comes from a cache refreshed in the background. Running
+        // git here blocked the GUI thread (up to 1.5 s) on every turn.
+        if (!m_gitStatusCache.isEmpty()) {
+            context += u"<git_status>\n"_s + m_gitStatusCache + u"\n</git_status>\n"_s;
         }
     }
 

@@ -43,7 +43,12 @@
 #include <QObject>
 #include <QMutex>
 #include <QPair>
+#include <QElapsedTimer>
 #include <QPointer>
+#include <QThread>
+#include <functional>
+#include <memory>
+#include <QProcess>
 #include <QQueue>
 #include <QSet>
 #include <QHash>
@@ -149,11 +154,16 @@ public:
 
     // Native ACP owns its prompt lifecycle separately from the controller's
     // turn flag. Keep the UI in its active/stop state for the full ACP prompt.
-    bool isBusy() const { return m_busy || (usesAcpNative(m_settings) && m_acp.isBusy()); }
+    bool isBusy() const { return m_busy || m_hooksPending || (usesAcpNative(m_settings) && m_acp.isBusy()); }
 
     LlmClient *client() { return &m_client; }
     AcpClient *acpClient() { return &m_acp; }
     DocumentBridge *documentBridge() { return m_bridge; }
+
+    // Blocks until a background project-graph load or refresh has finished and
+    // its result is applied. For tests and batch front-ends that need the
+    // index right after setWorkspace(); the GUI never calls it.
+    void waitForProjectGraph();
 
     void start(const QString &userText);
     void abort();
@@ -678,7 +688,10 @@ private:
     // Records a permission decision in the event log and the audit file.
     void recordPermissionDecision(const QString &toolName, const QString &decision,
                                   const QString &ruleId, const QString &reason);
-    bool beginHarnessTurn(const QString &userText);
+    // Runs the turn-start hooks off the GUI thread, then calls proceed().
+    void beginHarnessTurn(const QString &userText, const std::function<void()> &proceed);
+    bool m_hooksPending = false;
+    QList<QPointer<QThread>> m_hookThreads;
     void endHarnessTurn(const QString &status, const QString &detail = QString());
     void setSubtaskDepth(int depth)
     {
@@ -847,6 +860,16 @@ LlmClient m_client;
     mutable QMutex m_rateMutex;
     QTimer m_nextModelTimer;
     QTimer m_graphSaveTimer;
+    QElapsedTimer m_graphStaleCheck;
+    QList<QPointer<QThread>> m_graphThreads;
+    int m_graphJobGeneration = 0;
+    bool m_graphJobRunning = false;
+    QString m_graphLoadedWorkspace;
+    void runGraphJob(const std::function<std::unique_ptr<ProjectGraph>()> &job,
+                     const std::shared_ptr<ProjectGraph> &target, const QString &workspace);
+    QString m_gitStatusCache;
+    QPointer<QProcess> m_gitProcess;
+    void refreshGitStatusAsync();
 
     quint64 m_stateEpoch = 0;
     QHash<QString, int> m_actionRepeatCounts;

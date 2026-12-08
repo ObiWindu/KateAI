@@ -67,7 +67,7 @@ public:
     // Runs every hook for the event. A block stops the remaining hooks; an
     // update from an earlier hook is kept and later updates merge over it.
     HookOutcome run(const QString &event, const QJsonObject &payload,
-                    const Sandbox *sandbox = nullptr);
+                    const Sandbox *sandbox = nullptr, int maxBlockMs = 0);
 
     static QStringList knownEvents();
     static QString userHooksPath();

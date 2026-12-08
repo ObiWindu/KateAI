@@ -112,6 +112,18 @@ public:
     // Number of recorded nodes whose file/directory timestamp no longer
     // matches the disk (or whose entry is gone): the graph cache is stale.
     int staleFileCount() const;
+    // The state staleFileCount() compares against the disk, copied so the
+    // (slow) stat pass can run on another thread without touching the graph.
+    struct StaleProbe {
+        QString path;
+        QString type;
+        qint64 lastModified = 0;
+    };
+    QList<StaleProbe> staleProbes() const;
+    static int staleCount(const QList<StaleProbe> &probes, const QString &workspacePath);
+    // Replaces this graph's content with that of a graph built elsewhere.
+    // The object itself survives, so raw pointers to it stay valid.
+    void adoptState(ProjectGraph &other) { takeStateFrom(other); }
 
     // --- LLM/ACP presentation ------------------------------------------------
     // A path relative to the workspace, used in prompts and query results.
