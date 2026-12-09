@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.1 — 2026-12-09
+
+- **Responsive prompting.** Sending a prompt no longer blocks on workspace
+  inspection: Git status is cached in the background, the project graph stale
+  check is throttled, and the graph is loaded and refreshed on a worker thread.
+- **Hooks off the GUI thread.** `SessionStart` and `UserPromptSubmit` hooks run
+  on a worker, a turn continues as soon as they finish, and the GUI-thread wait
+  is capped at 3 seconds.
+- **Windows packaging.** Release jobs build from an explicit source directory,
+  fail on non-zero Craft exits, and can rebuild Windows assets for an existing
+  tag. README documents the Windows release assets.
+
+See [Kate AI 1.1.1 release notes](changelogs/CHANGELOG_1.1.1.md).
+
 ## 1.1.0 — 2026-12-02
 
 - **API model discovery.** Model lists, context windows, and reasoning effort

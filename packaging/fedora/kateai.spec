@@ -1,5 +1,5 @@
 Name:           kateai
-Version:        1.1.0
+Version:        1.1.1
 Release:        1%{?dist}
 Summary:        AI coding agent plugin for the Kate text editor
 
@@ -55,6 +55,13 @@ asks before destructive actions. Works on Fedora and Fedora Asahi Remix.
 %{_libdir}/kateai/libpage4k.so
 
 %changelog
+* Wed Dec 09 2026 ObiWindu <Obi.wandu@proton.me> - 1.1.1-1
+- Keep the editor responsive when a prompt is sent: background Git status,
+  throttled project graph checks, worker-thread graph loading, and hooks off
+  the GUI thread.
+- Fix Windows release packaging and allow rebuilding assets for an existing
+  tag.
+
 * Wed Dec 02 2026 ObiWindu <Obi.wandu@proton.me> - 1.1.0-1
 - Discover API model limits and reasoning controls, improve recovery from
   tool failures, and improve ACP questions, suggestions, and subagent cards.

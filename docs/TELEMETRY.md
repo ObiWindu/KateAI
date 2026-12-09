@@ -77,11 +77,11 @@ The payload follows the OTLP JSON shape:
     "resource": {
       "attributes": [
         {"key": "service.name", "value": {"stringValue": "kateai"}},
-        {"key": "service.version", "value": {"stringValue": "1.1.0"}}
+        {"key": "service.version", "value": {"stringValue": "1.1.1"}}
       ]
     },
     "scopeSpans": [{
-      "scope": {"name": "kateai.harness", "version": "1.1.0"},
+      "scope": {"name": "kateai.harness", "version": "1.1.1"},
       "spans": [{
         "traceId": "…32 hex…",
         "spanId": "…16 hex…",
