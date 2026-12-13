@@ -11,7 +11,10 @@ trap 'rm -rf "${STAGE}"' EXIT
 
 mkdir -p "${STAGE}/${NAME}" "${DIST}"
 # Use tracked paths and current working-tree contents, including local source edits.
-git -C "${ROOT}" ls-files --cached -z > "${STAGE}/tracked"
+# -c safe.directory: CI container jobs run as root over a runner-owned
+# checkout, which git otherwise rejects as "dubious ownership". Scoped to
+# this read-only invocation and this tree; no global config is mutated.
+git -c "safe.directory=${ROOT}" -C "${ROOT}" ls-files --cached -z > "${STAGE}/tracked"
 while IFS= read -r -d '' path; do
     if [[ -f "${ROOT}/${path}" || -L "${ROOT}/${path}" ]]; then
         printf '%s\0' "${path}"
