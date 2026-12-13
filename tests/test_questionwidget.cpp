@@ -77,6 +77,23 @@ private Q_SLOTS:
         QVERIFY(widget.findChild<QLineEdit *>()->isVisible());
     }
 
+    void testSecretAnswerIsMaskedAndNotEchoed()
+    {
+        QuestionWidget widget(u"secret"_s);
+        widget.setQuestion(u"Enter a secret"_s, {}, true, true, false, true);
+        widget.show();
+        auto *input = widget.findChild<QLineEdit *>();
+        QVERIFY(input);
+        QCOMPARE(input->echoMode(), QLineEdit::Password);
+        input->setText(u"private-value"_s);
+        QTest::keyClick(input, Qt::Key_Return);
+        QVERIFY(widget.isAnswered());
+        for (auto *label : widget.findChildren<QLabel *>()) {
+            QVERIFY(!label->text().contains(u"private-value"_s));
+        }
+        QVERIFY(input->text().isEmpty());
+    }
+
     void testQuestionBodyPaintsInBothThemes()
     {
         for (const QString &preset : {u"kateai-dark"_s, u"kateai-light"_s}) {

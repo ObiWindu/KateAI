@@ -13,6 +13,8 @@
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QLabel>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QLayout>
 #include <QLineEdit>
 #include <QPaintEvent>
@@ -43,7 +45,8 @@ QString optionChipStyle()
     return QStringLiteral(
                "QPushButton { background-color: %1; color: %2; border: 1px solid %3;"
                " border-radius: 6px; padding: 4px 10px; font-size: 11px; text-align: left; }"
-               "QPushButton:hover { background-color: %4; border-color: %5; }")
+               "QPushButton:hover { background-color: %4; border-color: %5; }"
+               "QPushButton:checked { background-color: %4; border: 2px solid %5; }")
         .arg(ChatTheme::panelBg(), ChatTheme::textPrimary(), ChatTheme::border(), ChatTheme::hoverBg(), ChatTheme::accent());
 }
 
@@ -341,15 +344,20 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
     m_submit->setCursor(Qt::PointingHandCursor);
     m_submit->setFixedHeight(24);
     root->addWidget(m_submit, 0, Qt::AlignRight);
-
     connect(m_submit, &QPushButton::clicked, this, [this] {
         if (m_answered) {
             return;
         }
-        const QString answer = m_freeform->text().trimmed();
-        if (!m_answerable || answer.isEmpty()) {
+        if (!m_answerable) return;
+        if (m_multiSelect) {
+            const QString answer = QString::fromUtf8(QJsonDocument(QJsonArray::fromStringList(m_selected)).toJson(QJsonDocument::Compact));
+            const QString display = m_selected.isEmpty() ? i18n("None selected") : m_selected.join(u", "_s);
+            markAnswered(display);
+            Q_EMIT answered(m_questionCallId, answer);
             return;
         }
+        const QString answer = m_freeform->text().trimmed();
+        if (answer.isEmpty()) return;
         markAnswered(answer);
         Q_EMIT answered(m_questionCallId, answer);
     });
@@ -361,9 +369,13 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
 QuestionWidget::~QuestionWidget() = default;
 
 void QuestionWidget::setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
-                                 bool answerable)
+                                 bool answerable, bool allowSkip, bool secret, bool multiSelect)
 {
     m_answered = false;
+    m_multiSelect = multiSelect;
+    m_selected.clear();
+    m_secret = secret;
+    m_freeform->setEchoMode(secret ? QLineEdit::Password : QLineEdit::Normal);
     m_answerable = answerable;
     m_text = questionText;
     m_question->setVisible(true);
@@ -374,8 +386,12 @@ void QuestionWidget::setQuestion(const QString &questionText, const QStringList 
         for (const QString &option : options) {
             auto *chip = new WrappingOptionButton(option, m_optionsRow);
             chip->setStyleSheet(optionChipStyle());
-            connect(chip, &QPushButton::clicked, this, [this, option] {
-                if (!m_answerable) {
+            chip->setCheckable(multiSelect);
+            connect(chip, &QPushButton::clicked, this, [this, chip, option] {
+                if (!m_answerable) return;
+                if (m_multiSelect) {
+                    if (chip->isChecked()) m_selected.append(option);
+                    else m_selected.removeAll(option);
                     return;
                 }
                 markAnswered(option);
@@ -391,8 +407,19 @@ void QuestionWidget::setQuestion(const QString &questionText, const QStringList 
 
     // allow_freeform == false means the user must pick one of the offered
     // answers, so there is nothing to type and nothing to send.
-    m_freeform->setVisible(answerable && allowFreeform);
-    m_submit->setVisible(answerable && allowFreeform);
+    m_freeform->setVisible(answerable && allowFreeform && !multiSelect);
+    m_submit->setVisible(answerable && (allowFreeform || multiSelect));
+    if (allowSkip && !m_skip) {
+        m_skip = new QPushButton(i18n("Skip"), this);
+        m_skip->setObjectName(u"questionSkip"_s);
+        static_cast<QVBoxLayout *>(layout())->addWidget(m_skip, 0, Qt::AlignRight);
+        connect(m_skip, &QPushButton::clicked, this, [this] {
+            if (!m_answerable) return;
+            markAnswered(i18n("Skipped"));
+            Q_EMIT skipped(m_questionCallId);
+        });
+    }
+    if (m_skip) m_skip->setVisible(answerable && allowSkip);
     m_status->setText(answerable ? i18n("waiting for your answer") : QString());
 
     applyStyle();
@@ -406,12 +433,13 @@ void QuestionWidget::markAnswered(const QString &answer)
     }
     m_answered = true;
     m_answerable = false;
-    m_status->setText(answer.isEmpty() ? QString() : i18n("answered: %1", answer.left(80)));
+    m_status->setText(answer.isEmpty() ? QString() : m_secret ? i18n("answered") : i18n("answered: %1", answer.left(80)));
     static_cast<WrappingFlowLayout *>(m_optionsRow->layout())->clearWidgets();
     m_optionsRow->setVisible(false);
     m_freeform->clear();
     m_freeform->setVisible(false);
     m_submit->setVisible(false);
+    if (m_skip) m_skip->setVisible(false);
     applyStyle();
     reflowNow();
 }

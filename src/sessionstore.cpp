@@ -312,6 +312,7 @@ static QByteArray sessionDataToJson(const SessionStore::SessionData &data,
     }
     obj[u"currentThinking"_s] = data.currentThinking;
     obj[u"currentPlan"_s] = data.currentPlan;
+    if (data.todosStored) obj[u"todos"_s] = data.todos;
     obj[u"planShown"_s] = data.planShown;
     obj[u"currentAssistant"_s] = data.currentAssistant;
     obj[u"lastTurnId"_s] = data.lastTurnId;
@@ -353,6 +354,8 @@ static SessionStore::SessionData sessionDataFromJson(const QByteArray &payload)
     data.transcript = messagesFromJson(obj[u"transcript"_s].toArray());
     data.currentThinking = obj[u"currentThinking"_s].toString();
     data.currentPlan = obj[u"currentPlan"_s].toArray();
+    data.todosStored = obj.value(u"todos"_s).isArray();
+    data.todos = obj.value(u"todos"_s).toArray();
     data.planShown = obj[u"planShown"_s].toBool();
     data.currentAssistant = obj[u"currentAssistant"_s].toString();
     data.lastTurnId = obj[u"lastTurnId"_s].toString();

@@ -2246,12 +2246,279 @@ private Q_SLOTS:
         QCOMPARE(question.allowFreeform, codex);
 
         client.answerQuestion(u"balanced"_s);
+        if (!codex) {
+            QVERIFY(client.hasPendingQuestion());
+            QVERIFY(question.questionAllowSkip);
+            client.skipQuestion();
+        }
         QVERIFY2(waitFor([&] {
             return !finishedText.isEmpty() || !error.isEmpty();
         }), qPrintable(error.isEmpty() ? u"timed out"_s : error));
         QVERIFY2(error.isEmpty(), qPrintable(error));
         // The mock echoes back what it parsed from the ACP accept response.
         QCOMPARE(finishedText, u"accept:balanced"_s);
+        client.stop();
+    }
+
+    void elicitationCollectsEveryRequiredFieldAndValidatesTypes()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-multiple"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QList<PermissionRequest> questions;
+        QString output;
+        QString error;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { questions.append(request); });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        connect(&client, &AcpClient::failed, this, [&](const QString &message) { error = message; });
+        client.prompt(u"Configure"_s);
+        QVERIFY2(waitFor([&] { return !questions.isEmpty() || !error.isEmpty(); }), "timed out");
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(questions.at(0).questionOptions, QStringList({u"Conservative"_s, u"Fast"_s}));
+        client.skipQuestion(); // Required fields cannot be skipped.
+        QCOMPARE(questions.size(), 1);
+        client.answerQuestion(u"Conservative"_s);
+        QCOMPARE(questions.size(), 2);
+        QVERIFY(output.isEmpty());
+        QCOMPARE(questions.at(1).questionOptions, QStringList({u"Yes"_s, u"No"_s}));
+        client.answerQuestion(u"No"_s);
+        QCOMPARE(questions.size(), 3);
+        client.answerQuestion(u"5"_s); // Outside the declared range: ask again.
+        QCOMPARE(questions.size(), 4);
+        QVERIFY(client.hasPendingQuestion());
+        QVERIFY(output.isEmpty());
+        QVERIFY(questions.last().questionText.contains(u"valid"_s));
+        client.answerQuestion(u"2"_s);
+        QCOMPARE(questions.size(), 5);
+        QVERIFY(questions.last().questionAllowSkip);
+        client.skipQuestion();
+        QVERIFY2(waitFor([&] { return !output.isEmpty() || !error.isEmpty(); }), "timed out");
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const QJsonObject response = QJsonDocument::fromJson(output.toUtf8()).object();
+        QCOMPARE(response.value(u"action"_s).toString(), u"accept"_s);
+        const QJsonObject content = response.value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"strategy"_s).toString(), u"safe"_s);
+        QCOMPARE(content.value(u"approved"_s).toBool(true), false);
+        QCOMPARE(content.value(u"retries"_s).toInt(), 2);
+        QVERIFY(!content.contains(u"comment"_s));
+        client.stop();
+    }
+
+    void elicitationMultiSelectReturnsMappedArrayAndValidatesSelection()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-multiselect"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QList<PermissionRequest> questions;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { questions.append(request); });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Select features"_s);
+        QVERIFY(waitFor([&] { return !questions.isEmpty(); }));
+        QVERIFY(questions.last().questionMultiSelect);
+        QCOMPARE(questions.last().questionOptions, QStringList({u"Alpha"_s, u"Beta"_s, u"Gamma"_s}));
+        client.answerQuestion(u"[\"Alpha\"]"_s);
+        QCOMPARE(questions.size(), 2);
+        QVERIFY(output.isEmpty());
+        client.answerQuestion(u"[\"Alpha\",\"Alpha\"]"_s);
+        QCOMPARE(questions.size(), 3);
+        client.answerQuestion(u"[\"Alpha\",\"Gamma\"]"_s);
+        QCOMPARE(questions.size(), 4);
+        QVERIFY(questions.last().questionMultiSelect);
+        QVERIFY(questions.last().questionAllowSkip);
+        client.skipQuestion();
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject content = QJsonDocument::fromJson(output.toUtf8()).object().value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"features"_s).toArray(), QJsonArray({u"alpha"_s, u"gamma"_s}));
+        QVERIFY(!content.contains(u"extras"_s));
+        client.stop();
+    }
+
+    void elicitationSingleBooleanReturnsJsonBoolean()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-single-boolean"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        PermissionRequest question;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { question = request; });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Proceed"_s);
+        QVERIFY(waitFor([&] { return !question.toolCallId.isEmpty(); }));
+        QCOMPARE(question.questionOptions, QStringList({u"Yes"_s, u"No"_s}));
+        client.answerQuestion(u"No"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonValue approved = QJsonDocument::fromJson(output.toUtf8()).object().value(u"content"_s).toObject().value(u"approved"_s);
+        QVERIFY(approved.isBool());
+        QCOMPARE(approved.toBool(), false);
+        client.stop();
+    }
+
+    void elicitationCanAdvanceSynchronouslyFromQuestionSignals()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-multiple"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        int count = 0;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &) {
+            switch (++count) {
+            case 1: client.answerQuestion(u"Fast"_s); break;
+            case 2: client.answerQuestion(u"Yes"_s); break;
+            case 3: client.answerQuestion(u"2"_s); break;
+            case 4: client.skipQuestion(); break;
+            }
+        });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Configure"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        QCOMPARE(count, 4);
+        const QJsonObject content = QJsonDocument::fromJson(output.toUtf8()).object().value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"strategy"_s).toString(), u"fast"_s);
+        QVERIFY(content.value(u"approved"_s).toBool());
+        QCOMPARE(content.value(u"retries"_s).toInt(), 2);
+        client.stop();
+    }
+
+    void elicitationEmptySchemaReturnsConfirmationWithoutInventedFields()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-empty"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        PermissionRequest question;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { question = request; });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Proceed"_s);
+        QVERIFY(waitFor([&] { return !question.toolCallId.isEmpty(); }));
+        QCOMPARE(question.questionOptions, QStringList({u"Continue"_s, u"Decline"_s}));
+        client.answerQuestion(u"Continue"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject response = QJsonDocument::fromJson(output.toUtf8()).object();
+        QCOMPARE(response.value(u"action"_s).toString(), u"accept"_s);
+        QVERIFY(response.value(u"content"_s).isObject());
+        QVERIFY(response.value(u"content"_s).toObject().isEmpty());
+        client.stop();
+    }
+
+    void elicitationUnsupportedRequiredFieldIsNotPartiallyAccepted()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-unsupported"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QString output;
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Proceed"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject response = QJsonDocument::fromJson(output.toUtf8()).object();
+        QCOMPARE(response.value(u"action"_s).toString(), u"cancel"_s);
+        QVERIFY(!response.contains(u"content"_s));
+        client.stop();
+    }
+
+    void codexMultipleQuestionsKeepCustomAnswersWithTheirField()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"codex-multiple-elicitation"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QList<PermissionRequest> questions;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { questions.append(request); });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Configure"_s);
+        QVERIFY(waitFor([&] { return !questions.isEmpty(); }));
+        QCOMPARE(questions.first().questionOptions, QStringList({u"Safe"_s}));
+        QVERIFY(questions.first().allowFreeform);
+        QVERIFY(questions.first().questionSecret);
+        client.answerQuestion(u"Use a custom strategy"_s);
+        QCOMPARE(questions.size(), 2);
+        QCOMPARE(questions.last().questionOptions, QStringList({u"Text"_s, u"JSON"_s}));
+        client.answerQuestion(u"JSON"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject content = QJsonDocument::fromJson(output.toUtf8()).object().value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"first"_s).toString(), u"None of the above"_s);
+        QCOMPARE(content.value(u"first_note"_s).toString(), u"Use a custom strategy"_s);
+        QCOMPARE(content.value(u"second"_s).toString(), u"json"_s);
+        client.stop();
+    }
+
+    void elicitationIncludesAnOptionalAnswerWhenProvided()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-multiple"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        int asked = 0;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &) { ++asked; });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Configure"_s);
+        QVERIFY(waitFor([&] { return asked == 1; }));
+        client.answerQuestion(u"Fast"_s);
+        client.answerQuestion(u"Yes"_s);
+        client.answerQuestion(u"1"_s);
+        QCOMPARE(asked, 4);
+        client.answerQuestion(u"Keep logs"_s);
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject content = QJsonDocument::fromJson(output.toUtf8()).object().value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"comment"_s).toString(), u"Keep logs"_s);
+        QVERIFY(content.value(u"approved"_s).toBool());
+        client.stop();
+    }
+
+    void cancellingMultiFieldElicitationDoesNotSendPartialAnswers()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-multiple"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QList<PermissionRequest> questions;
+        QString output;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) { questions.append(request); });
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &text, const QJsonArray &) { output = text; });
+        client.prompt(u"Configure"_s);
+        QVERIFY(waitFor([&] { return !questions.isEmpty(); }));
+        client.answerQuestion(u"Fast"_s);
+        QCOMPARE(questions.size(), 2);
+        client.answerQuestion(QString());
+        QVERIFY(waitFor([&] { return !output.isEmpty(); }));
+        const QJsonObject response = QJsonDocument::fromJson(output.toUtf8()).object();
+        QCOMPARE(response.value(u"action"_s).toString(), u"cancel"_s);
+        QVERIFY(!response.contains(u"content"_s));
         client.stop();
     }
 
@@ -2342,6 +2609,41 @@ private Q_SLOTS:
         // The read-back the mock performed went through the same store.
         QVERIFY(finishedText.contains(u"[completed] step one"_s));
         QVERIFY(finishedText.contains(u"[in_progress] step two"_s));
+        client.stop();
+    }
+
+    void agentTodoCallsAndPlansShareTheTodoStore()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        DiskDocumentBridge bridge;
+        AcpClient client;
+        client.setSettings(mockSettings(u"agent-todos"_s));
+        client.setWorkspace(workspace.path());
+        client.setDocumentBridge(&bridge);
+        QJsonArray stored;
+        QList<QJsonArray> writes;
+        client.setTodoStore([&stored]() { return stored; }, [&](const QJsonArray &todos) {
+            stored = todos;
+            writes.append(todos);
+        });
+        bool finished = false;
+        QString error;
+        connect(&client, &AcpClient::promptFinished, this, [&](const QString &, const QString &, const QJsonArray &) { finished = true; });
+        connect(&client, &AcpClient::failed, this, [&](const QString &message) { error = message; });
+        client.prompt(u"Update tasks"_s);
+        QVERIFY2(waitFor([&] { return finished || !error.isEmpty(); }), "timed out");
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(writes.size(), 4);
+        QCOMPARE(writes.at(0).size(), 3);
+        QCOMPARE(writes.at(0).at(0).toObject().value(u"description"_s).toString(), u"First"_s);
+        QVERIFY(writes.at(0).at(0).toObject().value(u"completed"_s).toBool());
+        QVERIFY(writes.at(0).at(1).toObject().value(u"inProgress"_s).toBool());
+        QCOMPARE(writes.at(0).at(2).toObject().value(u"id"_s).toString(), u"skip"_s);
+        QVERIFY(writes.at(0).at(2).toObject().value(u"cancelled"_s).toBool());
+        QCOMPARE(writes.at(1).at(0).toObject().value(u"description"_s).toString(), u"Late name"_s);
+        QVERIFY(writes.at(2).isEmpty());
+        QCOMPARE(stored.at(0).toObject().value(u"description"_s).toString(), u"Protocol plan"_s);
         client.stop();
     }
 

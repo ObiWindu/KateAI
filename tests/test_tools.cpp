@@ -1364,6 +1364,14 @@ private Q_SLOTS:
         QVERIFY(read.output.contains(u"[in_progress] step two"_s));
         QVERIFY(read.output.contains(u"[pending] step three"_s));
 
+        // Agent-owned lists may also contain states outside the native write schema.
+        runner.setTodos({QJsonObject{{u"description"_s, u"Waiting"_s}, {u"blocked"_s, true}},
+                         QJsonObject{{u"description"_s, u"Skipped"_s}, {u"cancelled"_s, true}}});
+        const ToolResult readAgentTodos = runner.run(readCall);
+        QVERIFY(readAgentTodos.output.contains(u"[blocked] Waiting"_s));
+        QVERIFY(readAgentTodos.output.contains(u"[cancelled] Skipped"_s));
+        runner.run(writeCall);
+
         // An invalid status is rejected and leaves the list untouched.
         ToolCall badCall;
         badCall.id = u"t3"_s;

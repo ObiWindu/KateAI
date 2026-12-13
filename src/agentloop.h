@@ -175,6 +175,7 @@ public:
     // Answers the blocking `question` tool with the user's text; the agent loop
     // resumes from the answer.
     void answerQuestion(const QString &answer);
+    void skipQuestion();
     // Reclaims a full context window by folding the whole conversation into a
     // summary that keeps the live user turn. Returns false (and does nothing)
     // while a turn is running or when there is nothing worth compacting.
@@ -254,6 +255,7 @@ public:
     bool discardSubagentWorktree(const QString &taskId, QString *error = nullptr);
     // Answered by the intent dock for a question asked by a child.
     void answerSubtaskQuestion(const QString &taskId, const QString &answer);
+    void skipSubtaskQuestion(const QString &taskId);
     void resolveSubtaskPermission(const QString &taskId, PermissionDecision decision,
                                   const QString &toolCallId = QString());
     // Stops one sub-agent, or every sub-agent when taskId is empty.
@@ -728,6 +730,7 @@ LlmClient m_client;
     PermissionPolicy m_policy;
     std::unique_ptr<Sandbox> m_sandbox;
     std::unique_ptr<ToolRunner> m_tools;
+    QJsonArray m_preservedTodos; // Checklist retained while tools are rebuilt or unavailable.
     // Shared with sub-agents so a delegation does not rescan the workspace and
     // keep a second copy of the graph. A parent changing workspace replaces
     // the pointer instead of mutating the graph a child still holds.

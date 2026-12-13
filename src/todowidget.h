@@ -66,6 +66,8 @@ private:
         QString id;
         QString description;
         bool completed = false;
+        bool cancelled = false;
+        bool blocked = false;
         bool inProgress = false;
         bool visible = false;
     };

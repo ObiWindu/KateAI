@@ -279,6 +279,7 @@ struct PermissionRequest {
     bool acpClientMethod = false;
     // ACP subagent session and its per-session cancellation capability.
     QString acpSubagentSessionId;
+    QString acpSubagentState;
     bool canCancelSubagent = false;
     // Legacy adapters can publish a child's tool calls on the parent session.
     QString parentSubtaskId;
@@ -289,6 +290,9 @@ struct PermissionRequest {
     QString questionText;
     QStringList questionOptions;
     bool allowFreeform = true;
+    bool questionAllowSkip = false;
+    bool questionSecret = false;
+    bool questionMultiSelect = false;
 };
 
 struct ToolResult {

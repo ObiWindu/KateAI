@@ -809,6 +809,38 @@ private Q_SLOTS:
         QCOMPARE(todo->isVisible(), widget.settings().showPlanAsChecklist);
     }
 
+    void testTodoStoreSurvivesRebuildAndIsIsolatedPerConversation()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        AgentLoop agent;
+        DiskDocumentBridge bridge;
+        agent.setDocumentBridge(&bridge);
+        agent.setWorkspace(workspace.path());
+        SessionStore::SessionData saved;
+        saved.todosStored = true;
+        saved.todos = {QJsonObject{{u"description"_s, u"Waiting"_s}, {u"blocked"_s, true}}};
+        agent.restoreSession(saved);
+        QCOMPARE(agent.sessionData().todos, saved.todos);
+        agent.setDocumentBridge(&bridge); // Recreates the tool runner.
+        QCOMPARE(agent.sessionData().todos, saved.todos);
+        agent.setWorkspace(QString());
+        QCOMPARE(agent.sessionData().todos, saved.todos);
+        agent.setWorkspace(workspace.path());
+        QCOMPARE(agent.sessionData().todos, saved.todos);
+        const QString id = u"todo-store-roundtrip"_s;
+        SessionStore::saveConversation(id, agent.sessionData(), u"Todo state"_s);
+        const auto reloaded = SessionStore::loadConversation(id);
+        QVERIFY(reloaded.todosStored);
+        QCOMPARE(reloaded.todos, saved.todos);
+        agent.clearSession();
+        QVERIFY(agent.sessionData().todos.isEmpty());
+        agent.restoreSession(reloaded);
+        QCOMPARE(agent.sessionData().todos, saved.todos);
+        agent.restoreSession(SessionStore::SessionData());
+        QVERIFY(agent.sessionData().todos.isEmpty());
+    }
+
     void testRestoreRendersTheWholeHistoryWhenTheContextIsFull()
     {
         // A restored conversation can already be at its context limit, and the

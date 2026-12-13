@@ -1781,6 +1781,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         freezeStreaming();
         m_prompt->setEnabled(childApproval.isEmpty());
         updateSendButtonState();
+        QTimer::singleShot(0, this, [this]() { updateSendButtonState(); });
         m_prompt->setFocus();
         setThinkingIndicator(false);
         setWorkingIndicator(false);
@@ -6577,6 +6578,15 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
             updateSendButtonState();
             m_prompt->setFocus();
         });
+        connect(card, &QuestionWidget::skipped, this, [this, card](const QString &questionCallId) {
+            m_questionWidgets.remove(questionCallId);
+            retireIntentWidget(card);
+            const QString taskId = m_subtaskQuestionTaskIds.take(questionCallId);
+            if (taskId.isEmpty()) m_agent.skipQuestion();
+            else m_agent.skipSubtaskQuestion(taskId);
+            updateSendButtonState();
+            m_prompt->setFocus();
+        });
         if (!dock) {
             appendTranscriptWidget(card);
         }
@@ -6593,7 +6603,8 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
     const QString displayText = text.isEmpty()
         ? (options.isEmpty() ? i18n("Waiting for question text…") : i18n("Choose an answer."))
         : text;
-    card->setQuestion(displayText, options, allowFreeform, dock && (!text.isEmpty() || !options.isEmpty()));
+    card->setQuestion(displayText, options, allowFreeform, dock && (!text.isEmpty() || !options.isEmpty()),
+                      request.questionAllowSkip, request.questionSecret, request.questionMultiSelect);
     if (dock) {
         if (m_intentDockLayout->indexOf(card) < 0) {
             addIntentWidget(card);
@@ -6809,6 +6820,10 @@ void ChatWidget::updateAcpSubtaskCard(const PermissionRequest &request)
     SubtaskWidget *card = ensureSubtaskCard(request.toolCallId);
     card->setCanCancel(request.canCancelSubagent);
     card->startAgent(record.agentName, record.modeId, record.description);
+    if (nativeSession) {
+        card->setActivityUnconfirmed(request.acpSubagentState != u"running"_s
+                                     && request.acpSubagentState != u"requires_action"_s);
+    }
     if (!nativeSession && request.summary != record.description
         && request.summary != request.toolName && request.summary != request.originalToolName) {
         card->appendActivity(request.summary, false);
@@ -7241,12 +7256,10 @@ void ChatWidget::updateSendButtonState()
 
     m_send->setEnabled(canClick);
 
-    // One round button that morphs between send and stop, the way an inline
-    // chat composer does: the position never moves, so the target is learned
-    // once. Glyphs are drawn rather than emoji so they stay centred at any DPI.
+    // Keep the action recognizable even when the button is disabled.
     const QString glyph = busy ? QStringLiteral("■") : QStringLiteral("▲");
     const int glyphSize = busy ? 11 : 13;
-    const QString radius = QStringLiteral("border-radius: 15px;");
+    const QString radius = busy ? QStringLiteral("border-radius: 4px;") : QStringLiteral("border-radius: 15px;");
 
     if (busy) {
         m_send->setText(glyph);
@@ -7267,7 +7280,8 @@ void ChatWidget::updateSendButtonState()
         } else {
             m_send->setStyleSheet(
                 QStringLiteral("QPushButton { color: %5; background-color: %1; font-size: %2px;"
-                               " border: 1px solid %3; %4 }")
+                               " border: 1px solid %3; %4 }"
+                               "QPushButton:disabled { color: %5; background-color: %1; }")
                     .arg(ChatTheme::hoverBg(), QString::number(glyphSize), ChatTheme::border(), radius,
                          ChatTheme::mixColors(ChatTheme::textMuted(), ChatTheme::panelBg(), 50)));
         }
@@ -8077,6 +8091,9 @@ void ChatWidget::rebuildTranscript()
             } else if (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id)) {
                 if (restoredRecord.isolation == u"acp"_s) {
                     subtaskWidget->setCanCancel(m_agent.acpClient()->canCancelSubagent(spec.id));
+                    if (m_agent.acpClient()->hasRunningSubagent(spec.id)) {
+                        subtaskWidget->setActivityUnconfirmed(!m_agent.acpClient()->subagentActivityConfirmed(spec.id));
+                    }
                 }
                 // Still running (a rebuild during the turn): the card below
                 // whatever was placed just before it in the rebuild order,

@@ -219,6 +219,117 @@ def handle_prompt(request_id, params):
     text = "\n".join(texts)
     user_text = texts[0] if texts else ""
 
+    if SCENARIO == "gemini-todos":
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "gemini-todos", "name": "write_todos",
+                        "title": "write_todos", "kind": "other", "status": "in_progress",
+                        "rawInput": {"todos": [{"description": "Investigate", "status": "in_progress"},
+                                               {"description": "Waiting for input", "status": "blocked"}]}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "gemini-todos", "status": "completed"})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "agent-todos":
+        # OpenCode-style generic title and late, evolving rawInput.
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "todo1", "title": "todowrite",
+                        "kind": "other", "status": "pending", "rawInput": {}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "todo1", "status": "in_progress",
+                        "rawInput": {"todos": [{"content": "Old input", "status": "pending"}]}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "todo1", "status": "completed",
+                        "rawInput": {"todos": [{"content": "First", "status": "completed"},
+                                               {"content": "Second", "status": "in_progress"},
+                                               {"id": "skip", "content": "Skipped", "status": "cancelled"}]}})
+        time.sleep(0.35)
+        # Some adapters only identify the tool on a later update.
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "late-todo", "title": "Working",
+                        "kind": "other", "status": "pending"})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "late-todo", "name": "TodoWrite",
+                        "status": "completed", "rawInput": {"todos": [{"content": "Late name", "status": "pending"}]}})
+        # Failed calls must not replace the last successful checklist.
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "todo2", "name": "TodoWrite",
+                        "title": "Update tasks", "status": "in_progress",
+                        "rawInput": {"todos": [{"content": "Failed", "status": "pending"}]}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "todo2", "status": "failed"})
+        # An empty list is an intentional clear.
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "todo3", "name": "TodoWrite",
+                        "title": "Clear tasks", "status": "completed", "rawInput": {"todos": []}})
+        session_update({"sessionUpdate": "plan", "entries": [{"content": "Protocol plan", "status": "pending", "priority": "medium"}]})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO in ("codex-activity", "codex-mixed"):
+        start = {"agentThreadId": "child-thread", "agentPath": "/root/Scout", "activityKind": "started"}
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "activity-start", "title": "Start subagent Scout",
+                        "kind": "other", "status": "in_progress", "rawInput": start})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "activity-start", "status": "completed"})
+        time.sleep(0.5)
+        if SCENARIO == "codex-mixed":
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "child-thread", "title": "Scout",
+                            "state": {"state": "running"}, "capabilities": {"cancel": {}}})
+            time.sleep(0.3)
+            session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Native report"}}, "child-thread")
+            session_update({"sessionUpdate": "subagent_update", "sessionId": "child-thread",
+                            "state": {"state": "idle", "stopReason": "end_turn"}})
+        else:
+            end = {"agentThreadId": "child-thread", "agentPath": "/root/Scout", "activityKind": "completed"}
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "activity-end", "title": "Complete subagent Scout",
+                            "kind": "other", "status": "in_progress", "rawInput": end})
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "activity-end", "status": "completed"})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "codex-spawn-failed":
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "failed-spawn", "title": "spawnAgent",
+                        "kind": "other", "status": "failed", "rawInput": {"senderThreadId": SESSION_ID,
+                        "receiverThreadIds": ["failed-child"], "agentsStates": {}, "prompt": "Try to delegate"}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "codex-collab":
+        def collab(call_id, title, status, receivers, states, prompt=None, update=False):
+            args = {"senderThreadId": SESSION_ID, "receiverThreadIds": receivers, "agentsStates": states}
+            if prompt is not None:
+                args["prompt"] = prompt
+            event = {"sessionUpdate": "tool_call_update" if update else "tool_call",
+                     "toolCallId": call_id, "status": status, "rawInput": args}
+            if title is not None:
+                event.update(title=title, kind="other")
+            session_update(event)
+
+        # A partial spawn can be named before the adapter knows its input.
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "spawn1", "title": "spawnAgent",
+                        "kind": "other", "status": "in_progress", "rawInput": {}})
+        # Exercise the client's existing compatibility rule for an id-less update.
+        session_update({"sessionUpdate": "tool_call_update", "status": "completed", "rawInput": {
+            "senderThreadId": SESSION_ID, "receiverThreadIds": ["worker-a"],
+            "agentsStates": {"worker-a": {"status": "running"}}, "prompt": "Inspect parser"}})
+        collab("spawn2", "spawnAgent", "in_progress", [], {}, "Inspect tests")
+        collab("spawn2", None, "completed", ["worker-b"], {"worker-b": {"status": "running"}}, "Inspect tests", True)
+        time.sleep(0.8)
+        collab("wait1", "wait", "completed", ["worker-a", "worker-b"],
+               {"worker-a": {"status": "completed", "message": "Parser report"},
+                "worker-b": {"status": "running"}})
+        time.sleep(0.4)
+        collab("wait2", "wait", "completed", ["worker-b"],
+               {"worker-b": {"status": "errored", "message": "Tests unavailable"}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "subagent-unknown":
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Scout",
+                        "state": {"state": "running"}})
+        result(request_id, {"stopReason": "end_turn"})
+        time.sleep(0.3)
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "child", "state": {"state": "unknown"}})
+        time.sleep(1.0)
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "child", "state": {"state": "running"}})
+        time.sleep(0.4)
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Finished later."}}, "child")
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "child",
+                        "state": {"state": "idle", "stopReason": "end_turn"}})
+        time.sleep(0.1)
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "child", "title": "Scout updated"})
+        return
+
     if SCENARIO == "subagent-sessions":
         def announce(child, title, state, **fields):
             session_update(dict(sessionUpdate="subagent_update", sessionId=child,
@@ -250,12 +361,45 @@ def handle_prompt(request_id, params):
         result(request_id, {"stopReason": "end_turn"})
         return
 
-    if SCENARIO == "flat-subagent":
-        session_update({"sessionUpdate": "tool_call", "toolCallId": "task", "title": "task",
+    if SCENARIO == "copilot-subagents":
+        for task_id, label in (("alpha", "Alpha"), ("beta", "Beta")):
+            session_update({"sessionUpdate": "tool_call", "toolCallId": task_id, "title": "Working", "kind": "other",
+                            "status": "in_progress", "rawInput": {"agent_type": label, "prompt": "Inspect " + label}})
+        for task_id, text in (("alpha", "Alpha finding."), ("beta", "Beta finding.")):
+            session_update({"sessionUpdate": "agent_message_chunk", "_meta": {"github.com/copilot": {"agentId": task_id}},
+                            "content": {"type": "text", "text": text}})
+        time.sleep(0.7)
+        for task_id, report in (("alpha", "Alpha final."), ("beta", "Beta final.")):
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": task_id, "status": "completed",
+                            "rawOutput": {"content": [{"type": "text", "text": report}]}})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Parent answer."}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "qwen-early-subagent":
+        meta = {"parentToolCallId": "qwen-parent", "subagentType": "Explore", "provenance": "subagent"}
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "qwen-child", "title": "Read parser",
+                        "kind": "read", "status": "in_progress", "_meta": meta})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "qwen-child", "status": "completed"})
+        session_update({"sessionUpdate": "agent_message_chunk", "_meta": meta,
+                        "content": {"type": "text", "text": "Early child finding."}})
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "qwen-parent", "title": "Working",
+                        "kind": "other", "status": "pending", "rawInput": {}})
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "qwen-parent", "status": "in_progress",
+                        "rawInput": {"subagent_type": "Explore", "description": "Investigate"}})
+        time.sleep(0.7)
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "qwen-parent", "status": "completed"})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Parent answer."}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO in ("flat-subagent", "late-subagent", "qwen-subagent"):
+        session_update({"sessionUpdate": "tool_call", "toolCallId": "task", "title": "Working" if SCENARIO == "late-subagent" else ("agent" if SCENARIO == "qwen-subagent" else "task"),
                         "kind": "other", "status": "pending", "rawInput": {}})
         session_update({"sessionUpdate": "tool_call_update", "toolCallId": "task", "status": "in_progress",
                         "rawInput": {"subagent_type": "Explorer", "description": "Investigate the parser"}})
-        meta = {"claudeCode": {"parentToolUseId": "task", "toolName": "Read"}}
+        meta = ({"parentToolCallId": "task", "subagentType": "Explorer", "provenance": "subagent"}
+                if SCENARIO == "qwen-subagent" else {"claudeCode": {"parentToolUseId": "task", "toolName": "Read"}})
         session_update({"sessionUpdate": "tool_call", "toolCallId": "read", "kind": "read",
                         "title": "Reading parser.cpp", "status": "in_progress", "_meta": meta})
         session_update({"sessionUpdate": "tool_call_update", "toolCallId": "read", "status": "completed"})
@@ -1079,6 +1223,63 @@ def handle_prompt(request_id, params):
                 },
             }
         )
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "elicitation-multiselect":
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Select features",
+            "requestedSchema": {"type": "object", "required": ["features"], "properties": {
+                "features": {"type": "array", "title": "Features", "minItems": 2, "maxItems": 2,
+                             "items": {"anyOf": [{"const": "alpha", "title": "Alpha"},
+                                                   {"const": "beta", "title": "Beta"},
+                                                   {"const": "gamma", "title": "Gamma"}]}},
+                "extras": {"type": "array", "title": "Extras", "items": {"type": "string", "enum": ["x", "y"]}}}}})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "elicitation-single-boolean":
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Proceed?",
+            "requestedSchema": {"type": "object", "required": ["approved"], "properties": {"approved": {"type": "boolean", "title": "Approve?"}}}})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO in ("elicitation-empty", "elicitation-unsupported"):
+        schema = {"type": "object", "properties": {}}
+        if SCENARIO == "elicitation-unsupported":
+            schema = {"type": "object", "required": ["items"], "properties": {"items": {"type": "array"}}}
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Proceed?", "requestedSchema": schema})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "codex-multiple-elicitation":
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Codex needs input",
+            "_meta": {"codex": {}}, "requestedSchema": {"type": "object", "required": ["first", "second"], "properties": {
+                "first": {"type": "string", "title": "Choose a strategy", "_meta": {"codex": {"isSecret": True}}, "oneOf": [
+                    {"const": "safe", "title": "Safe"}, {"const": "None of the above", "title": "None of the above"}]},
+                "first_note": {"type": "string", "title": "Additional answer", "_meta": {"codex": {"role": "user_note", "questionId": "first"}}},
+                "second": {"type": "string", "title": "Choose an output", "oneOf": [
+                    {"const": "text", "title": "Text"}, {"const": "json", "title": "JSON"}]}}}})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "elicitation-multiple":
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Configure the run",
+            "requestedSchema": {"type": "object", "required": ["strategy", "approved", "retries"], "properties": {
+                "strategy": {"type": "string", "title": "Strategy", "oneOf": [
+                    {"const": "safe", "title": "Conservative"}, {"const": "fast", "title": "Fast"}]},
+                "approved": {"type": "boolean", "title": "Approve?"},
+                "retries": {"type": "integer", "title": "Retry count", "minimum": 1, "maximum": 3},
+                "comment": {"type": "string", "title": "Optional comment"}}}})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
         result(request_id, {"stopReason": "end_turn"})
         return
 

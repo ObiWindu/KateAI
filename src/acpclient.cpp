@@ -25,6 +25,7 @@
 #include <QUrl>
 #include <QUuid>
 #include <algorithm>
+#include <cmath>
 #include <limits>
 
 #ifdef Q_OS_UNIX
@@ -140,7 +141,7 @@ static QString toolContentText(const QJsonValue &content)
         }
         const QString type = obj.value(u"type"_s).toString();
         if (type == u"content"_s || type.isEmpty()) {
-            const QString text = contentBlockText(obj.contains(u"content"_s) ? obj.value(u"content"_s) : item);
+            const QString text = obj.contains(u"content"_s) ? toolContentText(obj.value(u"content"_s)) : contentBlockText(item);
             if (!text.isEmpty()) {
                 parts.append(text);
             } else if (obj.contains(u"output"_s)) {
@@ -193,8 +194,17 @@ static QString toolContentText(const QJsonValue &content)
 static QString legacySubtaskParent(const QJsonObject &update)
 {
     const QJsonObject meta = update.value(u"_meta"_s).toObject();
-    const QString parent = meta.value(u"claudeCode"_s).toObject().value(u"parentToolUseId"_s).toString();
-    return parent.isEmpty() ? update.value(u"parentToolCallId"_s).toString() : parent;
+    QString parent = meta.value(u"claudeCode"_s).toObject().value(u"parentToolUseId"_s).toString();
+    if (parent.isEmpty()) parent = meta.value(u"parentToolCallId"_s).toString();
+    const QJsonObject copilot = meta.value(u"github.com/copilot"_s).toObject();
+    if (parent.isEmpty()) parent = copilot.value(u"parentToolCallId"_s).toString();
+    const QString kind = update.value(u"sessionUpdate"_s).toString();
+    if (parent.isEmpty() && (kind == u"agent_message_chunk"_s || kind == u"agent_thought_chunk"_s)) {
+        parent = copilot.value(u"agentId"_s).toString();
+    }
+    if (parent.isEmpty()) parent = update.value(u"parentToolCallId"_s).toString();
+    // A malformed self-reference must not route a parent call into itself.
+    return parent == update.value(u"toolCallId"_s).toString() ? QString() : parent;
 }
 
 static QString toolOutputText(const QJsonObject &update)
@@ -1796,7 +1806,67 @@ void AcpClient::answerQuestion(const QString &answer)
         return;
     }
     QJsonObject result;
-    if (m_questionForm) {
+    if (m_questionForm && m_questionForm->acknowledgement) {
+        if (answer == u"Continue"_s) {
+            result.insert(u"action"_s, u"accept"_s);
+            result.insert(u"content"_s, QJsonObject());
+        } else {
+            result.insert(u"action"_s, answer == u"Decline"_s ? u"decline"_s : u"cancel"_s);
+        }
+    } else if (m_questionForm && !m_questionForm->fields.isEmpty() && !answer.trimmed().isEmpty()) {
+        ElicitationForm &form = *m_questionForm;
+        const ElicitationField &field = form.fields.at(form.fieldIndex);
+        QJsonValue value;
+        bool valid = true;
+        if (field.type == u"array"_s) {
+            QJsonParseError error;
+            const QJsonDocument selected = QJsonDocument::fromJson(answer.toUtf8(), &error);
+            valid = error.error == QJsonParseError::NoError && selected.isArray();
+            QJsonArray mapped;
+            QSet<QString> seen;
+            if (valid) {
+                for (const QJsonValue &item : selected.array()) {
+                    const QString label = item.toString();
+                    const auto choice = field.values.constFind(label);
+                    if (!item.isString() || seen.contains(label) || choice == field.values.cend()) { valid = false; break; }
+                    seen.insert(label);
+                    mapped.append(choice.value());
+                }
+                if (field.schema.value(u"minItems"_s).isDouble()) valid = valid && mapped.size() >= field.schema.value(u"minItems"_s).toInt();
+                if (field.schema.value(u"maxItems"_s).isDouble()) valid = valid && mapped.size() <= field.schema.value(u"maxItems"_s).toInt();
+            }
+            if (valid) value = mapped;
+        } else if (!field.options.isEmpty() || !field.noteChoice.isEmpty()) {
+            const auto choice = field.values.constFind(answer);
+            if (choice != field.values.cend()) value = choice.value();
+            else if (!field.noteChoice.isEmpty()) {
+                value = field.noteChoice;
+                form.answers.insert(field.noteProperty, answer);
+            } else valid = false;
+        } else if (field.type == u"number"_s || field.type == u"integer"_s) {
+            bool ok = false;
+            const double number = answer.trimmed().toDouble(&ok);
+            valid = ok && std::isfinite(number) && (field.type != u"integer"_s || std::floor(number) == number);
+            if (field.schema.value(u"minimum"_s).isDouble()) valid = valid && number >= field.schema.value(u"minimum"_s).toDouble();
+            if (field.schema.value(u"maximum"_s).isDouble()) valid = valid && number <= field.schema.value(u"maximum"_s).toDouble();
+            if (valid) value = number;
+        } else {
+            value = answer;
+            if (field.schema.value(u"minLength"_s).isDouble()) valid = answer.size() >= field.schema.value(u"minLength"_s).toInt();
+            if (field.schema.value(u"maxLength"_s).isDouble()) valid = valid && answer.size() <= field.schema.value(u"maxLength"_s).toInt();
+        }
+        if (!valid) {
+            presentElicitationField(u"Please provide a valid value for this field."_s);
+            return;
+        }
+        form.answers.insert(field.property, value);
+        if (++form.fieldIndex < form.fields.size()) {
+            presentElicitationField();
+            return;
+        }
+        result.insert(u"action"_s, u"accept"_s);
+        result.insert(u"content"_s, form.answers);
+    } else if (m_questionForm) {
         if (answer.trimmed().isEmpty()) {
             result.insert(u"action"_s, u"cancel"_s);
         } else {
@@ -1832,6 +1902,23 @@ void AcpClient::answerQuestion(const QString &answer)
     askNextParkedMethod();
 }
 
+void AcpClient::skipQuestion()
+{
+    if (!hasPendingQuestion() || !m_questionForm || m_questionForm->fields.isEmpty()) return;
+    ElicitationForm &form = *m_questionForm;
+    if (form.fields.at(form.fieldIndex).required) return;
+    if (++form.fieldIndex < form.fields.size()) {
+        presentElicitationField();
+        return;
+    }
+    const QJsonObject result{{u"action"_s, u"accept"_s}, {u"content"_s, form.answers}};
+    replyResult(m_questionRpcId, result);
+    m_questionRpcId = QJsonValue();
+    m_questionRequest = {};
+    m_questionForm.reset();
+    askNextParkedMethod();
+}
+
 void AcpClient::finishLiveTools(const QString &message)
 {
     for (auto it = m_liveTools.begin(); it != m_liveTools.end(); ++it) {
@@ -1845,6 +1932,9 @@ void AcpClient::finishLiveTools(const QString &message)
     }
     m_liveTools.clear();
     m_flatSubagentAnswers.clear();
+    m_flatAnswerDelivered.clear();
+    m_pendingFlatActivity.clear();
+    m_pendingFlatProgress.clear();
     m_toolStreamed.clear();
     m_liveToolBytes = 0;
     m_toolStreamBytes = 0;
@@ -3843,6 +3933,14 @@ bool AcpClient::hasRunningSubagent(const QString &taskId) const
     });
 }
 
+bool AcpClient::subagentActivityConfirmed(const QString &taskId) const
+{
+    return std::any_of(m_subagentSessions.cbegin(), m_subagentSessions.cend(), [&taskId](const SubagentSession &child) {
+        return !taskId.isEmpty() && child.taskId == taskId
+            && (child.state == u"running"_s || child.state == u"requires_action"_s);
+    });
+}
+
 bool AcpClient::canCancelSubagent(const QString &taskId) const
 {
     return std::any_of(m_subagentSessions.cbegin(), m_subagentSessions.cend(), [&taskId](const SubagentSession &child) {
@@ -3882,6 +3980,7 @@ void AcpClient::cancelSubagentRequests(const QString &sessionId)
 void AcpClient::disconnectSubagents(const QString &message)
 {
     const auto sessions = std::exchange(m_subagentSessions, {});
+    m_codexFallbackSessions.clear();
     for (const SubagentSession &child : sessions) {
         if (!child.taskId.isEmpty()) {
             ToolResult result;
@@ -3931,6 +4030,19 @@ bool AcpClient::handleSubagentUpdate(const QString &sessionId, const QJsonObject
             || (!root && !m_subagentSessions.contains(parentId))) {
             return true;
         }
+        // An adapter may start with legacy collaboration metadata and later
+        // announce the same thread as a native ACP child. Adopt its existing
+        // card rather than creating a duplicate.
+        if (root && !m_subagentSessions.contains(childId)) {
+            const QString fallbackId = m_codexFallbackSessions.take(childId);
+            auto fallback = m_subagentSessions.find(fallbackId);
+            if (!fallbackId.isEmpty() && fallback != m_subagentSessions.end()) {
+                SubagentSession child = fallback.value();
+                m_subagentSessions.erase(fallback);
+                child.parentId = parentId;
+                m_subagentSessions.insert(childId, child);
+            }
+        }
         auto it = m_subagentSessions.find(childId);
         if (it == m_subagentSessions.end()) {
             if (m_subagentSessions.size() >= 256) {
@@ -3959,7 +4071,7 @@ bool AcpClient::handleSubagentUpdate(const QString &sessionId, const QJsonObject
         if (update.contains(u"state"_s)) {
             child.state = state.value(u"state"_s).toString();
         }
-        if (update.contains(u"state"_s) && child.state != u"running"_s && child.state != u"requires_action"_s) {
+        if (update.contains(u"state"_s) && child.state == u"idle"_s) {
             if (child.state == u"idle"_s && state.value(u"stopReason"_s) == u"cancelled"_s) {
                 cancelSubagentRequests(childId);
             }
@@ -3993,7 +4105,10 @@ bool AcpClient::handleSubagentUpdate(const QString &sessionId, const QJsonObject
                 child.thinking = false;
                 Q_EMIT toolFinished(result);
             }
-        } else if (child.state == u"running"_s || child.state == u"requires_action"_s) {
+        } else if (child.state != u"idle"_s) {
+            // An announcement or unknown state does not establish that work
+            // finished. Keep the same card and session association until idle.
+            // A metadata-only patch to an idle child must not start new work.
             publishSubagent(childId, child);
             if (state.value(u"state"_s) == u"requires_action"_s) {
                 Q_EMIT subagentActivity(child.taskId, u"Waiting for user action"_s, false);
@@ -4020,7 +4135,7 @@ bool AcpClient::handleSubagentUpdate(const QString &sessionId, const QJsonObject
         return true;
     }
     if (child.taskId.isEmpty()) {
-        if (child.state == u"idle"_s || child.state == u"unknown"_s) {
+        if (child.state == u"idle"_s) {
             return true;
         }
         publishSubagent(sessionId, child);
@@ -4134,6 +4249,7 @@ void AcpClient::publishSubagent(const QString &sessionId, SubagentSession &child
     request.originalToolName = request.toolName;
     request.summary = child.title;
     request.acpSubagentSessionId = sessionId;
+    request.acpSubagentState = child.state;
     request.canCancelSubagent = child.canCancel;
     request.details = jsonText(QJsonObject{
         {u"agent"_s, child.title},
@@ -4146,9 +4262,147 @@ void AcpClient::publishSubagent(const QString &sessionId, SubagentSession &child
     }
 }
 
+// Older Codex ACP adapters expose collaboration as ordinary tool calls. The
+// spawn call's completion only acknowledges launching the child; agentsStates
+// on later calls is the evidence that the child itself finished.
+void AcpClient::ingestCodexCollaboration(const QJsonObject &update)
+{
+    if (m_sessionId.isEmpty()) return;
+    QString toolId = update.value(u"toolCallId"_s).toString();
+    if (toolId.isEmpty() && update.value(u"sessionUpdate"_s) == u"tool_call_update"_s) toolId = m_lastToolCallId;
+    QJsonObject input = update.value(u"rawInput"_s).toObject();
+    if (input.isEmpty()) input = QJsonDocument::fromJson(m_liveTools.value(toolId).details.toUtf8()).object();
+    // Newer Codex runtimes may instead report per-child activity items.
+    const QString activity = input.value(u"activityKind"_s).toString();
+    const QString activityThread = input.value(u"agentThreadId"_s).toString();
+    if (!activity.isEmpty() && !activityThread.trimmed().isEmpty() && activityThread.size() <= 900
+        && input.value(u"agentPath"_s).isString()) {
+        QString path = input.value(u"agentPath"_s).toString().trimmed();
+        while (path.endsWith(u'/')) path.chop(1);
+        if (path.isEmpty() || path == u"root"_s || path == u"/root"_s || activityThread == m_sessionId
+            || m_subagentSessions.contains(activityThread)) return; // Root or native child.
+
+        QString childId = m_codexFallbackSessions.value(activityThread);
+        if (childId.isEmpty() && m_codexFallbackSessions.size() < 256 && m_subagentSessions.size() < 256) {
+            childId = u"codex-fallback:"_s + activityThread;
+            if (m_subagentSessions.contains(childId)) return;
+            m_codexFallbackSessions.insert(activityThread, childId);
+            QString name = path.section(u'/', -1).left(128);
+            if (name.isEmpty()) name = activityThread.left(128);
+            handleSubagentUpdate(m_sessionId, QJsonObject{{u"sessionUpdate"_s, u"subagent_update"_s},
+                                                         {u"sessionId"_s, childId}, {u"title"_s, name}});
+        }
+        if (childId.isEmpty()) return;
+        QJsonObject state;
+        if (activity == u"started"_s) state.insert(u"state"_s, u"running"_s);
+        else if ((activity == u"completed"_s || activity == u"interrupted"_s)
+                 && update.value(u"status"_s).toString() == u"completed"_s) {
+            state.insert(u"state"_s, u"idle"_s);
+            state.insert(u"stopReason"_s, activity == u"completed"_s ? u"end_turn"_s : u"cancelled"_s);
+        }
+        if (!state.isEmpty()) {
+            handleSubagentUpdate(m_sessionId, QJsonObject{{u"sessionUpdate"_s, u"subagent_update"_s},
+                                                         {u"sessionId"_s, childId}, {u"state"_s, state}});
+        }
+        return;
+    }
+    if (!input.value(u"receiverThreadIds"_s).isArray() || !input.value(u"agentsStates"_s).isObject()
+        || !input.contains(u"senderThreadId"_s)) return;
+
+    QString operation = firstStringField(update, {u"name"_s, u"title"_s}).toLower();
+    if (operation.isEmpty()) operation = m_liveTools.value(toolId).summary.toLower();
+    const bool spawn = operation == u"spawnagent"_s || operation == u"spawn_agent"_s;
+    QString task = input.value(u"prompt"_s).toString();
+    if (task.isEmpty()) {
+        task = QJsonDocument::fromJson(m_liveTools.value(toolId).details.toUtf8()).object().value(u"prompt"_s).toString();
+    }
+
+    if (spawn) {
+        for (const QJsonValue &value : input.value(u"receiverThreadIds"_s).toArray()) {
+            const QString threadId = value.toString();
+            // Native child sessions already have their own authoritative lifecycle.
+            if (threadId.trimmed().isEmpty() || threadId.size() > 900 || threadId == m_sessionId
+                || m_subagentSessions.contains(threadId) || m_codexFallbackSessions.contains(threadId)
+                || m_codexFallbackSessions.size() >= 256 || m_subagentSessions.size() >= 256) continue;
+            const QString childId = u"codex-fallback:"_s + threadId;
+            if (m_subagentSessions.contains(childId)) continue;
+            m_codexFallbackSessions.insert(threadId, childId);
+            handleSubagentUpdate(m_sessionId, QJsonObject{{u"sessionUpdate"_s, u"subagent_update"_s},
+                                                         {u"sessionId"_s, childId},
+                                                         {u"title"_s, threadId.left(128)},
+                                                         {u"description"_s, task.left(8192)}});
+        }
+    }
+    const QJsonObject states = input.value(u"agentsStates"_s).toObject();
+    for (auto it = states.begin(); it != states.end(); ++it) {
+        const QString childId = m_codexFallbackSessions.value(it.key());
+        if (childId.isEmpty() || !it.value().isObject()) continue;
+        const QJsonObject state = it.value().toObject();
+        const QString status = state.value(u"status"_s).toString();
+        QJsonObject snapshot;
+        if (status == u"running"_s || status == u"pendingInit"_s) {
+            snapshot.insert(u"state"_s, u"running"_s);
+        } else if (status == u"completed"_s || status == u"interrupted"_s
+                   || status == u"errored"_s || status == u"shutdown"_s || status == u"notFound"_s) {
+            snapshot.insert(u"state"_s, u"idle"_s);
+            snapshot.insert(u"stopReason"_s, status == u"completed"_s ? u"end_turn"_s
+                            : status == u"interrupted"_s ? u"cancelled"_s : u"error"_s);
+        } else {
+            continue;
+        }
+        QJsonObject change{{u"sessionUpdate"_s, u"subagent_update"_s}, {u"sessionId"_s, childId},
+                           {u"state"_s, snapshot}};
+        const QString message = state.value(u"message"_s).toString();
+        if (!message.isEmpty()) change.insert(u"result"_s, message.left(64 * 1024));
+        handleSubagentUpdate(m_sessionId, change);
+    }
+    if (spawn && update.value(u"status"_s) == u"failed"_s) {
+        // A failed spawn may have assigned a thread id without ever starting
+        // it. Settle only those unconfirmed children; an observed running
+        // child has its own lifecycle.
+        for (const QJsonValue &value : input.value(u"receiverThreadIds"_s).toArray()) {
+            const QString childId = m_codexFallbackSessions.value(value.toString());
+            const auto child = m_subagentSessions.constFind(childId);
+            if (childId.isEmpty() || child == m_subagentSessions.cend() || !child->state.isEmpty()) continue;
+            handleSubagentUpdate(m_sessionId, QJsonObject{
+                {u"sessionUpdate"_s, u"subagent_update"_s}, {u"sessionId"_s, childId},
+                {u"state"_s, QJsonObject{{u"state"_s, u"idle"_s}, {u"stopReason"_s, u"error"_s}}},
+                {u"result"_s, u"The agent could not start this subagent."_s}});
+        }
+    }
+}
+
+void AcpClient::routeFlatSubagentActivity(const QString &parent, const QString &line, bool error)
+{
+    if (parent.isEmpty() || parent.size() > 1024 || line.isEmpty()) return;
+    if (m_liveTools.value(parent).toolName == subtaskToolName()) {
+        Q_EMIT subagentActivity(parent, line.left(2048), error);
+        return;
+    }
+    if (!m_pendingFlatActivity.contains(parent) && m_pendingFlatActivity.size() >= 128) return;
+    auto &pending = m_pendingFlatActivity[parent];
+    if (pending.size() < 64) pending.append({line.left(2048), error});
+}
+
+void AcpClient::flushFlatSubagent(const QString &parent)
+{
+    if (m_liveTools.value(parent).toolName != subtaskToolName()) return;
+    const auto activity = m_pendingFlatActivity.take(parent);
+    for (const auto &entry : activity) Q_EMIT subagentActivity(parent, entry.first, entry.second);
+    const QString answer = m_flatSubagentAnswers.value(parent);
+    const qsizetype delivered = m_flatAnswerDelivered.value(parent);
+    if (delivered < answer.size()) {
+        m_flatAnswerDelivered.insert(parent, answer.size());
+        Q_EMIT subagentMessageDelta(parent, answer.mid(delivered));
+    }
+    const QString progress = m_pendingFlatProgress.take(parent);
+    if (!progress.isEmpty()) Q_EMIT toolProgress(parent, progress);
+}
+
 void AcpClient::handleSessionUpdate(const QJsonObject &update)
 {
     const QString kind = update.value(u"sessionUpdate"_s).toString();
+    if (kind == u"tool_call"_s || kind == u"tool_call_update"_s) ingestCodexCollaboration(update);
     if (kind == u"config_option_update"_s || kind == u"available_models_update"_s || kind == u"current_model_update"_s) {
         ingestSessionModels(update, false);
         return;
@@ -4179,12 +4433,13 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
     if (kind == u"agent_message_chunk"_s) {
         const QString delta = contentBlockText(update.value(u"content"_s));
         const QString parent = legacySubtaskParent(update);
-        if (!parent.isEmpty() && m_liveTools.value(parent).toolName == subtaskToolName()) {
+        if (!parent.isEmpty()) {
+            if (parent.size() > 1024 || (!m_flatSubagentAnswers.contains(parent) && m_flatSubagentAnswers.size() >= 128)) return;
             QString &answer = m_flatSubagentAnswers[parent];
             const QString kept = delta.left(qMax<qsizetype>(0, 64 * 1024 - answer.size()));
             if (!kept.isEmpty()) {
                 answer += kept;
-                Q_EMIT subagentMessageDelta(parent, kept);
+                flushFlatSubagent(parent);
             }
             return;
         }
@@ -4234,9 +4489,12 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             const QString status = entry.value(u"status"_s).toString().toLower().replace(QChar(u'-'), QChar(u'_'));
             step.insert(u"completed"_s, status == u"completed"_s || status == u"done"_s);
             step.insert(u"inProgress"_s, status == u"in_progress"_s || status == u"started"_s);
+            step.insert(u"cancelled"_s, status == u"cancelled"_s || status == u"canceled"_s);
+            step.insert(u"blocked"_s, status == u"blocked"_s);
             katePlan.append(step);
         }
         m_currentPlan = katePlan;
+        if (m_todosSetter) m_todosSetter(katePlan);
         Q_EMIT planUpdated(katePlan);
         return;
     }
@@ -4278,12 +4536,16 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         call.insert(u"function"_s, function);
         m_toolCalls.append(call);
         if (!request.parentSubtaskId.isEmpty()) {
-            Q_EMIT subagentActivity(request.parentSubtaskId, u"→ "_s + request.summary, false);
+            routeFlatSubagentActivity(request.parentSubtaskId, u"→ "_s + request.summary, false);
         }
         Q_EMIT toolStarted(request);
+        flushFlatSubagent(request.toolCallId);
         const QString status = update.value(u"status"_s).toString();
         if (isTerminalToolStatus(status)) {
             const QString answer = m_flatSubagentAnswers.take(request.toolCallId);
+            m_flatAnswerDelivered.remove(request.toolCallId);
+            m_pendingFlatActivity.remove(request.toolCallId);
+            m_pendingFlatProgress.remove(request.toolCallId);
             const ToolResult result = completedToolResult(request.toolCallId, request.toolName, update,
                                                           answer.isEmpty() ? m_toolStreamed.value(request.toolCallId) : answer);
             m_liveToolBytes -= permissionRequestBytes(m_liveTools.value(request.toolCallId));
@@ -4298,6 +4560,7 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             m_toolProgressAt.remove(request.toolCallId);
             m_liveTools.remove(request.toolCallId);
             forgetToolTerminal(request.toolCallId);
+            ingestAgentTodo(request, result);
             Q_EMIT toolFinished(result);
         }
         return;
@@ -4339,6 +4602,7 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             call.insert(u"function"_s, function);
             m_toolCalls.append(call);
             Q_EMIT toolStarted(existing);
+            flushFlatSubagent(toolCallId);
         }
         // Agents may report a diff, a path or a terminal only in an update, not
         // in the initial tool_call. What the update adds is kept on the live
@@ -4363,6 +4627,16 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         }
         const PermissionRequest refreshed = permissionFromToolCall(detailUpdate);
         PermissionRequest merged = mergeToolCallDetails(existing, refreshed);
+        // rawInput is a snapshot, and may arrive or change after tool_call.
+        // Preserve the most recent complete todo array instead of freezing an
+        // earlier partial input (or mistaking result content for arguments).
+        if (merged.toolName == u"todo_write"_s) {
+            QJsonObject input;
+            const QJsonValue raw = update.value(u"rawInput"_s);
+            if (raw.isObject()) input = raw.toObject();
+            else if (raw.isString()) input = QJsonDocument::fromJson(raw.toString().toUtf8()).object();
+            if (input.value(u"todos"_s).isArray()) merged.details = jsonText(input);
+        }
         const QString updatedTitle = update.value(u"title"_s).toString().trimmed();
         if (!updatedTitle.isEmpty() && merged.toolName != u"question"_s && merged.toolName != u"suggest"_s
             && updatedTitle != merged.summary) {
@@ -4410,8 +4684,9 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
                 }
             }
             Q_EMIT toolDetailsChanged(existing);
+            flushFlatSubagent(toolCallId);
             if (!existing.parentSubtaskId.isEmpty() && !existing.summary.isEmpty()) {
-                Q_EMIT subagentActivity(existing.parentSubtaskId, existing.summary, false);
+                routeFlatSubagentActivity(existing.parentSubtaskId, existing.summary, false);
             }
         }
         if (isTerminalToolStatus(status)) {
@@ -4420,12 +4695,15 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             // send a terminal status update with no content at all. Keep that
             // last complete stream as the final card output.
             const QString answer = m_flatSubagentAnswers.take(toolCallId);
+            m_flatAnswerDelivered.remove(toolCallId);
+            m_pendingFlatActivity.remove(toolCallId);
+            m_pendingFlatProgress.remove(toolCallId);
             const ToolResult result = completedToolResult(toolCallId, existing.toolName, update,
                                                           answer.isEmpty() ? m_toolStreamed.value(toolCallId) : answer);
             if (!existing.parentSubtaskId.isEmpty()) {
-                Q_EMIT subagentActivity(existing.parentSubtaskId,
-                                       (result.ok ? u"✓ "_s : u"↳ "_s) + existing.summary,
-                                       !result.ok && !result.cancelled);
+                routeFlatSubagentActivity(existing.parentSubtaskId,
+                                          (result.ok ? u"✓ "_s : u"↳ "_s) + existing.summary,
+                                          !result.ok && !result.cancelled);
             }
             m_liveToolBytes -= permissionRequestBytes(m_liveTools.value(toolCallId));
             if (m_liveToolBytes < 0) {
@@ -4439,6 +4717,7 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
             m_toolStreamed.remove(toolCallId);
             m_toolProgressAt.remove(toolCallId);
             forgetToolTerminal(toolCallId);
+            ingestAgentTodo(existing, result);
             Q_EMIT toolFinished(result);
             return;
         }
@@ -4508,7 +4787,11 @@ void AcpClient::handleSessionUpdate(const QJsonObject &update)
         }
         m_toolProgressAt.insert(toolCallId, now);
         if (!existing.parentSubtaskId.isEmpty()) {
-            Q_EMIT toolProgress(existing.parentSubtaskId, capped);
+            if (m_liveTools.value(existing.parentSubtaskId).toolName == subtaskToolName()) {
+                Q_EMIT toolProgress(existing.parentSubtaskId, capped);
+            } else if (m_pendingFlatProgress.contains(existing.parentSubtaskId) || m_pendingFlatProgress.size() < 128) {
+                m_pendingFlatProgress.insert(existing.parentSubtaskId, capped.left(8192));
+            }
         }
         Q_EMIT toolProgress(toolCallId, capped);
         return;
@@ -4549,7 +4832,9 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     if ((request.toolName == u"tool"_s || request.toolName == u"other"_s)
         && (kind.isEmpty() || kind == u"other"_s)) {
         const QString probe = title.toLower();
-        if (probe.startsWith(u"suggest"_s) || probe.startsWith(u"propose"_s) || probe.startsWith(u"advice"_s)) {
+        if (canonicalToolName(titleName) == u"todo_write"_s) {
+            request.toolName = u"todo_write"_s;
+        } else if (probe.startsWith(u"suggest"_s) || probe.startsWith(u"propose"_s) || probe.startsWith(u"advice"_s)) {
             request.toolName = u"suggest"_s;
         } else if (probe.startsWith(u"question"_s)
                    || (probe.startsWith(u"ask"_s) && (probe.contains(u"question"_s)
@@ -4646,8 +4931,16 @@ PermissionRequest AcpClient::permissionFromToolCall(const QJsonObject &toolCall)
     }
 
     const QString inputDetails = request.details;
+    // Codex collaboration calls are operations on a child, not the child's
+    // own lifecycle; their completion must not finish the subagent card.
+    if (request.toolName == subtaskToolName() && normalizedArgs.contains(u"senderThreadId"_s)
+        && normalizedArgs.value(u"receiverThreadIds"_s).isArray() && normalizedArgs.value(u"agentsStates"_s).isObject()) {
+        request.toolName = u"delegate"_s;
+    }
     if (genericName && (kind.isEmpty() || kind == u"other"_s)
-        && normalizedArgs.value(u"subagent_type"_s).isString()) {
+        && (normalizedArgs.value(u"subagent_type"_s).isString()
+            || (normalizedArgs.value(u"agent_type"_s).isString()
+                && (normalizedArgs.value(u"prompt"_s).isString() || normalizedArgs.value(u"description"_s).isString())))) {
         request.toolName = subtaskToolName();
     }
     // --- Content blocks (diffs, text) ---
@@ -5022,7 +5315,8 @@ PermissionRequest AcpClient::mergeToolCallDetails(const PermissionRequest &base,
         merged.toolName = other.toolName;
         merged.risk = ToolRisk::Read;
     }
-    if ((base.toolName == u"tool"_s || base.toolName == u"other"_s) && other.toolName == subtaskToolName()) {
+    if ((base.toolName == u"tool"_s || base.toolName == u"other"_s)
+        && (other.toolName == subtaskToolName() || other.toolName == u"todo_write"_s)) {
         merged.toolName = other.toolName;
         merged.originalToolName = other.originalToolName;
     }
@@ -6784,10 +7078,134 @@ void AcpClient::handleElicitationCreate(const QJsonValue &id, const QJsonObject 
     QString question = params.value(u"message"_s).toString().trimmed();
     QStringList options;
     const QJsonObject schema = params.value(u"requestedSchema"_s).toObject();
+    const QString schemaType = schema.value(u"type"_s).toString();
+    if (!schema.value(u"properties"_s).isObject() || (!schemaType.isEmpty() && schemaType != u"object"_s)
+        || (schema.contains(u"required"_s) && !schema.value(u"required"_s).isArray())) {
+        replyError(id, kInvalidParams, u"Expected an object form with properties and an optional required list."_s);
+        return;
+    }
     const QJsonObject properties = schema.value(u"properties"_s).toObject();
     const QJsonValue codex = params.value(u"_meta"_s).toObject().value(u"codex"_s);
     ElicitationForm form;
     form.background = codex.toObject().value(u"delivery"_s).toString() == u"async"_s;
+    if (schema.value(u"properties"_s).isObject() && properties.isEmpty() && schema.value(u"required"_s).toArray().isEmpty()) {
+        form.acknowledgement = true;
+        if (question.isEmpty()) question = u"Confirm the request."_s;
+        askUser(id, question, {u"Continue"_s, u"Decline"_s}, false, std::move(form), params.value(u"sessionId"_s).toString());
+        return;
+    }
+    QJsonArray required = schema.value(u"required"_s).toArray();
+    if (required.size() > 32 || properties.size() > 64) {
+        Q_EMIT logMessage(u"The agent requested a form with too many fields."_s);
+        replyResult(id, QJsonObject{{u"action"_s, u"cancel"_s}});
+        return;
+    }
+    QSet<QString> requiredNames;
+    for (const QJsonValue &entry : required) requiredNames.insert(entry.toString());
+    // A single typed field also needs JSON boolean/number output, not a string.
+    if (required.isEmpty() && properties.size() == 1) {
+        const QString key = properties.constBegin().key();
+        const QString type = properties.value(key).toObject().value(u"type"_s).toString();
+        if (type == u"boolean"_s || type == u"number"_s || type == u"integer"_s) required.append(key);
+    }
+    QJsonArray fields = required;
+    for (auto it = properties.constBegin(); it != properties.constEnd(); ++it) {
+        const QJsonObject noteMeta = it.value().toObject().value(u"_meta"_s).toObject().value(u"codex"_s).toObject();
+        const bool pairedNote = codex.isObject() && noteMeta.value(u"role"_s) == u"user_note"_s
+            && properties.contains(noteMeta.value(u"questionId"_s).toString());
+        if (!pairedNote && !requiredNames.contains(it.key()) && !fields.contains(it.key())) fields.append(it.key());
+    }
+    if (!fields.isEmpty()) {
+        // Ask required fields first and offer an explicit skip for optional
+        // fields, then return one complete response.
+        QSet<QString> seen;
+        for (const QJsonValue &entry : fields) {
+            const QString key = entry.toString();
+            const QJsonObject definition = properties.value(key).toObject();
+            QString type = definition.value(u"type"_s).toString();
+            if (type.isEmpty() && (definition.value(u"enum"_s).isArray() || definition.value(u"oneOf"_s).isArray())) type = u"string"_s;
+            if (key.isEmpty() || key.size() > 1024 || seen.contains(key) || definition.isEmpty() || form.fields.size() >= 32
+                || (type != u"string"_s && type != u"number"_s && type != u"integer"_s && type != u"boolean"_s && type != u"array"_s)) {
+                Q_EMIT logMessage(u"The agent requested a form with unsupported required fields."_s);
+                replyResult(id, QJsonObject{{u"action"_s, u"cancel"_s}});
+                return;
+            }
+            seen.insert(key);
+            ElicitationField field;
+            field.property = key;
+            field.required = requiredNames.contains(key);
+            field.type = type;
+            field.schema = definition;
+            field.secret = definition.value(u"_meta"_s).toObject().value(u"codex"_s).toObject().value(u"isSecret"_s).toBool();
+            if (codex.isObject()) {
+                for (auto it = properties.constBegin(); it != properties.constEnd(); ++it) {
+                    const QJsonObject note = it.value().toObject().value(u"_meta"_s).toObject().value(u"codex"_s).toObject();
+                    if (note.value(u"role"_s) == u"user_note"_s && note.value(u"questionId"_s) == key) {
+                        field.noteProperty = it.key();
+                        break;
+                    }
+                }
+            }
+            field.question = definition.value(u"title"_s).toString().trimmed();
+            if (field.question.isEmpty()) field.question = definition.value(u"description"_s).toString().trimmed();
+            if (field.question.isEmpty()) field.question = key;
+            field.question = field.question.left(8192);
+            bool validChoices = true;
+            const QJsonObject choiceSchema = type == u"array"_s ? definition.value(u"items"_s).toObject() : definition;
+            const QString choiceType = choiceSchema.value(u"type"_s).toString();
+            if (type == u"array"_s && (choiceSchema.isEmpty() || (!choiceType.isEmpty() && choiceType != u"string"_s)
+                || (!choiceSchema.value(u"enum"_s).isArray() && !choiceSchema.value(u"anyOf"_s).isArray()))) validChoices = false;
+            if (type == u"boolean"_s) {
+                field.options = {u"Yes"_s, u"No"_s};
+                field.values.insert(u"Yes"_s, true);
+                field.values.insert(u"No"_s, false);
+            } else {
+                const QString choicesKey = type == u"array"_s ? u"anyOf"_s : u"oneOf"_s;
+                const QJsonArray enumValues = choiceSchema.value(choicesKey).isArray()
+                    ? QJsonArray() : choiceSchema.value(u"enum"_s).toArray();
+                const QJsonArray enumNames = choiceSchema.value(u"enumNames"_s).toArray();
+                for (qsizetype i = 0; i < enumValues.size(); ++i) {
+                    const QJsonValue value = enumValues.at(i);
+                    const QString label = i < enumNames.size() ? enumNames.at(i).toString() : value.toString();
+                    if (!value.isString() || label.isEmpty() || label.size() > 1024 || field.values.contains(label) || field.options.size() >= 100) {
+                        validChoices = false;
+                        break;
+                    }
+                    field.options.append(label);
+                    field.values.insert(label, value);
+                }
+                for (const QJsonValue &item : choiceSchema.value(choicesKey).toArray()) {
+                    const QJsonObject choice = item.toObject();
+                    const QJsonValue value = choice.value(u"const"_s);
+                    const QString label = choice.value(u"title"_s).toString(value.toString());
+                    if (!field.noteProperty.isEmpty() && value == u"None of the above"_s) {
+                        field.noteChoice = value.toString();
+                    } else if (!value.isString() || label.isEmpty() || label.size() > 1024 || field.values.contains(label) || field.options.size() >= 100) {
+                        validChoices = false;
+                        break;
+                    } else {
+                        field.options.append(label);
+                        field.values.insert(label, value);
+                    }
+                }
+            }
+            if (!validChoices || ((type == u"array"_s || definition.value(u"enum"_s).isArray() || definition.value(u"oneOf"_s).isArray()) && field.options.isEmpty() && field.noteChoice.isEmpty())) {
+                Q_EMIT logMessage(u"The agent requested a form with unsupported choices."_s);
+                replyResult(id, QJsonObject{{u"action"_s, u"cancel"_s}});
+                return;
+            }
+            form.fields.append(field);
+        }
+        if (!codex.isObject() && !question.isEmpty() && !form.fields.first().question.contains(question, Qt::CaseInsensitive)) {
+            form.fields.first().question += u"\n\n"_s + question.left(8192);
+        }
+        const ElicitationField &first = form.fields.first();
+        const QString firstQuestion = first.question;
+        const QStringList firstOptions = first.options;
+        const bool firstFreeform = firstOptions.isEmpty() || !first.noteChoice.isEmpty();
+        askUser(id, firstQuestion, firstOptions, firstFreeform, std::move(form), params.value(u"sessionId"_s).toString());
+        return;
+    }
     // The card displays one field. Keep its title, choices, and response key
     // together when the schema also contains an optional note or other fields.
     for (const QJsonValue &value : schema.value(u"required"_s).toArray()) {
@@ -6844,6 +7262,28 @@ void AcpClient::handleElicitationCreate(const QJsonValue &id, const QJsonObject 
     askUser(id, question, options, allowFreeform, std::move(form), params.value(u"sessionId"_s).toString());
 }
 
+void AcpClient::presentElicitationField(const QString &validationMessage)
+{
+    if (!m_questionForm || m_questionForm->fields.isEmpty()) return;
+    const ElicitationField &field = m_questionForm->fields.at(m_questionForm->fieldIndex);
+    PermissionRequest request;
+    request.toolName = u"question"_s;
+    request.toolCallId = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    request.risk = ToolRisk::Read;
+    request.questionText = validationMessage.isEmpty() ? field.question : field.question + u"\n\n"_s + validationMessage;
+    request.questionOptions = field.options;
+    request.allowFreeform = field.options.isEmpty() || !field.noteChoice.isEmpty();
+    request.questionAllowSkip = !field.required;
+    request.questionSecret = field.secret;
+    request.questionMultiSelect = field.type == u"array"_s;
+    request.summary = request.questionText.left(200);
+    request.details = jsonText(QJsonObject{{u"question"_s, request.questionText},
+                                          {u"options"_s, QJsonArray::fromStringList(request.questionOptions)},
+                                          {u"allow_freeform"_s, request.allowFreeform}});
+    m_questionRequest = request;
+    Q_EMIT questionAsked(request);
+}
+
 void AcpClient::askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
                         std::optional<ElicitationForm> form, const QString &sessionId)
 {
@@ -6876,6 +7316,9 @@ void AcpClient::askUser(const QJsonValue &id, const QString &question, const QSt
     request.questionText = question;
     request.questionOptions = options;
     request.allowFreeform = allowFreeform;
+    request.questionAllowSkip = m_questionForm && !m_questionForm->fields.isEmpty() && !m_questionForm->fields.first().required;
+    request.questionSecret = m_questionForm && !m_questionForm->fields.isEmpty() && m_questionForm->fields.first().secret;
+    request.questionMultiSelect = m_questionForm && !m_questionForm->fields.isEmpty() && m_questionForm->fields.first().type == u"array"_s;
     request.summary = question.left(200);
     QJsonArray optionsJson;
     for (const QString &option : options) {
@@ -6888,6 +7331,35 @@ void AcpClient::askUser(const QJsonValue &id, const QString &question, const QSt
     request.details = QString::fromUtf8(QJsonDocument(detailsObj).toJson(QJsonDocument::Compact));
     m_questionRequest = request;
     Q_EMIT questionAsked(request);
+}
+
+void AcpClient::ingestAgentTodo(const PermissionRequest &request, const ToolResult &result)
+{
+    if (!result.ok || !request.parentSubtaskId.isEmpty() || canonicalToolName(request.toolName) != u"todo_write"_s) {
+        return;
+    }
+    const QJsonObject args = QJsonDocument::fromJson(request.details.toUtf8()).object();
+    const QJsonValue value = args.value(u"todos"_s);
+    if (!value.isArray()) return;
+    QJsonArray stored;
+    for (const QJsonValue &item : value.toArray()) {
+        const QJsonObject todo = item.toObject();
+        QString description = todo.value(u"content"_s).toString().trimmed();
+        if (description.isEmpty()) description = todo.value(u"description"_s).toString().trimmed();
+        if (description.isEmpty()) return;
+        const QString status = todo.value(u"status"_s).toString().trimmed().toLower().replace(u'-', u'_');
+        if (!status.isEmpty() && status != u"pending"_s && status != u"in_progress"_s && status != u"completed"_s
+            && status != u"cancelled"_s && status != u"canceled"_s && status != u"blocked"_s) return;
+        const QString id = todo.value(u"id"_s).toString();
+        stored.append(QJsonObject{{u"id"_s, id.isEmpty() ? QString::number(stored.size() + 1) : id},
+                                  {u"description"_s, description},
+                                  {u"cancelled"_s, status == u"cancelled"_s || status == u"canceled"_s},
+                                  {u"blocked"_s, status == u"blocked"_s},
+                                  {u"completed"_s, status == u"completed"_s},
+                                  {u"inProgress"_s, status == u"in_progress"_s}});
+    }
+    if (m_todosSetter) m_todosSetter(stored);
+    Q_EMIT todosChanged(stored);
 }
 
 void AcpClient::handleTodoWrite(const QJsonValue &id, const QJsonObject &params)
@@ -6943,6 +7415,8 @@ void AcpClient::handleTodoRead(const QJsonValue &id, const QJsonObject &params)
         for (const QJsonValue &value : todos) {
             const QJsonObject todo = value.toObject();
             const QString status = todo.value(u"completed"_s).toBool() ? u"completed"_s
+                                   : todo.value(u"cancelled"_s).toBool() ? u"cancelled"_s
+                                   : todo.value(u"blocked"_s).toBool() ? u"blocked"_s
                                    : (todo.value(u"inProgress"_s).toBool() ? u"in_progress"_s : u"pending"_s);
             lines.append(u"- [%1] %2"_s.arg(status, todo.value(u"description"_s).toString()));
         }

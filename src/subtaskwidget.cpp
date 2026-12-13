@@ -338,6 +338,7 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
         return;
     }
     m_running = true;
+    m_activityUnconfirmed = false;
     m_failed = false;
     m_cancelled = false;
     m_interrupted = false;
@@ -406,6 +407,18 @@ void SubtaskWidget::setCanCancel(bool canCancel)
 {
     m_canCancel = canCancel;
     m_cancel->setVisible(m_running && canCancel);
+}
+
+void SubtaskWidget::setActivityUnconfirmed(bool unconfirmed)
+{
+    if (m_activityUnconfirmed == unconfirmed) return;
+    m_activityUnconfirmed = unconfirmed;
+    if (m_ticker) {
+        if (unconfirmed) m_ticker->stop();
+        else if (m_running) m_ticker->start();
+    }
+    updateHeader();
+    applyStyle();
 }
 
 void SubtaskWidget::setWorktreeReady(const QStringList &filesChanged)
@@ -695,6 +708,7 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
 {
     m_durationMs = m_running ? m_elapsed.elapsed() : m_durationMs;
     m_running = false;
+    m_activityUnconfirmed = false;
     m_failed = !result.ok && !result.cancelled && !result.interrupted;
     m_cancelled = result.cancelled;
     m_interrupted = result.interrupted;
@@ -889,6 +903,7 @@ void SubtaskWidget::updateElapsed()
 
 QString SubtaskWidget::stateWord() const
 {
+    if (m_running && m_activityUnconfirmed) return i18n("Unconfirmed");
     if (m_running) {
         return i18n("Running");
     }
@@ -906,6 +921,7 @@ QString SubtaskWidget::stateWord() const
 
 QString SubtaskWidget::stateColor() const
 {
+    if (m_running && m_activityUnconfirmed) return ChatTheme::textMuted();
     if (m_running) {
         return ChatTheme::accent();
     }
@@ -920,6 +936,7 @@ QString SubtaskWidget::stateColor() const
 
 QString SubtaskWidget::stateGlyph() const
 {
+    if (m_running && m_activityUnconfirmed) return u"?"_s;
     if (m_running) {
         return u"◐"_s;
     }

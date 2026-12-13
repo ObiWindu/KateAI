@@ -46,6 +46,7 @@ public:
     // Begins the run. agentName/modeId describe who is being started.
     void startAgent(const QString &agentName, const QString &modeId, const QString &description);
     void setCanCancel(bool canCancel);
+    void setActivityUnconfirmed(bool unconfirmed);
     // One line of progress from the sub-agent's own tool activity.
     void appendActivity(const QString &line, bool isError);
     // Live partial output from a running child tool (bash stream, fetch
@@ -158,6 +159,7 @@ protected:
     QString m_pendingStreamDelta;
     bool m_currentIsError = false;
     bool m_running = false;
+    bool m_activityUnconfirmed = false;
     bool m_failed = false;
     bool m_cancelled = false;
     bool m_interrupted = false;
