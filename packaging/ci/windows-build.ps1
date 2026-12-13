@@ -117,7 +117,10 @@ if (-not (Test-Path (Join-Path $CraftRoot "craft\craftenv.ps1"))) {
     try {
         Set-ExecutionPolicy -Scope CurrentUser RemoteSigned -Force -ErrorAction SilentlyContinue
     } catch { }
-    python.exe -m pip install --upgrade certifi -q 2>&1 | Out-Null
+    # Windows PowerShell can turn redirected native stderr into a terminating
+    # error under $ErrorActionPreference = "Stop", even when pip succeeds.
+    & python.exe -m pip --disable-pip-version-check install --upgrade certifi
+    if ($LASTEXITCODE -ne 0) { throw "Installing certifi failed with exit code $LASTEXITCODE" }
     if ($env:CI -eq 'true' -and (Test-Path $CraftRoot)) {
         Remove-Item -Recurse -Force $CraftRoot -ErrorAction SilentlyContinue
     }

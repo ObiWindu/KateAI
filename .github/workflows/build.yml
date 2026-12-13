@@ -53,13 +53,14 @@ jobs:
     container:
       image: fedora:latest
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           dnf install -y kate cmake extra-cmake-modules gcc-c++ ninja-build \
             qt6-qtbase-devel kf6-ktexteditor-devel kf6-kcoreaddons-devel \
             kf6-ki18n-devel kf6-kxmlgui-devel kf6-kconfigwidgets-devel \
             kf6-kconfig-devel kf6-kwidgetsaddons-devel bubblewrap git
+      # Install Git before checkout so git ls-files can stage the source tarball.
+      - uses: actions/checkout@v4
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -G Ninja
       - name: Build
@@ -95,13 +96,13 @@ jobs:
     container:
       image: fedora:latest
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           dnf install -y rpm-build kate cmake extra-cmake-modules gcc-c++ \
             ninja-build qt6-qtbase-devel kf6-ktexteditor-devel kf6-kcoreaddons-devel \
             kf6-ki18n-devel kf6-kxmlgui-devel kf6-kconfigwidgets-devel \
             kf6-kconfig-devel kf6-kwidgetsaddons-devel git tar gzip
+      - uses: actions/checkout@v4
       - name: Build RPM
         run: ./packaging/build-package.sh fedora
       - name: Stage artifacts
@@ -139,7 +140,6 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
       - name: Disable pacman sandbox (Landlock/alpm not available in containers)
         run: |
           # pacman 7+ uses Landlock + the alpm sandbox user, neither of
@@ -197,6 +197,7 @@ jobs:
             sleep $((attempt * 5))
             pacman -Syy --noconfirm || true
           done
+      - uses: actions/checkout@v4
       - name: Build package
         env:
           # The plugin only needs build-time deps to compile. Runtime deps
@@ -238,7 +239,6 @@ jobs:
     container:
       image: debian:trixie
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           apt-get update
@@ -248,6 +248,7 @@ jobs:
             libkf6coreaddons-dev libkf6i18n-dev libkf6xmlgui-dev \
             libkf6configwidgets-dev libkf6config-dev libkf6widgetsaddons-dev \
             bubblewrap git tar gzip dpkg-dev debhelper
+      - uses: actions/checkout@v4
       - name: Build DEB
         run: ./packaging/build-package.sh debian
       - name: Stage artifacts
