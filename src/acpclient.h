@@ -122,9 +122,11 @@ public:
     }
     // A session question can still be answered after the foreground turn ends.
     QString pendingBackgroundQuestionId() const;
-    // Answers the parked question with the user's text; an empty answer
-    // replies as cancelled. No-op when no question is pending.
+    // Answers the parked question. Typed forms validate even empty input;
+    // the legacy ask_user method treats blank input as cancellation.
     void answerQuestion(const QString &answer);
+    // Replies as cancelled and clears the parked question.
+    void cancelPendingQuestion(bool triggerParked = true);
     void skipQuestion();
     // The structured todo list is shared with the native path: the loop hands
     // over a getter/setter pair so _kateai/todo_write and the native
@@ -474,8 +476,6 @@ private:
     // Shared body of the ask-user paths (Kate extension + v2 elicitation).
     void askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
                  std::optional<ElicitationForm> form, const QString &sessionId);
-    // Answers a parked ask-user RPC as cancelled and clears the state.
-    void cancelPendingQuestion(bool triggerParked = true);
     void handleRequestPermission(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalCreate(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalOutput(const QJsonValue &id, const QJsonObject &params);
@@ -634,11 +634,14 @@ private:
         bool canCancel = false;
         bool hasOwnReport = false;
         bool thinking = false;
+        quint64 idleOrder = 0;
     };
+    bool makeSubagentSlot();
     void publishSubagent(const QString &sessionId, SubagentSession &child);
     void ingestCodexCollaboration(const QJsonObject &update);
     QHash<QString, QString> m_codexFallbackSessions;
     QHash<QString, SubagentSession> m_subagentSessions;
+    quint64 m_subagentIdleOrder = 0;
     SubagentMessageRoute m_rootSubagentMessage;
     void routeFlatSubagentActivity(const QString &parent, const QString &line, bool error);
     void flushFlatSubagent(const QString &parent);

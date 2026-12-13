@@ -327,7 +327,11 @@ QStringList SubagentWorktree::changedFiles(const QString &worktreePath, const QS
     if (worktreePath.isEmpty() || baseCommit.isEmpty()) {
         return files;
     }
-    runGit(worktreePath, {u"add"_s, u"-A"_s, u"--"_s, u"."_s}, 30000);
+    const GitResult add = runGit(worktreePath, {u"add"_s, u"-A"_s, u"--"_s, u"."_s}, 30000);
+    if (!add.ok) {
+        if (error) *error = add.err.trimmed();
+        return files;
+    }
     const GitResult names = runGit(worktreePath,
         {u"diff"_s, u"--cached"_s, u"--name-only"_s, baseCommit}, 30000);
     if (!names.ok) {

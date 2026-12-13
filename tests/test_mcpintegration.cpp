@@ -92,6 +92,19 @@ private Q_SLOTS:
         QVERIFY2(!m_server.isEmpty(), "could not locate tests/mock_mcp_server.py");
     }
 
+    void failedStdioLaunchReportsFailure()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        McpServerConfig config;
+        config.name = u"missing"_s;
+        config.command = directory.filePath(u"missing-server"_s);
+        config.enabled = true;
+        McpClient client(config);
+        client.start();
+        QVERIFY(waitFor([&] { return client.state() == McpServerState::Failed; }));
+    }
+
     void discoversToolsOverStdio()
     {
         McpServerConfig config;

@@ -356,8 +356,8 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
             Q_EMIT answered(m_questionCallId, answer);
             return;
         }
-        const QString answer = m_freeform->text().trimmed();
-        if (answer.isEmpty()) return;
+        const QString answer = m_preserveText ? m_freeform->text() : m_freeform->text().trimmed();
+        if (!m_preserveText && answer.isEmpty()) return;
         markAnswered(answer);
         Q_EMIT answered(m_questionCallId, answer);
     });
@@ -369,10 +369,11 @@ QuestionWidget::QuestionWidget(const QString &questionCallId, QWidget *parent)
 QuestionWidget::~QuestionWidget() = default;
 
 void QuestionWidget::setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
-                                 bool answerable, bool allowSkip, bool secret, bool multiSelect)
+                                 bool answerable, bool allowSkip, bool secret, bool multiSelect, bool preserveText)
 {
     m_answered = false;
     m_multiSelect = multiSelect;
+    m_preserveText = preserveText;
     m_selected.clear();
     m_secret = secret;
     m_freeform->setEchoMode(secret ? QLineEdit::Password : QLineEdit::Normal);

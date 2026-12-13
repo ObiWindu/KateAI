@@ -49,6 +49,8 @@ public:
     void setActivityUnconfirmed(bool unconfirmed);
     // One line of progress from the sub-agent's own tool activity.
     void appendActivity(const QString &line, bool isError);
+    QList<QPair<QString, bool>> activityLog() const { return m_activityLog; }
+    void restoreActivityLog(const QList<QPair<QString, bool>> &log);
     // Live partial output from a running child tool (bash stream, fetch
     // progress). Shown immediately so the card reads as live.
     void setPartialOutput(const QString &partial);

@@ -49,7 +49,8 @@ public:
     // Fills the card. An empty option list, or allowFreeform == false, decides
     // whether the user must pick a chip or may type instead.
     void setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
-                     bool answerable = true, bool allowSkip = false, bool secret = false, bool multiSelect = false);
+                     bool answerable = true, bool allowSkip = false, bool secret = false, bool multiSelect = false,
+                     bool preserveText = false);
     // Turns the card into a record of the answer, with nothing left to press.
     void markAnswered(const QString &answer);
 
@@ -75,6 +76,7 @@ private:
     bool m_answerable = false;
     bool m_secret = false;
     bool m_multiSelect = false;
+    bool m_preserveText = false;
     QStringList m_selected;
     bool m_reflowScheduled = false;
 

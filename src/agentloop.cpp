@@ -8587,16 +8587,19 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
             if (!record.worktreePath.isEmpty()) {
                 QString diffError;
                 record.patch = SubagentWorktree::diff(record.worktreePath, record.baseCommit, &diffError);
-                record.filesChanged = SubagentWorktree::changedFiles(record.worktreePath,
-                                                                     record.baseCommit, &diffError);
+                QString filesError;
+                const QStringList files = SubagentWorktree::changedFiles(record.worktreePath,
+                                                                         record.baseCommit, &filesError);
+                if (filesError.isEmpty()) record.filesChanged = files;
                 if (!record.patch.trimmed().isEmpty()) {
                     const QString patchPath = subagentSidechainPath(state->taskId + u"-patch"_s)
                         .replace(u".jsonl"_s, u".patch"_s);
                     QDir().mkpath(QFileInfo(patchPath).absolutePath());
                     QSaveFile patchFile(patchPath);
                     bool patchSaved = false;
+                    const QByteArray patchBytes = record.patch.toUtf8();
                     if (patchFile.open(QIODevice::WriteOnly)
-                        && patchFile.write(record.patch.toUtf8()) >= 0) {
+                        && patchFile.write(patchBytes) == patchBytes.size()) {
                         patchSaved = patchFile.commit();
                     }
                     if (patchSaved) {
@@ -8604,13 +8607,19 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
                         appendSubagentSidechain(state->taskId, u"worktree/diff"_s,
                                                 QJsonObject{{u"path"_s, patchPath},
                                                             {u"files"_s, QJsonArray::fromStringList(record.filesChanged)}});
+                    } else {
+                        Q_EMIT noticeRaised(i18n("Could not save the patch. Isolated edits remain at %1: %2",
+                                                 record.worktreePath, patchFile.errorString()));
                     }
                 }
                 if (result.cancelled || record.status == u"budget"_s) {
                     QString cleanupError;
                     SubagentWorktree::remove(m_workspace, record.worktreePath, &cleanupError);
                     record.worktreePath.clear();
-                } else if (record.patch.trimmed().isEmpty() && diffError.isEmpty()) {
+                } else if (!diffError.isEmpty()) {
+                    Q_EMIT noticeRaised(i18n("Could not export isolated edits. Worktree retained at %1: %2",
+                                             record.worktreePath, diffError));
+                } else if (record.patch.trimmed().isEmpty() && filesError.isEmpty() && record.filesChanged.isEmpty()) {
                     // The child finished without changing a file. There is no
                     // patch to apply or discard, so clean up its worktree now;
                     // otherwise the card offers Apply for an empty patch and the
@@ -8636,7 +8645,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
                 if (state->includeTranscript) {
                     answer += subtaskLog(state->log, state->toolCount);
                 }
-                if (!record.filesChanged.isEmpty()) {
+                if (!record.filesChanged.isEmpty() && !record.patchPath.isEmpty()) {
                     answer += i18n("\n\n[isolated worktree: %1 file(s) changed: %2. Patch saved at %3. "
                                    "Nothing was merged into the parent tree; apply or discard it explicitly.]",
                                    record.filesChanged.size(),

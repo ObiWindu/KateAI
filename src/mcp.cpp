@@ -506,15 +506,17 @@ void McpClient::start()
 
     m_startupTimer = new QTimer(this);
     m_startupTimer->setSingleShot(true);
-    m_startupTimer->setInterval(30000);
+    m_startupTimer->setInterval(m_config.transport == McpTransport::Http ? 30000 : 10000);
     connect(m_startupTimer, &QTimer::timeout, this, [this] {
         if (m_state == McpServerState::Starting) {
-            failAll(u"Timed out waiting for the server handshake."_s);
-            setState(McpServerState::Failed, u"Handshake timed out"_s);
+            const bool launching = m_process && m_process->state() == QProcess::Starting;
+            const QString error = launching ? u"Server process startup timed out"_s : u"Handshake timed out"_s;
+            failAll(error);
             // The server process is still running. Leaving it behind would
             // orphan it, and a later start() would read its output from a
             // different process.
             stopProcess();
+            setState(McpServerState::Failed, error);
         }
     });
     m_startupTimer->start();
@@ -552,11 +554,10 @@ void McpClient::start()
         connect(m_process, &QProcess::errorOccurred, this, &McpClient::onStdioFailed);
         connect(m_process, &QProcess::finished, this, &McpClient::onStdioFinished);
 
-        m_process->start(m_config.command, m_config.args);
-        if (!m_process->waitForStarted(10000)) {
-            setState(McpServerState::Failed, u"Could not start '%1': %2"_s.arg(m_config.command, m_process->errorString()));
-            return;
-        }
+        connect(m_process, &QProcess::started, this, [this] {
+            m_startupTimer->start(30000);
+            initialize();
+        });
         // Drain stderr so a chatty server cannot fill its pipe and block.
         connect(m_process, &QProcess::readyReadStandardError, this, [this] {
             const QString noise = QString::fromUtf8(m_process->readAllStandardError()).trimmed();
@@ -564,8 +565,14 @@ void McpClient::start()
                 Q_EMIT logMessage(u"[%1] %2"_s.arg(m_config.name, noise));
             }
         });
+        m_process->start(m_config.command, m_config.args);
+        return;
     }
+    initialize();
+}
 
+void McpClient::initialize()
+{
     QJsonObject params;
     params.insert(u"protocolVersion"_s, McpProtocolVersion);
     QJsonObject capabilities;
@@ -911,7 +918,9 @@ void McpClient::onStdioFailed(QProcess::ProcessError error)
         return;
     }
     if (error == QProcess::FailedToStart) {
-        setState(McpServerState::Failed, u"Could not start '%1'."_s.arg(m_config.command));
+        if (m_startupTimer) m_startupTimer->stop();
+        setState(McpServerState::Failed,
+                 u"Could not start '%1': %2"_s.arg(m_config.command, m_process->errorString()));
     }
 }
 

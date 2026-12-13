@@ -473,6 +473,20 @@ void SubtaskWidget::appendActivity(const QString &line, bool isError)
     appendLogLine(line, isError, true);
 }
 
+void SubtaskWidget::restoreActivityLog(const QList<QPair<QString, bool>> &log)
+{
+    m_activityLog = log;
+    for (const auto &[line, error] : log) {
+        if (!line.startsWith(u"│ "_s)) ++m_stepCount;
+        if (line.startsWith(u"→ "_s)) ++m_toolCount;
+        if (error) ++m_errorCount;
+    }
+    rebuildActivityLog();
+    if (!log.isEmpty() && (m_running || m_resultOutput.trimmed().isEmpty())) setActivityVisible(true);
+    updateElapsed();
+    reflowNow();
+}
+
 void SubtaskWidget::appendLogLine(const QString &line, bool isError, bool countStep)
 {
     if (countStep) {
@@ -736,10 +750,9 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
     // same body table styling for any fenced code it contains.
     m_resultOutput = result.output.trimmed().isEmpty() ? stream : result.output;
     m_copyResult->setText(i18n("Copy result"));
-    // The run is over, so the card's subject is the answer: the step-by-step
-    // log folds away with it (unless the user opened it and wants it kept).
+    // Keep the activity visible when it is the only output from the run.
     if (!m_activityUserSet) {
-        setActivityVisible(false);
+        setActivityVisible(m_resultOutput.trimmed().isEmpty() && !m_activityLog.isEmpty());
     }
     m_currentLine.clear();
     m_streamedMessage.clear();

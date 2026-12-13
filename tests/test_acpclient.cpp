@@ -2260,6 +2260,52 @@ private Q_SLOTS:
         client.stop();
     }
 
+    void completedSubagentsDoNotExhaustSessionSlots()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        AcpClient client;
+        client.setSettings(mockSettings(u"subagent-many"_s));
+        client.setWorkspace(workspace.path());
+        QSignalSpy started(&client, &AcpClient::toolStarted);
+        QSignalSpy finished(&client, &AcpClient::toolFinished);
+        QSignalSpy promptFinished(&client, &AcpClient::promptFinished);
+        client.prompt(u"Run sequential tasks"_s);
+        QVERIFY(waitFor([&] { return !promptFinished.isEmpty(); }));
+        QCOMPARE(started.size(), 260);
+        QCOMPARE(finished.size(), 260);
+        client.stop();
+    }
+
+    void elicitationPreservesExactStringsAndOmitsUnsupportedOptionalField()
+    {
+        QTemporaryDir workspace;
+        QVERIFY(workspace.isValid());
+        AcpClient client;
+        client.setSettings(mockSettings(u"elicitation-exact-text"_s));
+        client.setWorkspace(workspace.path());
+        QList<PermissionRequest> questions;
+        connect(&client, &AcpClient::questionAsked, this, [&](const PermissionRequest &request) {
+            questions.append(request);
+        });
+        QSignalSpy finished(&client, &AcpClient::promptFinished);
+        client.prompt(u"Enter text"_s);
+        QVERIFY(waitFor([&] { return !questions.isEmpty(); }));
+        QVERIFY(questions.first().questionPreserveText);
+        client.answerQuestion(QString());
+        QCOMPARE(questions.size(), 2);
+        client.answerQuestion(u"  exact  "_s);
+        QVERIFY(waitFor([&] { return !finished.isEmpty(); }));
+        QCOMPARE(questions.size(), 2);
+        const auto response = QJsonDocument::fromJson(finished.first().at(1).toString().toUtf8()).object();
+        QCOMPARE(response.value(u"action"_s).toString(), u"accept"_s);
+        const auto content = response.value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"empty"_s), QJsonValue(u""_s));
+        QCOMPARE(content.value(u"exact"_s), QJsonValue(u"  exact  "_s));
+        QVERIFY(!content.contains(u"unsupported"_s));
+        client.stop();
+    }
+
     void elicitationCollectsEveryRequiredFieldAndValidatesTypes()
     {
         QTemporaryDir workspace;
@@ -2514,7 +2560,7 @@ private Q_SLOTS:
         QVERIFY(waitFor([&] { return !questions.isEmpty(); }));
         client.answerQuestion(u"Fast"_s);
         QCOMPARE(questions.size(), 2);
-        client.answerQuestion(QString());
+        client.cancelPendingQuestion();
         QVERIFY(waitFor([&] { return !output.isEmpty(); }));
         const QJsonObject response = QJsonDocument::fromJson(output.toUtf8()).object();
         QCOMPARE(response.value(u"action"_s).toString(), u"cancel"_s);

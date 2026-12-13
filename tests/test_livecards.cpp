@@ -804,11 +804,42 @@ private Q_SLOTS:
         agent->start(u"Delegate work."_s);
         QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Scout"_s), 10000);
         auto *card = findSubagent(u"Scout"_s);
+        auto *dock = m_widget->findChild<QWidget *>(u"subtaskDock"_s);
+        QVERIFY(dock && dock->isAncestorOf(card));
         QVERIFY(card->isRunning());
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(body->toPlainText(), u"Found the parser."_s, 3000);
+        QVERIFY(activity->toPlainText().contains(u"Read parser"_s));
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
         QVERIFY(!card->isRunning());
         QVERIFY(card->statusText().startsWith(u"Done"_s));
+        QVERIFY(dock->isAncestorOf(card));
+        QCOMPARE(body->toPlainText(), u"Final parser report."_s);
+        QVERIFY(activity->toPlainText().contains(u"Read parser"_s));
+        m_widget->rebuildTranscript();
+        card = findSubagent(u"Scout"_s);
+        QVERIFY(card && dock->isAncestorOf(card));
+        QVERIFY(card->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Read parser"_s));
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Final parser report."_s);
         QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        agent->start(u"Continue."_s);
+        QVERIFY(!dock->isAncestorOf(card));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 10000);
+    }
+
+    void nativeSubagentCanFinishInItsFirstUpdate()
+    {
+        startAcpSubagentScenario(u"subagent-terminal-only"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        auto *card = findSubagent(u"Fast scout"_s);
+        auto *dock = m_widget->findChild<QWidget *>(u"subtaskDock"_s);
+        QVERIFY(card && dock && dock->isAncestorOf(card));
+        QVERIFY(!card->isRunning());
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Finished in one update."_s);
     }
 
     void codexNativeAnnouncementAdoptsFallbackCard()

@@ -202,6 +202,21 @@ private Q_SLOTS:
         QVERIFY(sawChip);
     }
 
+    void testTypedTextIsSubmittedVerbatim()
+    {
+        QuestionWidget widget(u"typed"_s);
+        QSignalSpy answered(&widget, &QuestionWidget::answered);
+        for (const QString &value : {QString(), u"  exact  "_s}) {
+            widget.setQuestion(u"Enter text"_s, {}, true, true, false, false, false, true);
+            auto *editor = widget.findChild<QLineEdit *>();
+            QVERIFY(editor);
+            editor->setText(value);
+            Q_EMIT editor->returnPressed();
+            QCOMPARE(answered.size(), 1);
+            QCOMPARE(answered.takeFirst().at(1).toString(), value);
+        }
+    }
+
     void testAnsweredCardIsARecord()
     {
         QuestionWidget widget(u"q-5"_s);

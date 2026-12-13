@@ -293,6 +293,7 @@ struct PermissionRequest {
     bool questionAllowSkip = false;
     bool questionSecret = false;
     bool questionMultiSelect = false;
+    bool questionPreserveText = false;
 };
 
 struct ToolResult {

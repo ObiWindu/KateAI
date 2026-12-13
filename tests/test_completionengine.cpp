@@ -41,6 +41,8 @@ private Q_SLOTS:
     void completedFromPlainJson();
     void completedFromSseStream();
     void emptyCompletionFails();
+    void oversizedAndErrorResponsesAbortBeforeFinishing_data();
+    void oversizedAndErrorResponsesAbortBeforeFinishing();
     void budgetWindowEnforced();
     void cancelDropsTheResponse();
     void agentBusyIsAHardSwitch();
@@ -50,6 +52,7 @@ private:
 
     QTcpServer m_server;
     QByteArray m_responseBody;
+    QByteArray m_rawResponse;
     QByteArray m_requestBuffer;
     int m_delayMs = 0;
     int m_requestCount = 0;
@@ -59,6 +62,7 @@ private:
 void TestCompletionEngine::init()
 {
     m_responseBody = QByteArrayLiteral("{\"choices\":[{\"message\":{\"content\":\"world()\"}}]}");
+    m_rawResponse.clear();
     m_delayMs = 0;
     m_requestCount = 0;
     m_requestBuffer.clear();
@@ -84,7 +88,7 @@ void TestCompletionEngine::init()
                         return;
                     }
                     ++m_requestCount;
-                    const QByteArray response =
+                    const QByteArray response = !m_rawResponse.isEmpty() ? m_rawResponse :
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json"
                         "\r\nContent-Length: " + QByteArray::number(m_responseBody.size())
                         + "\r\nConnection: keep-alive\r\n\r\n" + m_responseBody;
@@ -271,6 +275,34 @@ void TestCompletionEngine::budgetWindowEnforced()
     engine.request(CompletionPromptContext{});
     QTest::qWait(100);
     QCOMPARE(completed.count(), before);
+}
+
+void TestCompletionEngine::oversizedAndErrorResponsesAbortBeforeFinishing_data()
+{
+    QTest::addColumn<QByteArray>("response");
+    QTest::addColumn<QString>("error");
+    QTest::newRow("chunked oversized body")
+        << (QByteArray("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n40001\r\n")
+            + QByteArray(256 * 1024 + 1, 'x') + "\r\n")
+        << u"256 KB"_s;
+    QTest::newRow("error headers only")
+        << QByteArray("HTTP/1.1 500 Error\r\nContent-Length: 1000000\r\n\r\n")
+        << u"HTTP 500"_s;
+}
+
+void TestCompletionEngine::oversizedAndErrorResponsesAbortBeforeFinishing()
+{
+    QFETCH(QByteArray, response);
+    QFETCH(QString, error);
+    m_rawResponse = response;
+    CompletionEngine engine;
+    engine.setSettings(engineSettings());
+    QSignalSpy completed(&engine, &CompletionEngine::completed);
+    QSignalSpy failed(&engine, &CompletionEngine::failed);
+    engine.request(CompletionPromptContext{});
+    QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 2000);
+    QVERIFY(failed.first().first().toString().contains(error));
+    QCOMPARE(completed.count(), 0);
 }
 
 void TestCompletionEngine::cancelDropsTheResponse()

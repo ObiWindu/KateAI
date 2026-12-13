@@ -270,10 +270,23 @@ def handle_prompt(request_id, params):
             session_update({"sessionUpdate": "subagent_update", "sessionId": "child-thread",
                             "state": {"state": "idle", "stopReason": "end_turn"}})
         else:
+            session_update({"sessionUpdate": "tool_call", "toolCallId": "child-read",
+                            "title": "Read parser", "status": "in_progress"}, "child-thread")
+            session_update({"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Found the parser."}}, "child-thread")
+            time.sleep(0.35)
             end = {"agentThreadId": "child-thread", "agentPath": "/root/Scout", "activityKind": "completed"}
             session_update({"sessionUpdate": "tool_call", "toolCallId": "activity-end", "title": "Complete subagent Scout",
                             "kind": "other", "status": "in_progress", "rawInput": end})
-            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "activity-end", "status": "completed"})
+            session_update({"sessionUpdate": "tool_call_update", "toolCallId": "activity-end", "status": "completed",
+                            "content": [{"type": "content", "content": {"type": "text", "text": "Final parser report."}}]})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "subagent-terminal-only":
+        session_update({"sessionUpdate": "subagent_update", "sessionId": "fast-child", "title": "Fast scout",
+                        "state": {"state": "idle", "stopReason": "end_turn",
+                                  "result": [{"type": "text", "text": "Finished in one update."}]}})
         result(request_id, {"stopReason": "end_turn"})
         return
 
@@ -303,7 +316,9 @@ def handle_prompt(request_id, params):
             "senderThreadId": SESSION_ID, "receiverThreadIds": ["worker-a"],
             "agentsStates": {"worker-a": {"status": "running"}}, "prompt": "Inspect parser"}})
         collab("spawn2", "spawnAgent", "in_progress", [], {}, "Inspect tests")
-        collab("spawn2", None, "completed", ["worker-b"], {"worker-b": {"status": "running"}}, "Inspect tests", True)
+        session_update({"sessionUpdate": "tool_call_update", "toolCallId": "spawn2", "status": "completed",
+                        "rawOutput": {"receiverThreadIds": ["worker-b"],
+                                      "agentsStates": {"worker-b": {"status": "running"}}}})
         time.sleep(0.8)
         collab("wait1", "wait", "completed", ["worker-a", "worker-b"],
                {"worker-a": {"status": "completed", "message": "Parser report"},
@@ -311,6 +326,16 @@ def handle_prompt(request_id, params):
         time.sleep(0.4)
         collab("wait2", "wait", "completed", ["worker-b"],
                {"worker-b": {"status": "errored", "message": "Tests unavailable"}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "subagent-many":
+        for index in range(260):
+            child = f"child-{index}"
+            session_update({"sessionUpdate": "subagent_update", "sessionId": child,
+                            "state": {"state": "running"}})
+            session_update({"sessionUpdate": "subagent_update", "sessionId": child,
+                            "state": {"state": "idle", "stopReason": "end_turn"}})
         result(request_id, {"stopReason": "end_turn"})
         return
 
@@ -1267,6 +1292,15 @@ def handle_prompt(request_id, params):
                     {"const": "text", "title": "Text"}, {"const": "json", "title": "JSON"}]}}}})
         response = ((reply or {}).get("result") or {})
         session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response, sort_keys=True)}})
+        result(request_id, {"stopReason": "end_turn"})
+        return
+
+    if SCENARIO == "elicitation-exact-text":
+        reply = call_client("elicitation/create", {"sessionId": SESSION_ID, "mode": "form", "message": "Enter text",
+            "requestedSchema": {"type": "object", "required": ["empty", "exact"], "properties": {
+                "empty": {"type": "string"}, "exact": {"type": "string"}, "unsupported": {"type": "object"}}}})
+        response = ((reply or {}).get("result") or {})
+        session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": json.dumps(response)}})
         result(request_id, {"stopReason": "end_turn"})
         return
 
