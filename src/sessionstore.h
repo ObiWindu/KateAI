@@ -36,6 +36,8 @@ public:
         QList<ChatMessage> transcript;
         QString currentThinking;
         QJsonArray currentPlan;
+        QJsonArray todos;
+        bool todosStored = false;
         bool planShown = false;
         QString currentAssistant;
         // Identifier of the last user turn. Persisted so a restored transcript

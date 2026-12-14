@@ -122,9 +122,12 @@ public:
     }
     // A session question can still be answered after the foreground turn ends.
     QString pendingBackgroundQuestionId() const;
-    // Answers the parked question with the user's text; an empty answer
-    // replies as cancelled. No-op when no question is pending.
+    // Answers the parked question. Typed forms validate even empty input;
+    // the legacy ask_user method treats blank input as cancellation.
     void answerQuestion(const QString &answer);
+    // Replies as cancelled and clears the parked question.
+    void cancelPendingQuestion(bool triggerParked = true);
+    void skipQuestion();
     // The structured todo list is shared with the native path: the loop hands
     // over a getter/setter pair so _kateai/todo_write and the native
     // todo_write tool update the same list the TodoWidget renders.
@@ -243,6 +246,7 @@ public:
     static PermissionRequest mergeToolCallDetails(const PermissionRequest &base, const PermissionRequest &other);
 
     bool hasRunningSubagent(const QString &taskId) const;
+    bool subagentActivityConfirmed(const QString &taskId) const;
     bool canCancelSubagent(const QString &taskId) const;
     QString pendingSubagentPermissionCallId() const;
     void cancelSubagent(const QString &taskId);
@@ -440,22 +444,38 @@ private:
     void handleAskUser(const QJsonValue &id, const QJsonObject &params);
     void handleElicitationCreate(const QJsonValue &id, const QJsonObject &params);
     void handleTodoWrite(const QJsonValue &id, const QJsonObject &params);
+    void ingestAgentTodo(const PermissionRequest &request, const ToolResult &result);
     void handleTodoRead(const QJsonValue &id, const QJsonObject &params);
     // Stores and announces a complete replacement command list, from a setup
     // response or an available_commands_update session notification.
     void setAvailableCommands(const QJsonArray &commands);
+    struct ElicitationField {
+        QString property;
+        QString question;
+        QString type;
+        QStringList options;
+        QHash<QString, QJsonValue> values;
+        QJsonObject schema;
+        QString noteProperty;
+        QString noteChoice;
+        bool required = true;
+        bool secret = false;
+    };
     struct ElicitationForm {
         QString property;
         QHash<QString, QString> values;
         QString noteProperty;
         QString noteChoice;
         bool background = false;
+        bool acknowledgement = false;
+        QList<ElicitationField> fields;
+        int fieldIndex = 0;
+        QJsonObject answers;
     };
+    void presentElicitationField(const QString &validationMessage = {});
     // Shared body of the ask-user paths (Kate extension + v2 elicitation).
     void askUser(const QJsonValue &id, const QString &question, const QStringList &options, bool allowFreeform,
                  std::optional<ElicitationForm> form, const QString &sessionId);
-    // Answers a parked ask-user RPC as cancelled and clears the state.
-    void cancelPendingQuestion(bool triggerParked = true);
     void handleRequestPermission(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalCreate(const QJsonValue &id, const QJsonObject &params);
     void handleTerminalOutput(const QJsonValue &id, const QJsonObject &params);
@@ -614,11 +634,21 @@ private:
         bool canCancel = false;
         bool hasOwnReport = false;
         bool thinking = false;
+        quint64 idleOrder = 0;
     };
+    bool makeSubagentSlot();
     void publishSubagent(const QString &sessionId, SubagentSession &child);
+    void ingestCodexCollaboration(const QJsonObject &update);
+    QHash<QString, QString> m_codexFallbackSessions;
     QHash<QString, SubagentSession> m_subagentSessions;
+    quint64 m_subagentIdleOrder = 0;
     SubagentMessageRoute m_rootSubagentMessage;
+    void routeFlatSubagentActivity(const QString &parent, const QString &line, bool error);
+    void flushFlatSubagent(const QString &parent);
     QHash<QString, QString> m_flatSubagentAnswers; // parent tool call id -> text
+    QHash<QString, qsizetype> m_flatAnswerDelivered;
+    QHash<QString, QList<QPair<QString, bool>>> m_pendingFlatActivity;
+    QHash<QString, QString> m_pendingFlatProgress;
     QString m_subagentPermissionSession;
     QString m_subagentQuestionSession;
     // Terminals the agent embedded in a tool call, in both directions.

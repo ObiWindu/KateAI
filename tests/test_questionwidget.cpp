@@ -77,6 +77,23 @@ private Q_SLOTS:
         QVERIFY(widget.findChild<QLineEdit *>()->isVisible());
     }
 
+    void testSecretAnswerIsMaskedAndNotEchoed()
+    {
+        QuestionWidget widget(u"secret"_s);
+        widget.setQuestion(u"Enter a secret"_s, {}, true, true, false, true);
+        widget.show();
+        auto *input = widget.findChild<QLineEdit *>();
+        QVERIFY(input);
+        QCOMPARE(input->echoMode(), QLineEdit::Password);
+        input->setText(u"private-value"_s);
+        QTest::keyClick(input, Qt::Key_Return);
+        QVERIFY(widget.isAnswered());
+        for (auto *label : widget.findChildren<QLabel *>()) {
+            QVERIFY(!label->text().contains(u"private-value"_s));
+        }
+        QVERIFY(input->text().isEmpty());
+    }
+
     void testQuestionBodyPaintsInBothThemes()
     {
         for (const QString &preset : {u"kateai-dark"_s, u"kateai-light"_s}) {
@@ -183,6 +200,21 @@ private Q_SLOTS:
             QVERIFY(button->text() == u"Only choice"_s || button->text() == u"Answer"_s);
         }
         QVERIFY(sawChip);
+    }
+
+    void testTypedTextIsSubmittedVerbatim()
+    {
+        QuestionWidget widget(u"typed"_s);
+        QSignalSpy answered(&widget, &QuestionWidget::answered);
+        for (const QString &value : {QString(), u"  exact  "_s}) {
+            widget.setQuestion(u"Enter text"_s, {}, true, true, false, false, false, true);
+            auto *editor = widget.findChild<QLineEdit *>();
+            QVERIFY(editor);
+            editor->setText(value);
+            Q_EMIT editor->returnPressed();
+            QCOMPARE(answered.size(), 1);
+            QCOMPARE(answered.takeFirst().at(1).toString(), value);
+        }
     }
 
     void testAnsweredCardIsARecord()

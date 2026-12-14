@@ -179,6 +179,7 @@ private:
     };
 
     void setState(McpServerState state, const QString &status);
+    void initialize();
     int sendRequest(const QString &method, const QJsonObject &params);
     void sendRequestForId(const QString &method, const QJsonObject &params, int id);
     void sendNotification(const QString &method, const QJsonObject &params);

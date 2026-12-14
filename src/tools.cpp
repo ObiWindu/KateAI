@@ -3883,6 +3883,8 @@ ToolResult ToolRunner::todoRead(const QJsonObject &args)
         for (const QJsonValue &value : m_todos) {
             const QJsonObject todo = value.toObject();
             const QString status = todo.value(u"completed"_s).toBool() ? u"completed"_s
+                                   : todo.value(u"cancelled"_s).toBool() ? u"cancelled"_s
+                                   : todo.value(u"blocked"_s).toBool() ? u"blocked"_s
                                    : (todo.value(u"inProgress"_s).toBool() ? u"in_progress"_s : u"pending"_s);
             lines.append(u"- [%1] %2"_s.arg(status, todo.value(u"description"_s).toString()));
         }

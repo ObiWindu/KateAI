@@ -46,8 +46,11 @@ public:
     // Begins the run. agentName/modeId describe who is being started.
     void startAgent(const QString &agentName, const QString &modeId, const QString &description);
     void setCanCancel(bool canCancel);
+    void setActivityUnconfirmed(bool unconfirmed);
     // One line of progress from the sub-agent's own tool activity.
     void appendActivity(const QString &line, bool isError);
+    QList<QPair<QString, bool>> activityLog() const { return m_activityLog; }
+    void restoreActivityLog(const QList<QPair<QString, bool>> &log);
     // Live partial output from a running child tool (bash stream, fetch
     // progress). Shown immediately so the card reads as live.
     void setPartialOutput(const QString &partial);
@@ -158,6 +161,7 @@ protected:
     QString m_pendingStreamDelta;
     bool m_currentIsError = false;
     bool m_running = false;
+    bool m_activityUnconfirmed = false;
     bool m_failed = false;
     bool m_cancelled = false;
     bool m_interrupted = false;

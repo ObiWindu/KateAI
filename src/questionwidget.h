@@ -49,7 +49,8 @@ public:
     // Fills the card. An empty option list, or allowFreeform == false, decides
     // whether the user must pick a chip or may type instead.
     void setQuestion(const QString &questionText, const QStringList &options, bool allowFreeform,
-                     bool answerable = true);
+                     bool answerable = true, bool allowSkip = false, bool secret = false, bool multiSelect = false,
+                     bool preserveText = false);
     // Turns the card into a record of the answer, with nothing left to press.
     void markAnswered(const QString &answer);
 
@@ -60,6 +61,7 @@ public:
 
 Q_SIGNALS:
     void answered(const QString &questionCallId, const QString &answer);
+    void skipped(const QString &questionCallId);
 
 protected:
     void resizeEvent(QResizeEvent *event) override;
@@ -72,6 +74,10 @@ private:
     QString m_text;
     bool m_answered = false;
     bool m_answerable = false;
+    bool m_secret = false;
+    bool m_multiSelect = false;
+    bool m_preserveText = false;
+    QStringList m_selected;
     bool m_reflowScheduled = false;
 
     QLabel *m_badge = nullptr;
@@ -82,6 +88,7 @@ private:
     QWidget *m_optionsRow = nullptr;
     QLineEdit *m_freeform = nullptr;
     QPushButton *m_submit = nullptr;
+    QPushButton *m_skip = nullptr;
 };
 
 } // namespace KateAi

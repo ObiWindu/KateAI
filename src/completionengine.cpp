@@ -30,6 +30,7 @@ namespace
 // hundreds of lines is unreadable and slow. Providers that honour max_tokens
 // stop there; the rest is dropped by the caller's line display anyway.
 constexpr int kDefaultCompletionMaxTokens = 256;
+constexpr qint64 kMaxCompletionBodyBytes = 256 * 1024;
 
 QString completionModelFor(const Settings &settings)
 {
@@ -319,6 +320,20 @@ void CompletionEngine::request(const CompletionPromptContext &context)
     m_activeContext = context;
     recordRequestTime();
     m_reply = ensureNam()->post(networkRequest, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    m_reply->setReadBufferSize(kMaxCompletionBodyBytes + 1);
+    const auto checkBody = [this, reply = m_reply] {
+        if (m_reply != reply) return;
+        const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (status >= 400) {
+            cancel();
+            Q_EMIT failed(u"Completion request failed (HTTP %1)."_s.arg(status));
+        } else if (!replyBodyWithinLimit(reply, kMaxCompletionBodyBytes)) {
+            cancel();
+            Q_EMIT failed(u"The completion response was larger than 256 KB and was ignored."_s);
+        }
+    };
+    connect(m_reply, &QNetworkReply::metaDataChanged, this, checkBody);
+    connect(m_reply, &QNetworkReply::readyRead, this, checkBody);
     connect(m_reply, &QNetworkReply::finished, this, &CompletionEngine::handleReplyFinished);
 }
 
@@ -333,22 +348,18 @@ void CompletionEngine::handleReplyFinished()
 
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const bool transportOk = reply->error() == QNetworkReply::NoError;
-    // A sane completion response is a few KB. Anything above this is a
-    // misconfigured endpoint or a hostile one, so it is rejected before the
-    // body is copied and parsed into a JSON tree.
-    constexpr qint64 kMaxCompletionBodyBytes = 256 * 1024;
-    if (transportOk && status < 400 && !replyBodyWithinLimit(reply, kMaxCompletionBodyBytes)) {
+    if (!transportOk || status >= 400) {
+        reply->deleteLater();
+        Q_EMIT failed(u"Completion request failed (HTTP %1)."_s.arg(status));
+        return;
+    }
+    if (!replyBodyWithinLimit(reply, kMaxCompletionBodyBytes)) {
         reply->deleteLater();
         Q_EMIT failed(u"The completion response was larger than 256 KB and was ignored."_s);
         return;
     }
     const QByteArray body = reply->readAll();
     reply->deleteLater();
-
-    if (!transportOk || status >= 400) {
-        Q_EMIT failed(u"Completion request failed (HTTP %1)."_s.arg(status));
-        return;
-    }
 
     // Extract the completion text from every response shape the chat
     // transport can produce: plain JSON (stream:false), the OpenAI

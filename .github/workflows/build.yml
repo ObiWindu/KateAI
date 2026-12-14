@@ -7,7 +7,7 @@
 #             .deb Debian/Ubuntu 25.04+) and a Linux bundle from the
 #            latest Kate master + plugin.
 #   macOS:   Homebrew build + tests (macos-15), plugin zip, Kate.app bundle.
-#   Windows: KDE Craft MSVC plugin build (windows-2022), plugin zip,
+#   Windows: KDE Craft MSVC plugin build (windows-2025), plugin zip,
 #            Kate + plugin bundle.
 #
 # Release flow (tag main — tags on side branches are ignored):
@@ -53,13 +53,14 @@ jobs:
     container:
       image: fedora:latest
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           dnf install -y kate cmake extra-cmake-modules gcc-c++ ninja-build \
             qt6-qtbase-devel kf6-ktexteditor-devel kf6-kcoreaddons-devel \
             kf6-ki18n-devel kf6-kxmlgui-devel kf6-kconfigwidgets-devel \
             kf6-kconfig-devel kf6-kwidgetsaddons-devel bubblewrap git
+      # Install Git before checkout so git ls-files can stage the source tarball.
+      - uses: actions/checkout@v4
       - name: Configure
         run: cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo -G Ninja
       - name: Build
@@ -95,13 +96,13 @@ jobs:
     container:
       image: fedora:latest
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           dnf install -y rpm-build kate cmake extra-cmake-modules gcc-c++ \
             ninja-build qt6-qtbase-devel kf6-ktexteditor-devel kf6-kcoreaddons-devel \
             kf6-ki18n-devel kf6-kxmlgui-devel kf6-kconfigwidgets-devel \
             kf6-kconfig-devel kf6-kwidgetsaddons-devel git tar gzip
+      - uses: actions/checkout@v4
       - name: Build RPM
         run: ./packaging/build-package.sh fedora
       - name: Stage artifacts
@@ -139,7 +140,6 @@ jobs:
     container:
       image: ${{ matrix.image }}
     steps:
-      - uses: actions/checkout@v4
       - name: Disable pacman sandbox (Landlock/alpm not available in containers)
         run: |
           # pacman 7+ uses Landlock + the alpm sandbox user, neither of
@@ -197,6 +197,7 @@ jobs:
             sleep $((attempt * 5))
             pacman -Syy --noconfirm || true
           done
+      - uses: actions/checkout@v4
       - name: Build package
         env:
           # The plugin only needs build-time deps to compile. Runtime deps
@@ -238,7 +239,6 @@ jobs:
     container:
       image: debian:trixie
     steps:
-      - uses: actions/checkout@v4
       - name: Install dependencies
         run: |
           apt-get update
@@ -248,6 +248,7 @@ jobs:
             libkf6coreaddons-dev libkf6i18n-dev libkf6xmlgui-dev \
             libkf6configwidgets-dev libkf6config-dev libkf6widgetsaddons-dev \
             bubblewrap git tar gzip dpkg-dev debhelper
+      - uses: actions/checkout@v4
       - name: Build DEB
         run: ./packaging/build-package.sh debian
       - name: Stage artifacts
@@ -331,10 +332,12 @@ jobs:
   # hours there. The bundle job (main/tags only) passes -WithKate instead.
   build-windows:
     name: Plugin build (Windows)
-    # windows-latest now ships VS 2026 (v18); Craft's bootstrap only
-    # detects VS 2022 ([17,18)). Pin to windows-2022 until Craft adds
-    # VS 2026 support.
-    runs-on: windows-2022
+    # windows-2025 ships VS 2026 (v18). KDE's Craft 26.12+ binary cache is
+    # published for the msvc2026 ABI only (26.10 was the last msvc2022
+    # cache), and windows-build.ps1 selects the ABI from the installed VS,
+    # so the VS2022 runner would cache-miss every package and fall back to
+    # building Qt/KF from source.
+    runs-on: windows-2025
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -449,8 +452,8 @@ jobs:
 
   bundle-windows:
     name: Kate + plugin bundle (Windows)
-    # Same as build-windows: pin to windows-2022 for VS 2022 / Craft.
-    runs-on: windows-2022
+    # Same as build-windows: windows-2025 (VS 2026) for the msvc2026 Craft cache.
+    runs-on: windows-2025
     timeout-minutes: 300
     if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     steps:

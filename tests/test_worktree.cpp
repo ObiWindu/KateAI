@@ -115,6 +115,17 @@ private Q_SLOTS:
         QVERIFY(!QFileInfo::exists(worktree.path));
     }
 
+    void changedFilesReportsIndexFailure()
+    {
+        writeFile(m_repo->filePath(u"README.md"_s), u"pending edit\n"_s);
+        writeFile(m_repo->filePath(u".git/index.lock"_s), u"held"_s);
+        QString error;
+        const auto files = SubagentWorktree::changedFiles(m_repo->path(), u"HEAD"_s, &error);
+        QVERIFY(files.isEmpty());
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(readFile(m_repo->filePath(u"README.md"_s)), u"pending edit\n"_s);
+    }
+
     void theSameTaskIdInDifferentScopesDoesNotShareAWorktree()
     {
         const WorktreeResult first =

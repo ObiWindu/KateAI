@@ -10,17 +10,22 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "${STAGE}"' EXIT
 
 mkdir -p "${STAGE}/${NAME}" "${DIST}"
-# Copy the sources packagers need; skip build trees and local caches.
-tar -C "${ROOT}" \
-    --exclude='./build' --exclude='./build-*' --exclude='./packaging/dist' \
-    --exclude='./.git' --exclude='./lib' \
-    --exclude='./build.log' --exclude='./*.o' --exclude='./src/*.o' \
-    --exclude='./src/_probe.txt' \
-    -cf - . | tar -C "${STAGE}/${NAME}" -xf -
+# Use tracked paths and current working-tree contents, including local source edits.
+# -c safe.directory: CI container jobs run as root over a runner-owned
+# checkout, which git otherwise rejects as "dubious ownership". Scoped to
+# this read-only invocation and this tree; no global config is mutated.
+git -c "safe.directory=${ROOT}" -C "${ROOT}" ls-files --cached -z > "${STAGE}/tracked"
+while IFS= read -r -d '' path; do
+    if [[ -f "${ROOT}/${path}" || -L "${ROOT}/${path}" ]]; then
+        printf '%s\0' "${path}"
+    fi
+done < "${STAGE}/tracked" > "${STAGE}/manifest"
+tar -C "${ROOT}" --null --no-recursion -T "${STAGE}/manifest" -cf - \
+    | tar -C "${STAGE}/${NAME}" -xf -
 
 # Debian helpers live under packaging/debian; native packages expect debian/.
 rm -rf "${STAGE}/${NAME}/debian"
-cp -a "${ROOT}/packaging/debian" "${STAGE}/${NAME}/debian"
+cp -a "${STAGE}/${NAME}/packaging/debian" "${STAGE}/${NAME}/debian"
 chmod +x "${STAGE}/${NAME}/debian/rules"
 
 OUT="${DIST}/${NAME}.tar.gz"

@@ -73,28 +73,41 @@ QByteArray readProcessCapped(QProcess &process, qsizetype cap, bool *capped)
     QByteArray out;
     QElapsedTimer timer;
     timer.start();
+    const auto drain = [&] {
+        out += process.read(qMax<qsizetype>(0, cap + 1 - out.size()));
+        *capped = out.size() > cap;
+    };
     while (process.state() != QProcess::NotRunning) {
-        out += process.readAllStandardOutput();
-        if (out.size() > cap) {
-            *capped = true;
+        drain();
+        if (*capped || timer.elapsed() > 30000) {
             process.kill();
-            break;
-        }
-        if (timer.elapsed() > 30000) {
-            process.kill();
+            process.waitForFinished(1000);
             break;
         }
         process.waitForFinished(50);
     }
-    out += process.readAllStandardOutput();
+    drain();
     return out;
 }
 
 QString gitDiff(const QString &workspace)
 {
+    if (workspace.isEmpty()) return {};
     QProcess git;
     git.setWorkingDirectory(workspace);
-    git.start(u"git"_s, {u"-C"_s, workspace, u"diff"_s, u"--no-ext-diff"_s, u"--binary"_s});
+    git.start(u"git"_s, {u"rev-parse"_s, u"--verify"_s, u"--quiet"_s, u"HEAD"_s});
+    if (!git.waitForFinished(5000)) return {};
+    QString base = QString::fromLatin1(git.readAllStandardOutput().trimmed());
+    if (git.exitCode() != 0 || base.isEmpty()) {
+        // An unborn branch has no HEAD. Compare its staged and unstaged files
+        // against the empty tree using this repository's object format.
+        git.start(u"git"_s, {u"hash-object"_s, u"-t"_s, u"tree"_s, u"--stdin"_s});
+        git.closeWriteChannel();
+        if (!git.waitForFinished(5000) || git.exitCode() != 0) return {};
+        base = QString::fromLatin1(git.readAllStandardOutput().trimmed());
+        if (base.isEmpty()) return {};
+    }
+    git.start(u"git"_s, {u"diff"_s, u"--no-ext-diff"_s, u"--binary"_s, u"--relative"_s, base, u"--"_s, u"."_s});
     if (!git.waitForStarted(5000)) {
         return QString();
     }
@@ -109,14 +122,16 @@ QString gitDiff(const QString &workspace)
         return patch;
     }
 
-    git.start(u"git"_s, {u"-C"_s, workspace, u"ls-files"_s, u"--others"_s,
+    git.start(u"git"_s, {u"ls-files"_s, u"-z"_s, u"--others"_s,
                          u"--exclude-standard"_s});
-    if (!git.waitForFinished(30000) || git.exitCode() != 0) {
+    if (!git.waitForStarted(5000)) return patch;
+    const QByteArray untracked = readProcessCapped(git, kMaxDiffChars, &capped);
+    if (capped || git.exitStatus() != QProcess::NormalExit || git.exitCode() != 0) {
         return patch;
     }
-    const QStringList untracked =
-        QString::fromUtf8(git.readAllStandardOutput()).split(u'\n', Qt::SkipEmptyParts);
-    for (const QString &relative : untracked) {
+    for (const QByteArray &name : untracked.split('\0')) {
+        if (name.isEmpty()) continue;
+        const QString relative = QFile::decodeName(name);
         const QString absolute = QDir(workspace).filePath(relative);
         // A single huge untracked file (a disk image, a build artifact) would
         // otherwise be materialised twice: by git and by the patch string.
@@ -128,9 +143,10 @@ QString gitDiff(const QString &workspace)
             continue;
         }
         QProcess diff;
+        diff.setWorkingDirectory(workspace);
         diff.start(u"git"_s, {u"diff"_s, u"--no-index"_s, u"--binary"_s, u"--"_s,
-                              QStringLiteral("/dev/null"), absolute});
-        if (!diff.waitForFinished(30000)) {
+                              QStringLiteral("/dev/null"), relative});
+        if (!diff.waitForFinished(30000) || diff.exitStatus() != QProcess::NormalExit || diff.exitCode() != 1) {
             continue;
         }
         patch += QString::fromUtf8(diff.readAllStandardOutput());

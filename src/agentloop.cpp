@@ -937,6 +937,7 @@ void AgentLoop::setSettings(const Settings &settings)
 
 void AgentLoop::rebuildTools()
 {
+    if (m_tools) m_preservedTodos = m_tools->todos();
     if (m_workspace.isEmpty()) {
         // No workspace means there is nothing to sandbox. Drop the tools too:
         // they hold a raw pointer to the graph, and the next workspace change
@@ -955,6 +956,7 @@ void AgentLoop::rebuildTools()
     m_sandbox = std::make_unique<Sandbox>(m_workspace, m_settings.sandbox, m_settings.extraDenyGlobs,
                                           m_settings.allowReadsOutsideWorkspace);
     m_tools = std::make_unique<ToolRunner>(*m_sandbox, m_bridge, this);
+    m_tools->setTodos(m_preservedTodos);
     m_tools->setTimeoutMs(m_settings.bashTimeoutMs);
     m_tools->setProjectGraph(m_projectGraph);
     m_tools->setLspProvider(m_lsp);
@@ -1235,12 +1237,7 @@ void AgentLoop::setDocumentBridge(DocumentBridge *bridge)
             m_sandboxDirty = true;
             return;
         }
-        m_tools = std::make_unique<ToolRunner>(*m_sandbox, m_bridge, this);
-        m_tools->setTimeoutMs(m_settings.bashTimeoutMs);
-        m_tools->setProjectGraph(m_projectGraph);
-        m_tools->setLspProvider(m_lsp);
-    m_tools->setDebugProvider(m_debug);
-    m_tools->setEcosystemProvider(m_ecosystem);
+        rebuildTools();
     }
 }
 
@@ -1936,6 +1933,14 @@ void AgentLoop::answerSubtaskQuestion(const QString &taskId, const QString &answ
     }
     Q_EMIT subtaskQuestionCancelled(taskId, QString());
     child->answerQuestion(answer);
+}
+
+void AgentLoop::skipSubtaskQuestion(const QString &taskId)
+{
+    AgentLoop *child = m_activeSubtasks.value(taskId);
+    if (!child) return;
+    Q_EMIT subtaskQuestionCancelled(taskId, QString());
+    child->skipQuestion();
 }
 
 void AgentLoop::resolveSubtaskPermission(const QString &taskId, PermissionDecision decision,
@@ -3262,6 +3267,8 @@ void AgentLoop::resetConversation()
     clearCheckpointWait();
     cancelSubtask();
     m_acp.resetSession();
+    m_preservedTodos = QJsonArray();
+    if (m_tools) m_tools->setTodos(QJsonArray());
     m_messages.clear();
     m_messagesChars = 0;
     m_transcriptMessages.clear();
@@ -3331,7 +3338,10 @@ QString AgentLoop::currentPlanText() const
             || step.value(u"status"_s).toString() == u"completed"_s;
         const bool active = step.value(u"inProgress"_s).toBool()
             || step.value(u"status"_s).toString() == u"in_progress"_s;
-        lines.append((done ? u"- [x] "_s : active ? u"- [~] "_s : u"- [ ] "_s) + text.trimmed());
+        const bool cancelled = step.value(u"cancelled"_s).toBool();
+        const bool blocked = step.value(u"blocked"_s).toBool();
+        lines.append((done ? u"- [x] "_s : cancelled ? u"- [cancelled] "_s
+                      : blocked ? u"- [blocked] "_s : active ? u"- [~] "_s : u"- [ ] "_s) + text.trimmed());
     }
     return lines.join(u'\n');
 }
@@ -4890,8 +4900,9 @@ void AgentLoop::syncAcpClient()
     // The ACP client methods todo_write/todo_read share the native todo store,
     // so both paths update the one checklist the UI renders.
     m_acp.setTodoStore([this]() {
-        return m_tools ? m_tools->todos() : QJsonArray();
+        return m_tools ? m_tools->todos() : m_preservedTodos;
     }, [this](const QJsonArray &todos) {
+        m_preservedTodos = todos;
         if (m_tools) {
             m_tools->setTodos(todos);
         }
@@ -5476,10 +5487,11 @@ bool AgentLoop::hasIncompleteTodos(QStringList *pendingSummaries) const
     for (const QJsonValue &value : todos) {
         const QJsonObject item = value.toObject();
         const QString status = item.value(u"status"_s).toString().trimmed().toLower();
-        if (status == u"completed"_s || status == u"done"_s || status == u"cancelled"_s) {
+        if (item.value(u"completed"_s).toBool() || item.value(u"cancelled"_s).toBool()
+            || status == u"completed"_s || status == u"done"_s || status == u"cancelled"_s || status == u"canceled"_s) {
             continue;
         }
-        const QString content = item.value(u"content"_s).toString().simplified();
+        const QString content = item.value(u"description"_s).toString(item.value(u"content"_s).toString()).simplified();
         if (!content.isEmpty()) {
             remaining.append(content.left(80));
         } else {
@@ -8575,16 +8587,19 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
             if (!record.worktreePath.isEmpty()) {
                 QString diffError;
                 record.patch = SubagentWorktree::diff(record.worktreePath, record.baseCommit, &diffError);
-                record.filesChanged = SubagentWorktree::changedFiles(record.worktreePath,
-                                                                     record.baseCommit, &diffError);
+                QString filesError;
+                const QStringList files = SubagentWorktree::changedFiles(record.worktreePath,
+                                                                         record.baseCommit, &filesError);
+                if (filesError.isEmpty()) record.filesChanged = files;
                 if (!record.patch.trimmed().isEmpty()) {
                     const QString patchPath = subagentSidechainPath(state->taskId + u"-patch"_s)
                         .replace(u".jsonl"_s, u".patch"_s);
                     QDir().mkpath(QFileInfo(patchPath).absolutePath());
                     QSaveFile patchFile(patchPath);
                     bool patchSaved = false;
+                    const QByteArray patchBytes = record.patch.toUtf8();
                     if (patchFile.open(QIODevice::WriteOnly)
-                        && patchFile.write(record.patch.toUtf8()) >= 0) {
+                        && patchFile.write(patchBytes) == patchBytes.size()) {
                         patchSaved = patchFile.commit();
                     }
                     if (patchSaved) {
@@ -8592,13 +8607,19 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
                         appendSubagentSidechain(state->taskId, u"worktree/diff"_s,
                                                 QJsonObject{{u"path"_s, patchPath},
                                                             {u"files"_s, QJsonArray::fromStringList(record.filesChanged)}});
+                    } else {
+                        Q_EMIT noticeRaised(i18n("Could not save the patch. Isolated edits remain at %1: %2",
+                                                 record.worktreePath, patchFile.errorString()));
                     }
                 }
                 if (result.cancelled || record.status == u"budget"_s) {
                     QString cleanupError;
                     SubagentWorktree::remove(m_workspace, record.worktreePath, &cleanupError);
                     record.worktreePath.clear();
-                } else if (record.patch.trimmed().isEmpty() && diffError.isEmpty()) {
+                } else if (!diffError.isEmpty()) {
+                    Q_EMIT noticeRaised(i18n("Could not export isolated edits. Worktree retained at %1: %2",
+                                             record.worktreePath, diffError));
+                } else if (record.patch.trimmed().isEmpty() && filesError.isEmpty() && record.filesChanged.isEmpty()) {
                     // The child finished without changing a file. There is no
                     // patch to apply or discard, so clean up its worktree now;
                     // otherwise the card offers Apply for an empty patch and the
@@ -8624,7 +8645,7 @@ void AgentLoop::dispatchSubtask(const ToolCall &call, AsyncToolCompletion onFini
                 if (state->includeTranscript) {
                     answer += subtaskLog(state->log, state->toolCount);
                 }
-                if (!record.filesChanged.isEmpty()) {
+                if (!record.filesChanged.isEmpty() && !record.patchPath.isEmpty()) {
                     answer += i18n("\n\n[isolated worktree: %1 file(s) changed: %2. Patch saved at %3. "
                                    "Nothing was merged into the parent tree; apply or discard it explicitly.]",
                                    record.filesChanged.size(),
@@ -8737,6 +8758,7 @@ void AgentLoop::recordAcpSubtaskRequest(const PermissionRequest &request)
             appendAcpSubtaskCall(request.toolCallId, request.details);
         }
     }
+    if (!request.acpSubagentSessionId.isEmpty()) record.agentId = request.acpSubagentSessionId;
     const QJsonObject args = QJsonDocument::fromJson(request.details.toUtf8()).object();
     record.agentName = firstStringToolArgument(args, {u"agent"_s, u"subagent_type"_s, u"agent_type"_s, u"subagent"_s, u"name"_s});
     record.modeId = firstStringToolArgument(args, {u"mode"_s});
@@ -8984,6 +9006,11 @@ bool AgentLoop::compactContext()
     return true;
 }
 
+void AgentLoop::skipQuestion()
+{
+    m_acp.skipQuestion();
+}
+
 void AgentLoop::answerQuestion(const QString &answer)
 {
     // An ACP ask_user/elicitation RPC parked in the client takes priority: the
@@ -9219,6 +9246,8 @@ SessionStore::SessionData AgentLoop::sessionData() const
     }
     data.currentThinking = m_currentThinking;
     data.currentPlan = m_currentPlan;
+    data.todos = m_tools ? m_tools->todos() : m_preservedTodos;
+    data.todosStored = true;
     data.planShown = m_planShown;
     data.currentAssistant = m_currentAssistant;
     data.lastTurnId = m_turnId;
@@ -9346,6 +9375,8 @@ void AgentLoop::restoreSession(const SessionStore::SessionData &data)
     // Restore turn state
     m_currentThinking = data.currentThinking;
     m_currentPlan = data.currentPlan;
+    m_preservedTodos = data.todosStored ? data.todos : data.currentPlan;
+    if (m_tools) m_tools->setTodos(m_preservedTodos);
     m_planShown = data.planShown;
     m_currentAssistant = data.currentAssistant;
     m_turnId = data.lastTurnId;

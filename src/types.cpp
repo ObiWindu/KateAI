@@ -138,6 +138,7 @@ static QHash<QString, QString> buildToolAliasMap()
     // Structured todos (Claude Code-style) and plan-mode exit.
     map[u"todo_write"_s] = u"todo_write"_s;
     map[u"TodoWrite"_s] = u"todo_write"_s;
+    map[u"write_todos"_s] = u"todo_write"_s;
     map[u"todo_read"_s] = u"todo_read"_s;
     map[u"TodoRead"_s] = u"todo_read"_s;
     map[u"exit_plan_mode"_s] = u"exit_plan_mode"_s;
@@ -171,6 +172,9 @@ static QHash<QString, QString> buildToolAliasMap()
     map[u"invoke_subagent"_s] = subtaskToolName();
     map[u"dispatch_agent"_s] = subtaskToolName();
     map[u"spawn_agent"_s] = subtaskToolName();
+    map[u"spawnagent"_s] = subtaskToolName();
+    map[u"sub_agent"_s] = subtaskToolName();
+    map[u"delegate_task"_s] = subtaskToolName();
     return map;
 }
 

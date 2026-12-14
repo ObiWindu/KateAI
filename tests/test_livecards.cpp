@@ -638,6 +638,336 @@ private Q_SLOTS:
         QVERIFY(reviewer->statusText().startsWith(u"Cancelled"_s));
     }
 
+    void geminiTodoToolRendersBlockedTasks()
+    {
+        startAcpSubagentScenario(u"gemini-todos"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Track the work."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        auto *todo = m_widget->findChild<TodoWidget *>();
+        QVERIFY(todo);
+        QCOMPARE(todo->totalCount(), 2);
+        const auto rows = todo->findChildren<QWidget *>(u"todoRow"_s);
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows.at(0)->property("state").toString(), u"active"_s);
+        QCOMPARE(rows.at(1)->property("state").toString(), u"blocked"_s);
+        QCOMPARE(rows.at(1)->findChild<QLabel *>(u"todoText"_s)->text(), u"Waiting for input"_s);
+        QCOMPARE(rows.at(1)->findChild<QLabel *>(u"todoGlyph"_s)->text(), u"!"_s);
+        todo->setExpanded(true);
+        QCOMPARE(todo->findChildren<QWidget *>(u"todoRow"_s).at(1)->property("state").toString(), u"blocked"_s);
+    }
+
+    void acpAgentTodoWritesReachTheChecklist()
+    {
+        startAcpSubagentScenario(u"agent-todos"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Update tasks."_s);
+        auto *todo = m_widget->findChild<TodoWidget *>();
+        QVERIFY(todo);
+        QTRY_COMPARE_WITH_TIMEOUT(todo->totalCount(), 3, 10000);
+        QCOMPARE(todo->completedCount(), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(todo->totalCount(), 1);
+        const auto labels = todo->findChildren<QLabel *>(u"todoText"_s);
+        QCOMPARE(labels.size(), 1);
+        QCOMPARE(labels.first()->text(), u"Protocol plan"_s);
+    }
+
+    void acpMultiSelectQuestionCollectsSelectionsBeforeSubmitting()
+    {
+        startAcpSubagentScenario(u"elicitation-multiselect"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy answer(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Select features."_s);
+        QuestionWidget *card = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            for (auto *candidate : m_widget->findChildren<QuestionWidget *>()) {
+                if (!candidate->isAnswered() && candidate->isVisible()) { card = candidate; return true; }
+            }
+            return false;
+        })(), 10000);
+        QPushButton *alpha = nullptr, *gamma = nullptr, *submit = nullptr;
+        for (auto *button : card->findChildren<QPushButton *>()) {
+            if (button->text() == u"Alpha"_s) alpha = button;
+            else if (button->text() == u"Gamma"_s) gamma = button;
+            else if (button->text() == u"Answer"_s) submit = button;
+        }
+        QVERIFY(alpha && gamma && submit);
+        QVERIFY(alpha->isCheckable());
+        alpha->click();
+        gamma->click();
+        QVERIFY(alpha->isChecked() && gamma->isChecked());
+        QVERIFY(!card->isAnswered());
+        submit->click();
+        QPushButton *skip = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            for (auto *candidate : m_widget->findChildren<QuestionWidget *>()) {
+                auto *button = candidate->findChild<QPushButton *>(u"questionSkip"_s);
+                if (!candidate->isAnswered() && button && button->isVisible()) { skip = button; return true; }
+            }
+            return false;
+        })(), 3000);
+        skip->click();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!answer.isEmpty());
+        const QJsonObject content = QJsonDocument::fromJson(answer.first().first().toString().toUtf8()).object().value(u"content"_s).toObject();
+        QCOMPARE(content.value(u"features"_s).toArray(), QJsonArray({u"alpha"_s, u"gamma"_s}));
+        QVERIFY(!content.contains(u"extras"_s));
+    }
+
+    void acpMultiFieldFormUsesSuccessiveQuestionCards()
+    {
+        startAcpSubagentScenario(u"elicitation-multiple"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy answer(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Configure the run."_s);
+        auto option = [this](const QString &text) -> QPushButton * {
+            for (auto *card : m_widget->findChildren<QuestionWidget *>()) {
+                if (card->isAnswered()) continue;
+                for (auto *button : card->findChildren<QPushButton *>()) {
+                    if (button->text() == text && button->isVisible()) return button;
+                }
+            }
+            return nullptr;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(option(u"Conservative"_s), 10000);
+        option(u"Conservative"_s)->click();
+        QTRY_VERIFY_WITH_TIMEOUT(option(u"No"_s), 3000);
+        option(u"No"_s)->click();
+        QLineEdit *input = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            for (auto *card : m_widget->findChildren<QuestionWidget *>()) {
+                if (!card->isAnswered()) {
+                    auto *candidate = card->findChild<QLineEdit *>();
+                    if (candidate && candidate->isVisible()) { input = candidate; return true; }
+                }
+            }
+            return false;
+        })(), 3000);
+        input->setText(u"2"_s);
+        QTest::keyClick(input, Qt::Key_Return);
+        QPushButton *skip = nullptr;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            for (auto *card : m_widget->findChildren<QuestionWidget *>()) {
+                auto *candidate = card->findChild<QPushButton *>(u"questionSkip"_s);
+                if (!card->isAnswered() && candidate && candidate->isVisible()) { skip = candidate; return true; }
+            }
+            return false;
+        })(), 3000);
+        skip->click();
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!answer.isEmpty());
+        const QJsonObject result = QJsonDocument::fromJson(answer.first().first().toString().toUtf8()).object();
+        QCOMPARE(result.value(u"content"_s).toObject().value(u"retries"_s).toInt(), 2);
+    }
+
+    void acpComposerShowsStopUntilTheTurnFinishes()
+    {
+        startAcpSubagentScenario(u"codex-collab"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate both investigations."_s);
+        QPushButton *button = nullptr;
+        for (auto *candidate : m_widget->findChildren<QPushButton *>()) {
+            if (candidate->toolTip() == u"Stop response"_s) { button = candidate; break; }
+        }
+        QVERIFY(button);
+        QVERIFY(button->isEnabled());
+        QCOMPARE(button->text(), u"■"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QTRY_COMPARE(button->toolTip(), u"Send message"_s);
+        QCOMPARE(button->text(), u"▲"_s);
+    }
+
+    void codexFailedSpawnSettlesUnstartedChild()
+    {
+        startAcpSubagentScenario(u"codex-spawn-failed"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        auto *card = findSubagent(u"failed-child"_s);
+        QVERIFY(card);
+        QVERIFY(!card->isRunning());
+        QVERIFY(card->statusText().startsWith(u"Failed"_s));
+    }
+
+    void codexActivityEventsUseOneChildCard()
+    {
+        startAcpSubagentScenario(u"codex-activity"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Scout"_s), 10000);
+        auto *card = findSubagent(u"Scout"_s);
+        auto *dock = m_widget->findChild<QWidget *>(u"subtaskDock"_s);
+        QVERIFY(dock && dock->isAncestorOf(card));
+        QVERIFY(card->isRunning());
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(body->toPlainText(), u"Found the parser."_s, 3000);
+        QVERIFY(activity->toPlainText().contains(u"Read parser"_s));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!card->isRunning());
+        QVERIFY(card->statusText().startsWith(u"Done"_s));
+        QVERIFY(dock->isAncestorOf(card));
+        QCOMPARE(body->toPlainText(), u"Final parser report."_s);
+        QVERIFY(activity->toPlainText().contains(u"Read parser"_s));
+        m_widget->rebuildTranscript();
+        card = findSubagent(u"Scout"_s);
+        QVERIFY(card && dock->isAncestorOf(card));
+        QVERIFY(card->findChild<QTextBrowser *>(u"subtaskActivity"_s)->toPlainText().contains(u"Read parser"_s));
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Final parser report."_s);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        agent->start(u"Continue."_s);
+        QVERIFY(!dock->isAncestorOf(card));
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 10000);
+    }
+
+    void nativeSubagentCanFinishInItsFirstUpdate()
+    {
+        startAcpSubagentScenario(u"subagent-terminal-only"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        auto *card = findSubagent(u"Fast scout"_s);
+        auto *dock = m_widget->findChild<QWidget *>(u"subtaskDock"_s);
+        QVERIFY(card && dock && dock->isAncestorOf(card));
+        QVERIFY(!card->isRunning());
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Finished in one update."_s);
+    }
+
+    void codexNativeAnnouncementAdoptsFallbackCard()
+    {
+        startAcpSubagentScenario(u"codex-mixed"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Scout"_s), 10000);
+        auto *card = findSubagent(u"Scout"_s);
+        QVERIFY(card->isRunning());
+        QTRY_VERIFY_WITH_TIMEOUT(!card->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden(), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!card->isRunning());
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Native report"_s);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+    }
+
+    void codexCollaborationKeepsChildrenUntilTheirOwnOutcome()
+    {
+        startAcpSubagentScenario(u"codex-collab"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate both investigations."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"worker-a"_s), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"worker-b"_s), 10000);
+        auto *first = findSubagent(u"worker-a"_s);
+        auto *second = findSubagent(u"worker-b"_s);
+        QVERIFY(first->isRunning());
+        QVERIFY(second->isRunning());
+        QCOMPARE(first->description(), u"Inspect parser"_s);
+        QCOMPARE(second->description(), u"Inspect tests"_s);
+        QVERIFY(first->findChild<QPushButton *>(u"subtaskCancel"_s)->isHidden());
+        QTRY_VERIFY_WITH_TIMEOUT(!first->isRunning(), 4000);
+        QVERIFY(second->isRunning());
+        QCOMPARE(first->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Parser report"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QVERIFY(!second->isRunning());
+        QVERIFY(second->statusText().startsWith(u"Failed"_s));
+        QCOMPARE(second->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Tests unavailable"_s);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 2);
+        m_widget->rebuildTranscript();
+        first = findSubagent(u"worker-a"_s);
+        second = findSubagent(u"worker-b"_s);
+        QVERIFY(first && second);
+        QVERIFY(!first->isRunning() && !second->isRunning());
+        QCOMPARE(first->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Parser report"_s);
+        QCOMPARE(second->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Tests unavailable"_s);
+    }
+
+    void acpBackgroundSubagentCanBecomeUnknownAndResume()
+    {
+        startAcpSubagentScenario(u"subagent-unknown"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate work."_s);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        auto *card = findSubagent(u"Scout"_s);
+        QVERIFY(card);
+        QTRY_VERIFY_WITH_TIMEOUT(card->statusText().startsWith(u"Unconfirmed"_s), 3000);
+        QVERIFY(card->isRunning());
+        m_widget->rebuildTranscript();
+        card = findSubagent(u"Scout"_s);
+        QVERIFY(card);
+        QVERIFY(card->statusText().startsWith(u"Unconfirmed"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(card->statusText().startsWith(u"Running"_s), 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(!card->isRunning(), 3000);
+        QTest::qWait(250); // Allow the idle child's metadata-only patch to arrive.
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        QVERIFY(!card->isRunning());
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"Finished later."_s);
+    }
+
+    void copilotSubagentStreamsRemainSeparate()
+    {
+        startAcpSubagentScenario(u"copilot-subagents"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Delegate both investigations."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Alpha"_s), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Beta"_s), 10000);
+        auto *alpha = findSubagent(u"Alpha"_s)->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        auto *beta = findSubagent(u"Beta"_s)->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(alpha->toPlainText(), u"Alpha finding."_s, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(beta->toPlainText(), u"Beta finding."_s, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent answer."_s);
+        QCOMPARE(alpha->toPlainText(), u"Alpha final."_s);
+        QCOMPARE(beta->toPlainText(), u"Beta final."_s);
+    }
+
+    void qwenChildEventsBeforeParentStayInTheSubagentCard()
+    {
+        startAcpSubagentScenario(u"qwen-early-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        QSignalSpy reply(agent, &AgentLoop::assistantDelta);
+        agent->start(u"Delegate the investigation."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Explore"_s), 10000);
+        auto *card = findSubagent(u"Explore"_s);
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(activity->toPlainText().contains(u"Read parser"_s), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(body->toPlainText(), u"Early child finding."_s, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(reply.size(), 1);
+        QCOMPARE(reply.first().first().toString(), u"Parent answer."_s);
+        QCOMPARE(body->toPlainText(), u"Early child finding."_s);
+    }
+
+    void qwenSubagentMetadataRoutesActivityToItsCard()
+    {
+        startAcpSubagentScenario(u"qwen-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate the parser investigation."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Explorer"_s), 10000);
+        auto *card = findSubagent(u"Explorer"_s);
+        auto *activity = card->findChild<QTextBrowser *>(u"subtaskActivity"_s);
+        auto *body = card->findChild<QTextBrowser *>(u"subtaskBody"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(activity->toPlainText().contains(u"Reading parser.cpp"_s), 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(body->toPlainText(), u"Found the parser."_s, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 1, 10000);
+        QCOMPARE(body->toPlainText(), u"The parser handles multiline input."_s);
+    }
+
     void acpLegacyTaskUpdatesUseTheSameCard()
     {
         startAcpSubagentScenario(u"flat-subagent"_s);
@@ -658,6 +988,23 @@ private Q_SLOTS:
         QCOMPARE(reply.first().first().toString(), u"Parent response."_s);
         QCOMPARE(body->toPlainText(), u"The parser handles multiline input."_s);
         QCOMPARE(card->description(), u"Investigate the parser"_s);
+    }
+
+    void acpLateSubagentMetadataReplacesTheGenericCard()
+    {
+        startAcpSubagentScenario(u"late-subagent"_s);
+        auto *agent = m_widget->agent();
+        QSignalSpy finished(agent, &AgentLoop::turnFinished);
+        agent->start(u"Delegate the parser investigation."_s);
+        QTRY_VERIFY_WITH_TIMEOUT(findSubagent(u"Explorer"_s), 10000);
+        auto *card = findSubagent(u"Explorer"_s);
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(m_widget->findChildren<SubtaskWidget *>().size(), 1);
+        QCOMPARE(card->description(), u"Investigate the parser"_s);
+        QCOMPARE(card->findChild<QTextBrowser *>(u"subtaskBody"_s)->toPlainText(), u"The parser handles multiline input."_s);
+        for (auto *tool : m_widget->findChildren<ToolCallWidget *>()) {
+            QVERIFY(tool->toolCallId() != u"task"_s || tool->isHidden());
+        }
     }
 
     void acpHostedNewTaskKeepsItsCardAndResult()

@@ -338,6 +338,7 @@ void SubtaskWidget::startAgent(const QString &agentName, const QString &modeId, 
         return;
     }
     m_running = true;
+    m_activityUnconfirmed = false;
     m_failed = false;
     m_cancelled = false;
     m_interrupted = false;
@@ -408,6 +409,18 @@ void SubtaskWidget::setCanCancel(bool canCancel)
     m_cancel->setVisible(m_running && canCancel);
 }
 
+void SubtaskWidget::setActivityUnconfirmed(bool unconfirmed)
+{
+    if (m_activityUnconfirmed == unconfirmed) return;
+    m_activityUnconfirmed = unconfirmed;
+    if (m_ticker) {
+        if (unconfirmed) m_ticker->stop();
+        else if (m_running) m_ticker->start();
+    }
+    updateHeader();
+    applyStyle();
+}
+
 void SubtaskWidget::setWorktreeReady(const QStringList &filesChanged)
 {
     if (!m_applyWorktree || !m_discardWorktree || !m_worktreeNote) {
@@ -458,6 +471,20 @@ void SubtaskWidget::appendActivity(const QString &line, bool isError)
         ++m_errorCount;
     }
     appendLogLine(line, isError, true);
+}
+
+void SubtaskWidget::restoreActivityLog(const QList<QPair<QString, bool>> &log)
+{
+    m_activityLog = log;
+    for (const auto &[line, error] : log) {
+        if (!line.startsWith(u"│ "_s)) ++m_stepCount;
+        if (line.startsWith(u"→ "_s)) ++m_toolCount;
+        if (error) ++m_errorCount;
+    }
+    rebuildActivityLog();
+    if (!log.isEmpty() && (m_running || m_resultOutput.trimmed().isEmpty())) setActivityVisible(true);
+    updateElapsed();
+    reflowNow();
 }
 
 void SubtaskWidget::appendLogLine(const QString &line, bool isError, bool countStep)
@@ -695,6 +722,7 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
 {
     m_durationMs = m_running ? m_elapsed.elapsed() : m_durationMs;
     m_running = false;
+    m_activityUnconfirmed = false;
     m_failed = !result.ok && !result.cancelled && !result.interrupted;
     m_cancelled = result.cancelled;
     m_interrupted = result.interrupted;
@@ -722,10 +750,9 @@ void SubtaskWidget::finishAgent(const ToolResult &result)
     // same body table styling for any fenced code it contains.
     m_resultOutput = result.output.trimmed().isEmpty() ? stream : result.output;
     m_copyResult->setText(i18n("Copy result"));
-    // The run is over, so the card's subject is the answer: the step-by-step
-    // log folds away with it (unless the user opened it and wants it kept).
+    // Keep the activity visible when it is the only output from the run.
     if (!m_activityUserSet) {
-        setActivityVisible(false);
+        setActivityVisible(m_resultOutput.trimmed().isEmpty() && !m_activityLog.isEmpty());
     }
     m_currentLine.clear();
     m_streamedMessage.clear();
@@ -889,6 +916,7 @@ void SubtaskWidget::updateElapsed()
 
 QString SubtaskWidget::stateWord() const
 {
+    if (m_running && m_activityUnconfirmed) return i18n("Unconfirmed");
     if (m_running) {
         return i18n("Running");
     }
@@ -906,6 +934,7 @@ QString SubtaskWidget::stateWord() const
 
 QString SubtaskWidget::stateColor() const
 {
+    if (m_running && m_activityUnconfirmed) return ChatTheme::textMuted();
     if (m_running) {
         return ChatTheme::accent();
     }
@@ -920,6 +949,7 @@ QString SubtaskWidget::stateColor() const
 
 QString SubtaskWidget::stateGlyph() const
 {
+    if (m_running && m_activityUnconfirmed) return u"?"_s;
     if (m_running) {
         return u"◐"_s;
     }

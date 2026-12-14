@@ -104,6 +104,25 @@ private Q_SLOTS:
         QCOMPARE(rowForDescription(widget, u"Titled done step"_s)->property("state").toString(), u"done"_s);
     }
 
+    void cancelledStepsRemainDistinctAcrossExpansion()
+    {
+        TodoWidget widget;
+        widget.setTodos({QJsonObject{{u"description"_s, u"Skipped"_s}, {u"cancelled"_s, true}},
+                         step(u"2"_s, u"Open"_s, false, false)});
+        auto check = [&]() {
+            QWidget *row = rowForDescription(widget, u"Skipped"_s);
+            QVERIFY(row);
+            QCOMPARE(row->property("state").toString(), u"cancelled"_s);
+            QCOMPARE(row->findChild<QLabel *>(u"todoGlyph"_s)->text(), u"×"_s);
+            QCOMPARE(widget.completedCount(), 0);
+        };
+        check();
+        widget.setExpanded(true);
+        check();
+        widget.setExpanded(false);
+        check();
+    }
+
     void listsEveryStepWithItsGlyphAndTheCounter()
     {
         TodoWidget widget;

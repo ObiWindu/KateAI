@@ -1124,6 +1124,14 @@ ChatWidget::ChatWidget(QWidget *parent)
 
     // Agent signals
     connect(&m_agent, &AgentLoop::userMessage, this, [this](const QString &text) {
+        const auto cards = m_subtaskOrder;
+        // Keep completed ACP results by the composer until the next prompt.
+        // Retire newest first so cards sharing an anchor end up in order.
+        for (auto it = cards.crbegin(); it != cards.crend(); ++it) {
+            if (const auto &card = *it; card && !card->isRunning() && m_subtaskAnchors.contains(card->taskId())) {
+                retireIntentWidget(card, m_subtaskAnchors.take(card->taskId()));
+            }
+        }
         // Keep the transcript append-only across turns. If a prior response
         // still has a live card for any reason (for example, an abort raced a
         // coalesced render), finalize it before placing the next user's card.
@@ -1411,7 +1419,9 @@ ChatWidget::ChatWidget(QWidget *parent)
             // back to the transcript instead of letting it sit above the
             // input. It returns to where the sub-agent started, so the thread
             // keeps its time order.
-            retireIntentWidget(subtaskWidget, m_subtaskAnchors.take(result.toolCallId));
+            if (m_agent.subagent(result.toolCallId).isolation != u"acp"_s) {
+                retireIntentWidget(subtaskWidget, m_subtaskAnchors.take(result.toolCallId));
+            }
         }
         if (auto *widget = m_toolCallWidgets.value(result.toolCallId)) {
             // Use rawOutput for UI display (clean execution output), fall back to output for compatibility
@@ -1781,6 +1791,7 @@ ChatWidget::ChatWidget(QWidget *parent)
         freezeStreaming();
         m_prompt->setEnabled(childApproval.isEmpty());
         updateSendButtonState();
+        QTimer::singleShot(0, this, [this]() { updateSendButtonState(); });
         m_prompt->setFocus();
         setThinkingIndicator(false);
         setWorkingIndicator(false);
@@ -6577,6 +6588,15 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
             updateSendButtonState();
             m_prompt->setFocus();
         });
+        connect(card, &QuestionWidget::skipped, this, [this, card](const QString &questionCallId) {
+            m_questionWidgets.remove(questionCallId);
+            retireIntentWidget(card);
+            const QString taskId = m_subtaskQuestionTaskIds.take(questionCallId);
+            if (taskId.isEmpty()) m_agent.skipQuestion();
+            else m_agent.skipSubtaskQuestion(taskId);
+            updateSendButtonState();
+            m_prompt->setFocus();
+        });
         if (!dock) {
             appendTranscriptWidget(card);
         }
@@ -6593,7 +6613,8 @@ void ChatWidget::showQuestionCard(const PermissionRequest &request, bool dock)
     const QString displayText = text.isEmpty()
         ? (options.isEmpty() ? i18n("Waiting for question text…") : i18n("Choose an answer."))
         : text;
-    card->setQuestion(displayText, options, allowFreeform, dock && (!text.isEmpty() || !options.isEmpty()));
+    card->setQuestion(displayText, options, allowFreeform, dock && (!text.isEmpty() || !options.isEmpty()),
+                      request.questionAllowSkip, request.questionSecret, request.questionMultiSelect, request.questionPreserveText);
     if (dock) {
         if (m_intentDockLayout->indexOf(card) < 0) {
             addIntentWidget(card);
@@ -6809,6 +6830,10 @@ void ChatWidget::updateAcpSubtaskCard(const PermissionRequest &request)
     SubtaskWidget *card = ensureSubtaskCard(request.toolCallId);
     card->setCanCancel(request.canCancelSubagent);
     card->startAgent(record.agentName, record.modeId, record.description);
+    if (nativeSession) {
+        card->setActivityUnconfirmed(request.acpSubagentState != u"running"_s
+                                     && request.acpSubagentState != u"requires_action"_s);
+    }
     if (!nativeSession && request.summary != record.description
         && request.summary != request.toolName && request.summary != request.originalToolName) {
         card->appendActivity(request.summary, false);
@@ -7241,12 +7266,10 @@ void ChatWidget::updateSendButtonState()
 
     m_send->setEnabled(canClick);
 
-    // One round button that morphs between send and stop, the way an inline
-    // chat composer does: the position never moves, so the target is learned
-    // once. Glyphs are drawn rather than emoji so they stay centred at any DPI.
+    // Keep the action recognizable even when the button is disabled.
     const QString glyph = busy ? QStringLiteral("■") : QStringLiteral("▲");
     const int glyphSize = busy ? 11 : 13;
-    const QString radius = QStringLiteral("border-radius: 15px;");
+    const QString radius = busy ? QStringLiteral("border-radius: 4px;") : QStringLiteral("border-radius: 15px;");
 
     if (busy) {
         m_send->setText(glyph);
@@ -7267,7 +7290,8 @@ void ChatWidget::updateSendButtonState()
         } else {
             m_send->setStyleSheet(
                 QStringLiteral("QPushButton { color: %5; background-color: %1; font-size: %2px;"
-                               " border: 1px solid %3; %4 }")
+                               " border: 1px solid %3; %4 }"
+                               "QPushButton:disabled { color: %5; background-color: %1; }")
                     .arg(ChatTheme::hoverBg(), QString::number(glyphSize), ChatTheme::border(), radius,
                          ChatTheme::mixColors(ChatTheme::textMuted(), ChatTheme::panelBg(), 50)));
         }
@@ -7852,6 +7876,12 @@ void ChatWidget::rebuildTranscript()
     // over-full history is not: it replaces the very list being rendered.
     m_renderingTranscript = true;
 
+    QHash<QString, QList<QPair<QString, bool>>> dockedAcpActivity;
+    for (auto it = m_subtaskAnchors.cbegin(); it != m_subtaskAnchors.cend(); ++it) {
+        if (const auto *card = m_subtaskWidgets.value(it.key()); card && m_agent.subagent(it.key()).isolation == u"acp"_s) {
+            dockedAcpActivity.insert(it.key(), card->activityLog());
+        }
+    }
     m_permissionBar->hideBar();
     clearTranscriptContents();
     m_thinkingExpanded = true;
@@ -8025,7 +8055,7 @@ void ChatWidget::rebuildTranscript()
         }
     }
     auto callsStorage = std::make_shared<QList<HistoricalTool>>(std::move(calls));
-    auto place = [this, callsStorage](int occurrenceIndex) {
+    auto place = [this, callsStorage, dockedAcpActivity, dockedTurn = m_agent.turnId()](int occurrenceIndex) {
         const QList<HistoricalTool> &calls = *callsStorage;
         if (occurrenceIndex < 0 || occurrenceIndex >= calls.size()) {
             return;
@@ -8048,6 +8078,8 @@ void ChatWidget::rebuildTranscript()
                 m_agent.cancelSubtask(liveTaskId);
             });
             const SubagentRecord restoredRecord = m_agent.subagent(spec.id);
+            const auto docked = m_agent.turnId() == dockedTurn
+                ? dockedAcpActivity.constFind(spec.id) : dockedAcpActivity.cend();
             subtaskWidget->startAgent(restoredRecord.agentName.isEmpty() ? restoredArgs.value(u"agent"_s).toString() : restoredRecord.agentName,
                                       restoredRecord.modeId.isEmpty() ? restoredArgs.value(u"mode"_s).toString() : restoredRecord.modeId,
                                       restoredRecord.description.isEmpty() ? restoredArgs.value(u"description"_s).toString() : restoredRecord.description);
@@ -8067,21 +8099,27 @@ void ChatWidget::rebuildTranscript()
                                             : !result.cancelled && !spec.output.contains(u"STATUS: failure"_s);
                 subtaskWidget->finishAgent(result);
                 restoreSubtaskWorktree(subtaskWidget, restoredRecord);
-                // A restored sub-agent that already reported back belongs to
-                // the thread, exactly like a live one that retired on finish.
-                // Docking it left every old sub-agent card pinned above the
-                // composer -- and the dock on screen with nothing running.
-                subtaskWidget->setHeightBudget(0);
-                appendTranscriptWidget(subtaskWidget);
-                subtaskWidget->show();
+                if (docked != dockedAcpActivity.cend()) {
+                    subtaskWidget->restoreActivityLog(docked.value());
+                    m_subtaskAnchors.insert(widgetKey, lastTranscriptContentWidget());
+                    addIntentWidget(subtaskWidget);
+                } else {
+                    subtaskWidget->setHeightBudget(0);
+                    appendTranscriptWidget(subtaskWidget);
+                    subtaskWidget->show();
+                }
             } else if (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id)) {
                 if (restoredRecord.isolation == u"acp"_s) {
                     subtaskWidget->setCanCancel(m_agent.acpClient()->canCancelSubagent(spec.id));
+                    if (m_agent.acpClient()->hasRunningSubagent(spec.id)) {
+                        subtaskWidget->setActivityUnconfirmed(!m_agent.acpClient()->subagentActivityConfirmed(spec.id));
+                    }
                 }
                 // Still running (a rebuild during the turn): the card below
                 // whatever was placed just before it in the rebuild order,
                 // which is the position it ran in.
                 m_subtaskAnchors.insert(widgetKey, lastTranscriptContentWidget());
+                if (docked != dockedAcpActivity.cend()) subtaskWidget->restoreActivityLog(docked.value());
                 addIntentWidget(subtaskWidget);
             } else if (!restoredRecord.taskId.isEmpty()
                        && restoredRecord.status != u"running"_s
@@ -8326,7 +8364,8 @@ void ChatWidget::rebuildTranscript()
                 }
                 entry.estimatedHeight += spec.output.size() > 0 || spec.hasResult ? 130 : 90;
                 if (canonical == subtaskToolName()
-                    && (m_agent.runningSubtaskIds().contains(spec.id) || m_agent.acpClient()->hasRunningSubagent(spec.id))) {
+                    && (dockedAcpActivity.contains(spec.id) || m_agent.runningSubtaskIds().contains(spec.id)
+                        || m_agent.acpClient()->hasRunningSubagent(spec.id))) {
                     entry.pinned = true;
                 }
             }

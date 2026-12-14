@@ -489,6 +489,7 @@ private Q_SLOTS:
         QVERIFY(waitForTurn(agent, &failure));
         QVERIFY2(failure.isEmpty(), qPrintable(failure));
         QVERIFY2(sawTodoNudge, "expected unfinished-checklist continuation nudge");
+        QCOMPARE(mock.requests, 4); // A completed checklist must not trigger another nudge.
         QCOMPARE(readFile(workspace.filePath(u"done.txt"_s)), u"ok\n"_s);
     }
 

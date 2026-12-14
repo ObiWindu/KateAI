@@ -219,6 +219,19 @@ private Q_SLOTS:
         MockProvider provider;
         QVERIFY(provider.listen());
         const QString workspace = m_dir.filePath(u"workspace"_s);
+        const auto git = [&workspace](const QStringList &args) {
+            return QProcess::execute(u"git"_s, QStringList{u"-C"_s, workspace} + args);
+        };
+        QCOMPARE(git({u"init"_s, u"-q"_s}), 0);
+        QFile staged(QDir(workspace).filePath(u"staged.txt"_s));
+        QVERIFY(staged.open(QIODevice::WriteOnly));
+        QCOMPARE(staged.write("staged only\n"), 12);
+        staged.close();
+        QCOMPARE(git({u"add"_s, u"--"_s, u"staged.txt"_s}), 0);
+        QFile untracked(QDir(workspace).filePath(u"café.txt"_s));
+        QVERIFY(untracked.open(QIODevice::WriteOnly));
+        QCOMPARE(untracked.write("untracked unicode path\n"), 23);
+        untracked.close();
 
         RunResult result = run({
             u"run"_s,
@@ -238,6 +251,11 @@ private Q_SLOTS:
         QFile note(QDir(workspace).filePath(u"note.txt"_s));
         QVERIFY(note.open(QIODevice::ReadOnly));
         QCOMPARE(note.readAll(), QByteArray("hello headless"));
+        QFile patch(m_dir.filePath(u"out/patch.diff"_s));
+        QVERIFY(patch.open(QIODevice::ReadOnly));
+        const QByteArray patchBytes = patch.readAll();
+        QVERIFY(patchBytes.contains("+staged only"));
+        QVERIFY(patchBytes.contains("+untracked unicode path"));
 
         QVERIFY(QFile::exists(m_dir.filePath(u"out/events.jsonl"_s)));
         QVERIFY(QFile::exists(m_dir.filePath(u"out/summary.json"_s)));

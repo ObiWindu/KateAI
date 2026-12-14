@@ -48,7 +48,7 @@ SubtaskDock::SubtaskDock(QWidget *parent)
     m_tabLayout->setSizeConstraint(QLayout::SetMinimumSize);
     m_tabLayout->addStretch(1);
     m_tabScroll = new QScrollArea(this);
-    m_tabScroll->setAccessibleName(i18n("Running sub-agents"));
+    m_tabScroll->setAccessibleName(i18n("Sub-agents"));
     m_tabScroll->setFrameShape(QFrame::NoFrame);
     m_tabScroll->setWidgetResizable(true);
     m_tabScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -88,6 +88,10 @@ void SubtaskDock::addCard(SubtaskWidget *card)
     m_cardLayout->addWidget(card);
     card->setVisible(card == m_active);
     show();
+    if (m_active != card && !m_active->isRunning()) {
+        activateCard(card);
+        return;
+    }
     refreshTabs();
     card->reflowNow();
 }

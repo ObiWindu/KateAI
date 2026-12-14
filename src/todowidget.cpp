@@ -162,6 +162,8 @@ void TodoWidget::setExpanded(bool expanded)
         QJsonObject step;
         step.insert(u"id"_s, row.id);
         step.insert(u"completed"_s, row.completed);
+        step.insert(u"cancelled"_s, row.cancelled);
+        step.insert(u"blocked"_s, row.blocked);
         step.insert(u"inProgress"_s, row.inProgress);
         // The text was normalised on the way in; hand it back so the rebuild
         // does not have to re-guess the producer's spelling.
@@ -221,7 +223,10 @@ void TodoWidget::rebuildRows(const QJsonArray &todos)
         }
         row.description = description;
         row.completed = stepCompleted(step);
-        row.inProgress = stepInProgress(step) && !row.completed;
+        const QString status = step.value(u"status"_s).toString().toLower();
+        row.cancelled = step.value(u"cancelled"_s).toBool() || status == u"cancelled"_s || status == u"canceled"_s;
+        row.blocked = step.value(u"blocked"_s).toBool() || status == u"blocked"_s;
+        row.inProgress = stepInProgress(step) && !row.completed && !row.cancelled && !row.blocked;
         m_rows.append(row);
     }
 
@@ -233,7 +238,7 @@ void TodoWidget::rebuildRows(const QJsonArray &todos)
         // The row's state as a property, so a test (or a future stylesheet
         // keyed off it) can tell the states apart without parsing glyphs.
         container->setProperty("state",
-                               row.completed ? u"done"_s : (row.inProgress ? u"active"_s : u"pending"_s));
+                               row.completed ? u"done"_s : (row.cancelled ? u"cancelled"_s : (row.blocked ? u"blocked"_s : (row.inProgress ? u"active"_s : u"pending"_s))));
         auto *rowLayout = new QHBoxLayout(container);
         rowLayout->setContentsMargins(0, 0, 0, 0);
         rowLayout->setSpacing(6);
@@ -312,6 +317,14 @@ void TodoWidget::applyRowStyle(Row &row) const
         row.glyph->setText(u"✓"_s);
         row.glyph->setStyleSheet(ChatTheme::todoGlyphDone());
         row.text->setStyleSheet(ChatTheme::todoItemTextDone());
+    } else if (row.cancelled) {
+        row.glyph->setText(u"×"_s);
+        row.glyph->setStyleSheet(ChatTheme::todoGlyphPending());
+        row.text->setStyleSheet(ChatTheme::todoItemTextDone());
+    } else if (row.blocked) {
+        row.glyph->setText(u"!"_s);
+        row.glyph->setStyleSheet(ChatTheme::todoGlyphPending());
+        row.text->setStyleSheet(ChatTheme::todoItemText());
     } else if (row.inProgress) {
         row.glyph->setText(u"●"_s);
         row.glyph->setStyleSheet(m_pulseTick == 0 ? ChatTheme::todoGlyphActive() : ChatTheme::todoGlyphActiveDim());
@@ -346,7 +359,7 @@ QList<int> TodoWidget::visibleWindow() const
     }
     if (active < 0) {
         for (int i = 0; i < total; ++i) {
-            if (!m_rows.at(i).completed) {
+            if (!m_rows.at(i).completed && !m_rows.at(i).cancelled) {
                 active = i;
                 break;
             }
@@ -374,7 +387,7 @@ QList<int> TodoWidget::visibleWindow() const
         }
     }
     for (int i = active + 1; i < total; ++i) {
-        if (!m_rows.at(i).completed && !m_rows.at(i).inProgress) {
+        if (!m_rows.at(i).completed && !m_rows.at(i).cancelled && !m_rows.at(i).inProgress) {
             window.append(i);
             break;
         }
