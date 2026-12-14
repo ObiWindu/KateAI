@@ -1,3 +1,13 @@
+kateai (1.1.2-1) unstable; urgency=medium
+
+  * Improve ACP agent widget integration, including subagent cards with
+    live activity, state, and results across providers.
+  * Fix Linux container packaging (Git dubious ownership and checkout
+    ordering) and the Windows CI build for KDE's msvc2026-only Craft
+    cache (windows-2025/VS 2026, subst short-path drive).
+
+ -- ObiWindu <Obi.wandu@proton.me>  Mon, 14 Dec 2026 00:00:00 +0000
+
 kateai (1.1.1-1) unstable; urgency=medium
 
   * Keep the editor responsive when a prompt is sent: cache Git status in

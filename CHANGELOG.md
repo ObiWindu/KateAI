@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.2 — 2026-12-14
+
+- **ACP agent widgets.** Subagent cards show live activity, state, and
+  results, and question and suggestion cards behave consistently across
+  providers. Workspace workflows in ACP flows are hardened.
+- **Packaging/CI.** Fix container packaging jobs (Git dubious ownership
+  and checkout ordering) and the Windows build after KDE dropped the
+  MSVC 2022 Craft cache: Windows jobs now build with VS 2026
+  (windows-2025, msvc2026 ABI) and configure Craft's subst short-path
+  drive.
+
+See [Kate AI 1.1.2 release notes](changelogs/CHANGELOG_1.1.2.md).
+
 ## 1.1.1 — 2026-12-09
 
 - **Responsive prompting.** Sending a prompt no longer blocks on workspace
