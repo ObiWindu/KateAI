@@ -7,7 +7,7 @@
 #             .deb Debian/Ubuntu 25.04+) and a Linux bundle from the
 #            latest Kate master + plugin.
 #   macOS:   Homebrew build + tests (macos-15), plugin zip, Kate.app bundle.
-#   Windows: KDE Craft MSVC plugin build (windows-2022), plugin zip,
+#   Windows: KDE Craft MSVC plugin build (windows-2025), plugin zip,
 #            Kate + plugin bundle.
 #
 # Release flow (tag main — tags on side branches are ignored):
@@ -332,10 +332,12 @@ jobs:
   # hours there. The bundle job (main/tags only) passes -WithKate instead.
   build-windows:
     name: Plugin build (Windows)
-    # windows-latest now ships VS 2026 (v18); Craft's bootstrap only
-    # detects VS 2022 ([17,18)). Pin to windows-2022 until Craft adds
-    # VS 2026 support.
-    runs-on: windows-2022
+    # windows-2025 ships VS 2026 (v18). KDE's Craft 26.12+ binary cache is
+    # published for the msvc2026 ABI only (26.10 was the last msvc2022
+    # cache), and windows-build.ps1 selects the ABI from the installed VS,
+    # so the VS2022 runner would cache-miss every package and fall back to
+    # building Qt/KF from source.
+    runs-on: windows-2025
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -450,8 +452,8 @@ jobs:
 
   bundle-windows:
     name: Kate + plugin bundle (Windows)
-    # Same as build-windows: pin to windows-2022 for VS 2022 / Craft.
-    runs-on: windows-2022
+    # Same as build-windows: windows-2025 (VS 2026) for the msvc2026 Craft cache.
+    runs-on: windows-2025
     timeout-minutes: 300
     if: github.ref == 'refs/heads/main' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
     steps:

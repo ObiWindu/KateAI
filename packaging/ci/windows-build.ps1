@@ -63,9 +63,34 @@ $sysVsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Instal
 if ($env:CI_DEBUG -eq 'true') {
     Write-Host "==> Visual Studio discovery diagnostics"
     if (Test-Path $sysVsWhere) {
-        & $sysVsWhere -property installationPath -nologo -latest -products "*" -version "[17,18)"
+        & $sysVsWhere -property installationPath -nologo -latest -products "*"
     }
 }
+
+# Pick the MSVC ABI Craft should use from the newest Visual Studio actually
+# installed. KDE's binary cache follows Craft releases: 26.10 was the last
+# cache published for msvc2022, and 26.12+ ships Windows packages for
+# msvc2026 only. With an msvc2022 ABI every package now cache-misses and
+# Craft falls back to building Qt/KF from source, which also needs the subst
+# short-path drive configured further below. Prefer VS2026 when present and
+# fall back to VS2022 for local machines that only have that installed.
+$CraftAbi = "msvc2022"
+if (Test-Path $sysVsWhere) {
+    foreach ($candidate in @(
+        @{ Abi = "msvc2026"; Version = "[18,19)" },
+        @{ Abi = "msvc2022"; Version = "[17,18)" })) {
+        $installed = $null
+        try {
+            $installed = & $sysVsWhere -version $candidate.Version -property installationPath -nologo -latest -products "*" |
+                Select-Object -First 1
+        } catch { }
+        if ($installed) {
+            $CraftAbi = $candidate.Abi
+            break
+        }
+    }
+}
+Write-Host "==> Using Craft MSVC ABI: $CraftAbi"
 
 function Invoke-CraftEnv {
     $craftEnv = Join-Path $CraftRoot "craft\craftenv.ps1"
@@ -127,8 +152,72 @@ if (-not (Test-Path (Join-Path $CraftRoot "craft\craftenv.ps1"))) {
     $bootstrap = Join-Path ([IO.Path]::GetTempPath()) "CraftBootstrap.py"
     (New-Object net.webclient).DownloadFile(
         'https://raw.githubusercontent.com/KDE/craft/master/setup/CraftBootstrap.py', $bootstrap)
+    # CraftBootstrap still defaults to the msvc2022 ABI. On a VS2026-only
+    # machine that matches neither the installed compiler (Craft looks up
+    # VS by ABI version) nor KDE's current binary cache, so select the
+    # detected ABI instead. The default is the ("msvc2022", "cl") tuple
+    # immediately before returnDefaultWithoutPrompt in getABI().
+    if ($CraftAbi -eq "msvc2026") {
+        $bootContent = Get-Content $bootstrap -Raw
+        $patchedBoot = $bootContent -replace '"msvc2022", "cl"\),(\s*\n\s*returnDefaultWithoutPrompt)', '"msvc2026", "cl"),$1'
+        if ($patchedBoot -ne $bootContent) {
+            Set-Content -LiteralPath $bootstrap -Value $patchedBoot -NoNewline
+        } else {
+            Write-Warning "Could not patch CraftBootstrap default ABI to msvc2026; the ABI in CraftSettings.ini will be patched after bootstrap instead"
+        }
+    }
     & python.exe $bootstrap --prefix $CraftRoot --use-defaults
     if ($LASTEXITCODE -ne 0) { throw "Craft bootstrap failed with exit code $LASTEXITCODE" }
+}
+
+# Align CraftSettings.ini with the detected ABI (in case the bootstrap
+# default could not be patched above, or a local CraftRoot predates this
+# logic) and give the Qt blueprints a subst drive to build under.
+#
+# The Qt6 blueprint pattern builds in a subst-shortened path
+# (CraftShortPath.createSubstShortPath), which reads [ShortPath] DriveLetter
+# from CraftSettings.ini. CraftConfig.get() exits the whole craft process
+# when that key is absent (observed in CI: exit code 1 at libs/qt6/qtbase
+# unpack), so any source build - every package on a binary-cache miss -
+# fails without it. Pick the first unused drive letter so this also works
+# on machines where Z: is already taken.
+$craftSettings = Join-Path $CraftRoot "etc\CraftSettings.ini"
+if (Test-Path $craftSettings) {
+    $ini = Get-Content $craftSettings -Raw
+    $iniBefore = $ini
+    $desiredAbi = "windows-cl-$CraftAbi-x86_64"
+    $ini = $ini -replace '(?m)^(\s*ABI\s*=)\s*windows-cl-msvc\d+-x86_64\s*$', "`$1 $desiredAbi"
+    if ($ini -notmatch '(?m)^\s*DriveLetter\s*=') {
+        $usedLetters = @{}
+        foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+            $usedLetters[$drive.Name.Substring(0, 1).ToUpper()] = $true
+        }
+        try {
+            foreach ($substLine in (& subst)) {
+                if ($substLine -match '^([A-Za-z]):') { $usedLetters[$matches[1].ToUpper()] = $true }
+            }
+        } catch { }
+        $letter = $null
+        foreach ($candidateLetter in @('Z', 'Y', 'X', 'W', 'V', 'U', 'T', 'S', 'R')) {
+            if (-not $usedLetters[$candidateLetter]) { $letter = $candidateLetter; break }
+        }
+        if ($letter) {
+            $driveLine = "DriveLetter = ${letter}:/"
+            if ($ini -match '(?m)^\s*#\s*DriveLetter\s*=') {
+                $ini = $ini -replace '(?m)^\s*#\s*DriveLetter\s*=.*$', $driveLine
+            } elseif ($ini -match '(?m)^\[ShortPath\]') {
+                $ini = $ini -replace '(?m)^(\[ShortPath\])', "`$1`n$driveLine"
+            } else {
+                $ini += "`n[ShortPath]`n$driveLine`n"
+            }
+            Write-Host "==> Configured Craft subst short-path drive: ${letter}:/"
+        } else {
+            Write-Warning "No free drive letter for Craft subst short paths; Qt source builds may fail"
+        }
+    }
+    if ($ini -ne $iniBefore) {
+        Set-Content -LiteralPath $craftSettings -Value $ini -NoNewline
+    }
 }
 
 # Capture the runner's own Python before Craft rewrites PATH: Craft's
