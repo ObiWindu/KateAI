@@ -722,6 +722,7 @@ bool CredentialStore::migrateLegacyKateConfig(QString *error)
         {u"kilo-api-key"_s, u"KiloApiKey"_s},
         {u"acp-api-key"_s, u"AcpApiKey"_s},
         {u"opencode-api-key"_s, u"OpenCodeApiKey"_s},
+        {u"lumo-api-key"_s, u"LumoApiKey"_s},
         {u"web-search-api-key"_s, u"WebSearchApiKey"_s},
     };
     return migrateFromKeys(mapping, error);

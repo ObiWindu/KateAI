@@ -85,6 +85,12 @@ public:
         // 24h so INT_MAX cannot hang the QTimer/transfer effectively forever.
         m_timeoutMs = qBound(1000, ms, 24 * 3600 * 1000);
     }
+    // Post-quantum TLS preference for search and page-fetch requests. The
+    // setting travels from Settings through AgentLoop.
+    void setPostQuantumMode(const QString &mode)
+    {
+        m_postQuantumMode = mode;
+    }
 
     // False when the provider needs a key or endpoint that is not configured,
     // so the agent can be told why the tool is unavailable instead of failing.
@@ -151,6 +157,7 @@ private:
     QHash<QString, Provider> m_callProviders;
     QHash<QString, qint64> m_callMaxBytes;
     int m_timeoutMs = 20000;
+    QString m_postQuantumMode = QStringLiteral("prefer");
     QNetworkAccessManager *ensureNam();
 
     QPointer<QNetworkAccessManager> m_sharedNam;

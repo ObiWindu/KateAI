@@ -4,6 +4,7 @@
  */
 
 #include "voiceinput.h"
+#include "tlspolicy.h"
 
 #include <KLocalizedString>
 
@@ -1744,6 +1745,7 @@ void VoiceInput::transcribeViaHttp(const QString &wavPath, const QString &endpoi
     if (!apiKey.isEmpty()) {
         req.setRawHeader("Authorization", "Bearer " + apiKey.toUtf8());
     }
+    applyTlsPolicy(req, m_settings);
 
     QNetworkReply *reply = ensureNetworkManager()->post(req, multiPart);
     multiPart->setParent(reply);

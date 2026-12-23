@@ -4,6 +4,7 @@
  */
 
 #include "websearch.h"
+#include "tlspolicy.h"
 
 #include "types.h"
 
@@ -46,7 +47,7 @@ namespace
 // obviously automated client.
 const char *kUserAgent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
-QNetworkRequest makeRequest(const QUrl &url, int transferTimeoutMs)
+QNetworkRequest makeRequest(const QUrl &url, int transferTimeoutMs, const QString &postQuantumMode)
 {
     QNetworkRequest request(url);
     request.setRawHeader("User-Agent", QByteArray(kUserAgent));
@@ -55,6 +56,9 @@ QNetworkRequest makeRequest(const QUrl &url, int transferTimeoutMs)
     // Honour the configured budget rather than a hardcoded constant, so raising
     // the timeout in Settings actually affects the transfer.
     request.setTransferTimeout(transferTimeoutMs);
+    // Search and page fetches can cross an untrusted network too; apply the
+    // same post-quantum TLS preference the model providers use.
+    applyTlsPolicy(request, postQuantumModeFromId(postQuantumMode));
     return request;
 }
 
@@ -435,11 +439,11 @@ void WebSearch::search(const QString &query, const QString &callId, int maxResul
         queryItems.addQueryItem(QStringLiteral("q"), effectiveQuery);
         queryItems.addQueryItem(QStringLiteral("kl"), QStringLiteral("wt-wt"));
         url.setQuery(queryItems);
-        reply = ensureNam()->get(makeRequest(url, m_timeoutMs));
+        reply = ensureNam()->get(makeRequest(url, m_timeoutMs, m_postQuantumMode));
         break;
     }
     case Provider::Tavily: {
-        QNetworkRequest request = makeRequest(QUrl(QStringLiteral("https://api.tavily.com/search")), m_timeoutMs);
+        QNetworkRequest request = makeRequest(QUrl(QStringLiteral("https://api.tavily.com/search")), m_timeoutMs, m_postQuantumMode);
         request.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
         const QJsonObject payload{{QStringLiteral("api_key"), m_apiKey},
                                   {QStringLiteral("query"), effectiveQuery},
@@ -454,7 +458,7 @@ void WebSearch::search(const QString &query, const QString &callId, int maxResul
         braveItems.addQueryItem(QStringLiteral("q"), effectiveQuery);
         braveItems.addQueryItem(QStringLiteral("count"), QString::number(effectiveLimit));
         url.setQuery(braveItems);
-        QNetworkRequest request = makeRequest(url, m_timeoutMs);
+        QNetworkRequest request = makeRequest(url, m_timeoutMs, m_postQuantumMode);
         request.setRawHeader("X-Subscription-Token", m_apiKey.toUtf8());
         request.setRawHeader("Accept", "application/json");
         reply = ensureNam()->get(request);
@@ -469,7 +473,7 @@ void WebSearch::search(const QString &query, const QString &callId, int maxResul
         searxItems.addQueryItem(QStringLiteral("q"), effectiveQuery);
         searxItems.addQueryItem(QStringLiteral("format"), QStringLiteral("json"));
         url.setQuery(searxItems);
-        reply = ensureNam()->get(makeRequest(url, m_timeoutMs));
+        reply = ensureNam()->get(makeRequest(url, m_timeoutMs, m_postQuantumMode));
         break;
     }
     case Provider::Disabled:
@@ -550,7 +554,7 @@ void WebSearch::fetchPage(const QString &url, const QString &callId, int timeout
     const qint64 effectiveMaxBytes = maxBytes > 0 ? qBound<qint64>(1, maxBytes, kMaxFetchBytes) : kMaxFetchBytes;
     m_callMaxBytes.insert(callId, effectiveMaxBytes);
 
-    QNetworkReply *reply = ensureNam()->get(makeRequest(QUrl(url.trimmed()), effectiveTimeout));
+    QNetworkReply *reply = ensureNam()->get(makeRequest(QUrl(url.trimmed()), effectiveTimeout, m_postQuantumMode));
     m_replies.append(reply);
 
     // Refuse a redirect to a host that the initial URL check would have

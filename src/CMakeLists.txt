@@ -1,6 +1,7 @@
 add_library(kateai_core STATIC
     types.cpp
     credentialstore.cpp
+    tlspolicy.cpp
     processenv.cpp
     acpinstall.cpp
     settings.cpp

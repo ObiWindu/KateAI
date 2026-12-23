@@ -131,6 +131,11 @@ public:
     {
         m_sharedNam = network;
     }
+    // Post-quantum TLS preference for Streamable HTTP transports.
+    void setPostQuantumMode(const QString &mode)
+    {
+        m_postQuantumMode = mode;
+    }
 
     const McpServerConfig &config() const
     {
@@ -207,6 +212,7 @@ private:
     QNetworkAccessManager *m_nam = nullptr;
     QString m_sessionId;
     int m_timeoutMs = 0;
+    QString m_postQuantumMode = QStringLiteral("prefer");
 
     int m_nextId = 1;
     QHash<int, Pending> m_pending;
@@ -278,6 +284,16 @@ public:
             }
         }
     }
+    // Post-quantum TLS preference pushed to every Streamable HTTP client.
+    void setPostQuantumMode(const QString &mode)
+    {
+        m_postQuantumMode = mode;
+        for (McpClient *client : std::as_const(m_clients)) {
+            if (client) {
+                client->setPostQuantumMode(mode);
+            }
+        }
+    }
 
     // Connects every enabled server that is not connected yet.
     void connectAll();
@@ -325,6 +341,7 @@ private:
     bool m_loadWorkspaceConfig = false;
     QPointer<QNetworkAccessManager> m_sharedNam;
     int m_timeoutMs = 60000;
+    QString m_postQuantumMode = QStringLiteral("prefer");
     QStringList m_autoApproved;
     QStringList m_readOnlyTools;
 };

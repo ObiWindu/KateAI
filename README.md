@@ -515,6 +515,7 @@ See `changelogs/CHANGELOG_1.0.0.md`.
 | **OpenAI compatible** | `http://localhost:11434/v1` | Ollama, LocalAI, vLLM, … |
 | **Claude compatible** | `https://api.anthropic.com/v1` | Anthropic Messages API / Bedrock-style |
 | **ACP** | stdio JSON-RPC (or HTTP) | Any [Agent Client Protocol](https://agentclientprotocol.com) agent |
+| **Proton Lumo** | `https://lumo-api.proton.me/v1` | `lumo-max`, `lumo-lite`, `apertus-15` |
 
 ACP API formats (Settings → Kate AI → AI Providers → ACP Agent):
 
@@ -535,6 +536,7 @@ Native ACP works with any stdio agent. Pick a preset (command/args are filled in
 | GitHub Copilot | `copilot` | `--acp` |
 | goose | `goose` | `acp` |
 | OpenCode | `opencode` | `acp` |
+| Lumo Code | `lumo` | `acp` |
 | Cline | `npx` | `-y cline --acp` |
 | Qwen Code | `npx` | `-y @qwen-code/qwen-code --acp` |
 | Auggie CLI | `npx` | `-y @augmentcode/auggie --acp` |
@@ -582,6 +584,7 @@ Different ACP agents name their tools differently (`fs/read_text_file`, `termina
 - **Alias map**: common ACP names map to canonical names (`read_file`, `write_file`, `edit_file`, `apply_patch`, `multi_edit_file`, `bash`, `list_dir`, `grep`, `glob`, `web_search`, `web_fetch`, `write_plan_file`, `query_project_graph`, `question` — including `ask_user`/`ask_user_question`, `todo_write`/`todo_read`, `exit_plan_mode`, `think`, `new_task`). MCP-prefixed names (`mcp__*`) are preserved. Unified-diff text in an `apply_patch` call is parsed into per-file diffs, so multi-file patches render one card entry per file.
 - **Tool cards**: icons, colours, and labels resolve via the canonical name, so an ACP edit card looks identical to a native edit card.
 - **Permissions**: ACP permission requests are accepted by default. **Security & Permissions → ACP tools** can turn this off. Kate-hosted ACP client methods also override mode access and ordinary policy rules, so they do not enter the repeated-decline loop; immutable hard denies and handler sandbox checks still apply. Risk classification and auto-approve lists work with canonical and qualified names; in `AcceptEdits` mode, ACP edits are still tracked.
+- **Post-quantum TLS**: **Security & Permissions → Post-quantum TLS** picks how provider, web-search, MCP, voice, telemetry and ACP-download requests negotiate TLS key exchange. *Prefer* pins the ML-KEM hybrids (`X25519MLKEM768`, `SecP256r1MLKEM768`) ahead of the classical `x25519`/P-256 fallback; *Require* raises the floor to TLS 1.3 and fails closed if no hybrid group can be negotiated; *Off* leaves the library default alone. The setting needs an OpenSSL 3.5+ backend, and every bundled provider endpoint (OpenAI, Anthropic, OpenRouter, DeepSeek, xAI, Kilo, OpenCode, Proton Lumo) has been verified to negotiate `X25519MLKEM768`.
 - **Edit tracking**: ACP mutations are detected by protocol kind (`edit`/`write`/`delete`) or a diff block, plus name heuristics; multi-file edits from one call are tracked per file.
 - **History restoration**: stored ACP tool calls are normalised on restore, so cards show correct colours, diffs, and language highlighting.
 - **Mode restrictions**: mode-based tool access applies to an external agent's own ACP tools. Kate-hosted client methods follow the default ACP auto-accept policy above.
@@ -616,7 +619,7 @@ On workspace load the plugin indexes files, symbols, imports, and relationships,
 **Settings → Configure Kate → Kate AI**, or the gear in the panel. Tabs:
 
 - **AI Providers** — keys, default models, custom endpoints, ACP format
-- **Security & Permissions** — permission mode, ACP auto-accept, sandbox, command timeout, extra deny globs, tool-card collapse
+- **Security & Permissions** — permission mode, ACP auto-accept, sandbox, post-quantum TLS, command timeout, extra deny globs, tool-card collapse
 - **Agent & Context** — plan mode, thinking, budgets, `KATEAI.md`, extra instructions, compression, temperature / top-p / max tokens, reasoning effort, self-critique, parallel tools, verbosity, structured thinking/planning, verification, adaptive temperature, context window reserve, saved-conversation cap
 - **Modes & Tools** — default mode, per-tool auto-approval, project rules toggle, global rules
 - **MCP Servers** — server list editor, enable/auto-connect, tool timeout

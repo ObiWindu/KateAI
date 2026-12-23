@@ -1077,6 +1077,9 @@ ChatWidget::ChatWidget(QWidget *parent)
         case Provider::OpenCode:
             m_settings.opencodeModel = text.trimmed();
             break;
+        case Provider::Lumo:
+            m_settings.lumoModel = text.trimmed();
+            break;
         case Provider::Kilo:
             m_settings.kiloModel = text.trimmed();
             break;
@@ -4484,7 +4487,7 @@ void ChatWidget::setSettings(const Settings &settings)
     for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
                               Provider::DeepSeek, Provider::OpenAICompatible,
                               Provider::ClaudeCompatible, Provider::Kilo,
-                              Provider::OpenCode}) {
+                              Provider::OpenCode, Provider::Lumo}) {
         Settings oldP = m_settings;
         oldP.provider = provider;
         Settings newP = updated;
@@ -4540,7 +4543,7 @@ void ChatWidget::setSettings(const Settings &settings)
         applyTheme();
     }
 
-    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode}) {
+    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode, Provider::Lumo}) {
         if (!providerSupportsModelListing(provider) || !providerIsSelectable(updated, provider)) {
             continue;
         }
@@ -4570,7 +4573,7 @@ void ChatWidget::refreshProviders()
     const bool wasUpdating = m_updatingCombos;
     m_updatingCombos = true;
     m_provider->clear();
-    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode}) {
+    for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek, Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo, Provider::Acp, Provider::OpenCode, Provider::Lumo}) {
         // Only show provider if it has a valid API key configured
         Settings providerSettings = m_settings;
         providerSettings.provider = provider;
@@ -4645,6 +4648,9 @@ void ChatWidget::refreshModels()
                 break;
             case Provider::OpenCode:
                 m_settings.opencodeModel = selectedModel;
+                break;
+            case Provider::Lumo:
+                m_settings.lumoModel = selectedModel;
                 break;
             case Provider::Kilo:
                 m_settings.kiloModel = selectedModel;
@@ -5392,7 +5398,7 @@ void ChatWidget::showModelMenu()
     for (Provider p : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
                        Provider::DeepSeek, Provider::OpenAICompatible,
                        Provider::ClaudeCompatible, Provider::Kilo,
-                       Provider::OpenCode}) {
+                       Provider::OpenCode, Provider::Lumo}) {
         if (providerIsSelectable(m_settings, p)
             && providerSupportsModelListing(p)
             && !m_modelCatalog.contains(p)
@@ -5615,7 +5621,7 @@ void ChatWidget::fillModelResultList()
     const QList<Provider> providers = {
         Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek,
         Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo,
-        Provider::Acp, Provider::OpenCode
+        Provider::Acp, Provider::OpenCode, Provider::Lumo
     };
 
     int matches = 0;
@@ -5806,6 +5812,9 @@ void ChatWidget::selectModel(Provider provider, const QString &model)
         break;
     case Provider::OpenCode:
         m_settings.opencodeModel = model;
+        break;
+    case Provider::Lumo:
+        m_settings.lumoModel = model;
         break;
     case Provider::Kilo:
         m_settings.kiloModel = model;

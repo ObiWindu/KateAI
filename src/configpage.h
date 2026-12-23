@@ -134,6 +134,7 @@ private:
     QLineEdit *m_claudeCompatibleKey = nullptr;
     QLineEdit *m_kiloKey = nullptr;
     QLineEdit *m_opencodeKey = nullptr;
+    QLineEdit *m_lumoKey = nullptr;
     QLineEdit *m_acpKey = nullptr;
     QComboBox *m_grokModel = nullptr;
     QComboBox *m_openaiModel = nullptr;
@@ -144,12 +145,14 @@ private:
     QComboBox *m_kiloModel = nullptr;
     QComboBox *m_opencodeModel = nullptr;
     QComboBox *m_opencodePlan = nullptr;
+    QComboBox *m_lumoModel = nullptr;
     QComboBox *m_acpModel = nullptr;
     QComboBox *m_acpEffort = nullptr;
     QLineEdit *m_deepseekUrl = nullptr;
     QLineEdit *m_openaiCompatibleUrl = nullptr;
     QLineEdit *m_claudeCompatibleUrl = nullptr;
     QLineEdit *m_opencodeUrl = nullptr;
+    QLineEdit *m_lumoUrl = nullptr;
     QLineEdit *m_acpUrl = nullptr;
     QComboBox *m_acpAgent = nullptr;
     QLineEdit *m_acpCommand = nullptr;
@@ -202,6 +205,7 @@ private:
     QComboBox *m_permission = nullptr;
     QCheckBox *m_acceptAllAcpTools = nullptr;
     QComboBox *m_sandbox = nullptr;
+    QComboBox *m_tlsPostQuantum = nullptr;
     QSpinBox *m_timeout = nullptr;
     QSpinBox *m_maxExpandedToolCards = nullptr;
     QPlainTextEdit *m_deny = nullptr;

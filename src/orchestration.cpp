@@ -210,6 +210,9 @@ Settings settingsForRoute(const Settings &settings, const ModelRoute &route)
         case Provider::OpenCode:
             copy.opencodeModel = value;
             break;
+        case Provider::Lumo:
+            copy.lumoModel = value;
+            break;
         case Provider::Acp:
             copy.acpModel = value;
             break;
@@ -231,7 +234,7 @@ QList<Provider> orchestrationProviders(const Settings &settings)
     Q_UNUSED(settings)
     return {Provider::Grok, Provider::OpenAI, Provider::OpenRouter, Provider::DeepSeek,
             Provider::OpenAICompatible, Provider::ClaudeCompatible, Provider::Kilo,
-            Provider::OpenCode};
+            Provider::OpenCode, Provider::Lumo};
 }
 
 QString submitPlanToolName()

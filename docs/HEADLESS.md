@@ -37,7 +37,7 @@ Options:
 | `-p, --prompt <text>` | Prompt for the run (required) |
 | `-C, --workspace <dir>` | Workspace root; defaults to the current directory |
 | `-o, --output-dir <dir>` | Artifact directory |
-| `--provider <id>` | `grok`, `openai`, `openrouter`, `deepseek`, `openai-compatible`, `claude-compatible`, `kilo`, `opencode` |
+| `--provider <id>` | `grok`, `openai`, `openrouter`, `deepseek`, `openai-compatible`, `claude-compatible`, `kilo`, `opencode`, `lumo` |
 | `--base-url <url>` | Override the provider base URL |
 | `-m, --model <id>` | Model id |
 | `--api-key <key>` | Key for this run; never written to settings |

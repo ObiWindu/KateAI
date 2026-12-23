@@ -818,6 +818,8 @@ QString providerId(Provider provider)
         return u"opencode"_s;
     case Provider::Telegram:
         return u"telegram"_s;
+    case Provider::Lumo:
+        return u"lumo"_s;
     case Provider::Grok:
     default:
         return u"grok"_s;
@@ -843,6 +845,8 @@ QString providerLabel(Provider provider)
         return i18n("ACP");
     case Provider::OpenCode:
         return i18n("OpenCode (Console / Go)");
+    case Provider::Lumo:
+        return i18n("Proton Lumo");
     case Provider::Grok:
     default:
         return i18n("Grok (xAI)");
@@ -878,6 +882,9 @@ Provider providerFromId(const QString &id)
     if (id == u"telegram"_s) {
         return Provider::Telegram;
     }
+    if (id == u"lumo"_s) {
+        return Provider::Lumo;
+    }
     return Provider::Grok;
 }
 
@@ -900,6 +907,8 @@ QString providerBaseUrl(Provider provider)
         return u"http://localhost:8080"_s;
     case Provider::OpenCode:
         return u"https://opencode.ai/inference/v1"_s;
+    case Provider::Lumo:
+        return u"https://lumo-api.proton.me/v1"_s;
     case Provider::Grok:
     default:
         return u"https://api.x.ai/v1"_s;
@@ -930,6 +939,10 @@ QString providerBaseUrl(const Settings &settings)
             : u"https://opencode.ai/inference/v1"_s;
     case Provider::Kilo:
         return u"https://api.kilo.ai/v1"_s;
+    case Provider::Lumo:
+        return settings.lumoUrl.trimmed().isEmpty()
+            ? u"https://lumo-api.proton.me/v1"_s
+            : settings.lumoUrl.trimmed();
     case Provider::Acp:
         return settings.acpUrl;
     case Provider::Grok:
@@ -1009,6 +1022,7 @@ bool providerSupportsModelListing(Provider provider)
     case Provider::Kilo:
     case Provider::Grok:
     case Provider::OpenCode:
+    case Provider::Lumo:
         return true;
     case Provider::Acp:
     case Provider::Telegram:
@@ -1164,6 +1178,8 @@ QString apiKeyFor(const Settings &settings)
         return settings.acpApiKey;
     case Provider::OpenCode:
         return settings.opencodeApiKey;
+    case Provider::Lumo:
+        return settings.lumoApiKey;
     case Provider::Grok:
     default:
         return settings.grokApiKey;
@@ -1194,6 +1210,8 @@ QString modelFor(const Settings &settings)
         return settings.acpModel;
     case Provider::OpenCode:
         return settings.opencodeModel;
+    case Provider::Lumo:
+        return settings.lumoModel;
     case Provider::Grok:
     default:
         return settings.grokModel;
@@ -2168,6 +2186,7 @@ QList<AcpAgentPreset> acpAgentPresets()
         {u"github-copilot-cli"_s, i18n("GitHub Copilot"), u"copilot"_s, u"--acp"_s, {}},
         {u"goose"_s, i18n("goose"), u"goose"_s, u"acp"_s, {}},
         {u"opencode"_s, i18n("OpenCode"), u"opencode"_s, u"acp"_s, {}},
+        {u"lumo-code"_s, i18n("Lumo Code"), u"lumo"_s, u"acp"_s, u"LUMO_API_KEY"_s},
         {u"cline"_s, i18n("Cline"), u"npx"_s, u"-y cline --acp"_s, {}},
         {u"qwen-code"_s, i18n("Qwen Code"), u"npx"_s, u"-y @qwen-code/qwen-code --acp"_s, {}},
         {u"auggie"_s, i18n("Auggie CLI"), u"npx"_s, u"-y @augmentcode/auggie --acp"_s, {}},
@@ -2436,6 +2455,16 @@ bool acpAgentIsAntigravity(const Settings &settings)
     return baseName == u"agy"_s || baseName == u"agy.exe"_s || baseName.contains(u"agy_acp_server"_s);
 }
 
+bool acpAgentIsLumo(const Settings &settings)
+{
+    if (settings.acpAgentId == u"lumo-code"_s) {
+        return true;
+    }
+    const QString command = acpEffectiveCommand(settings);
+    const QString baseName = QFileInfo(command).fileName().toLower();
+    return baseName == u"lumo"_s || baseName == u"lumo.exe"_s;
+}
+
 bool acpAgentIsLegacyAntigravityServer(const Settings &settings)
 {
     const QString command = acpEffectiveCommand(settings);
@@ -2479,6 +2508,11 @@ AcpAgentQuirks acpAgentQuirks(const QString &agentId, const QString &command)
                        u"--boringssl_sanitization_enabled=false"_s,
                        u"--hugepage_text=false"_s};
     } else if (agentId == u"opencode"_s || lowerBase == u"opencode"_s) {
+        q.needsAcpSubcommand = true;
+    } else if (agentId == u"lumo-code"_s || lowerBase == u"lumo"_s
+               || lowerBase == u"lumo.exe"_s) {
+        // `lumo` alone opens the interactive session; `lumo acp` is the stdio
+        // JSON-RPC server the editor drives.
         q.needsAcpSubcommand = true;
     } else if (agentId == u"kilo"_s || lowerBase == u"kilo"_s
                || lowerBase == u"kilo.exe"_s) {
@@ -2546,6 +2580,9 @@ QString acpAgentIdMatching(const QString &command, const QString &args)
     }
     if (trimmedCommand == u"mcode"_s && (trimmedArgs.isEmpty() || trimmedArgs == u"acp"_s)) {
         return u"mcode"_s;
+    }
+    if (trimmedCommand == u"lumo"_s && (trimmedArgs.isEmpty() || trimmedArgs == u"acp"_s)) {
+        return u"lumo-code"_s;
     }
     const QString cmdBase = QFileInfo(trimmedCommand).baseName().toLower();
     if ((cmdBase == u"agy"_s || trimmedCommand.contains(u"agy_acp_server"_s))

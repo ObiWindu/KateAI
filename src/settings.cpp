@@ -136,6 +136,9 @@ Settings SettingsStore::load()
     s.acpModel = g.readEntry(u"AcpModel"_s, QString());
     s.acpEffort = g.readEntry(u"AcpEffort"_s, QString());
     s.opencodeApiKey = cred(u"opencode-api-key"_s, u"OpenCodeApiKey"_s, g);
+    s.lumoApiKey = cred(u"lumo-api-key"_s, u"LumoApiKey"_s, g);
+    s.lumoModel = g.readEntry(u"LumoModel"_s, QString());
+    s.lumoUrl = g.readEntry(u"LumoUrl"_s, QString());
     s.opencodeModel = g.readEntry(u"OpenCodeModel"_s, QString());
     s.opencodePlan = openCodePlanFromId(
         g.readEntry(u"OpenCodePlan"_s, openCodePlanId(OpenCodePlan::PayAsYouGo)));
@@ -167,6 +170,7 @@ Settings SettingsStore::load()
     s.apiFormat = apiFormatFromId(g.readEntry(u"ApiFormat"_s, apiFormatId(ApiFormat::AcpNative)));
     s.permissionMode = permissionModeFromId(g.readEntry(u"PermissionMode"_s, permissionModeId(PermissionMode::Ask)));
     s.acceptAllAcpTools = g.readEntry(u"AcceptAllAcpTools"_s, true);
+    s.tlsPostQuantum = g.readEntry(u"TlsPostQuantum"_s, u"prefer"_s);
     s.sandbox = sandboxProfileFromId(g.readEntry(u"Sandbox"_s, sandboxProfileId(SandboxProfile::Workspace)));
 
     // Read new fields first, then fall back to legacy MaxIterations for maxToolCalls
@@ -452,6 +456,10 @@ void SettingsStore::save(const Settings &settings)
     g.writeEntry(u"AcpAgentCommands"_s, settings.acpAgentCommands);
     storeCredential(u"opencode-api-key"_s, settings.opencodeApiKey);
     g.deleteEntry(u"OpenCodeApiKey"_s);
+    storeCredential(u"lumo-api-key"_s, settings.lumoApiKey);
+    g.deleteEntry(u"LumoApiKey"_s);
+    g.writeEntry(u"LumoModel"_s, settings.lumoModel);
+    g.writeEntry(u"LumoUrl"_s, settings.lumoUrl);
     g.writeEntry(u"OpenCodeModel"_s, settings.opencodeModel);
     g.writeEntry(u"OpenCodePlan"_s, openCodePlanId(settings.opencodePlan));
     g.writeEntry(u"OpenCodeUrl"_s, settings.opencodeUrl);
@@ -475,6 +483,7 @@ void SettingsStore::save(const Settings &settings)
     g.writeEntry(u"ApiFormat"_s, apiFormatId(settings.apiFormat));
     g.writeEntry(u"PermissionMode"_s, permissionModeId(settings.permissionMode));
     g.writeEntry(u"AcceptAllAcpTools"_s, settings.acceptAllAcpTools);
+    g.writeEntry(u"TlsPostQuantum"_s, settings.tlsPostQuantum);
     g.writeEntry(u"Sandbox"_s, sandboxProfileId(settings.sandbox));
     g.writeEntry(u"MaxModelRequests"_s, settings.maxModelRequests);
     g.writeEntry(u"MaxToolCalls"_s, settings.maxToolCalls);

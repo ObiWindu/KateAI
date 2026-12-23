@@ -4,6 +4,7 @@
  */
 
 #include "acpinstall.h"
+#include "tlspolicy.h"
 #include "types.h"
 
 #include <QCoreApplication>
@@ -646,6 +647,7 @@ void AcpBinaryInstaller::start()
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
     // A stalled CDN must not leave the installer alive forever.
     request.setTransferTimeout(60000);
+    applyTlsPolicy(request, postQuantumModeFromId(m_postQuantumMode));
     m_reply = m_network->get(request);
 
     connect(m_reply, &QNetworkReply::readyRead, this, [this]() {

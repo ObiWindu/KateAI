@@ -41,6 +41,10 @@ enum class Provider {
     // /inference/v1/models (pay-as-you-go) or /inference/go/v1/models (Go).
     OpenCode,
     Telegram,
+    // Proton Lumo, Proton's privacy-first assistant. OpenAI-compatible, with
+    // the catalogue served from /models and chat from /chat/completions at
+    // https://lumo-api.proton.me/v1. Lumo Code is its ACP agent (`lumo acp`).
+    Lumo,
 };
 
 enum class ApiFormat {
@@ -406,6 +410,12 @@ struct Settings {
     // Model names are no longer hard-coded: they are fetched from whichever
     // providers have a valid key. These stay empty until then.
     QString opencodeApiKey;
+    // Proton Lumo (lumo-api.proton.me). The key is created in the Lumo app
+    // (API -> Manage keys) on a plan that includes API access.
+    QString lumoApiKey;
+    QString lumoModel;
+    // Optional custom base URL; empty uses https://lumo-api.proton.me/v1.
+    QString lumoUrl;
     // OpenCode Console (pay-as-you-go) or the Go subscription gateway.
     OpenCodePlan opencodePlan = OpenCodePlan::PayAsYouGo;
     // Optional custom base URL. Empty selects the base URL for opencodePlan.
@@ -439,6 +449,11 @@ struct Settings {
     // denies and the handler's sandbox checks still apply.
     bool acceptAllAcpTools = true;
     SandboxProfile sandbox = SandboxProfile::Workspace;
+    // Post-quantum TLS key exchange preference for provider and tool requests.
+    // "prefer" pins the ML-KEM hybrid groups with a classical fallback;
+    // "require" demands a hybrid PQ handshake (TLS 1.3 only) and fails closed;
+    // "off" leaves the OpenSSL/library default alone.
+    QString tlsPostQuantum = QStringLiteral("prefer");
     // Agent budgets are intentionally separate: API model turns, tool calls, and provider rate.
     // 0 = unlimited. A positive value is a safety ceiling, not a required cap.
     int maxModelRequests = 0;
@@ -714,6 +729,10 @@ bool acpAgentIsMinimaxCode(const Settings &settings);
 // True for Google Antigravity ACP agent (`agy acp` CLI or legacy
 // `agy_acp_server` binary, registry id `antigravity-acp`).
 bool acpAgentIsAntigravity(const Settings &settings);
+// True for the Proton Lumo Code ACP agent (`lumo acp`, registry id
+// `lumo-code`). The bare CLI opens its interactive session, so the `acp`
+// subcommand is required for the stdio JSON-RPC handshake.
+bool acpAgentIsLumo(const Settings &settings);
 // True only for the legacy standalone gflags/C++ `agy_acp_server` binary
 // (`.par` archive), which needs sanitizer-disabling gflags and the 4KB page
 // shim on >4KB hosts. The modern Go `agy` CLI (`agy acp`) rejects those flags

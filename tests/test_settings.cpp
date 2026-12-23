@@ -43,6 +43,9 @@ private Q_SLOTS:
         s.opencodeModel = u"claude-sonnet-5-5"_s;
         s.opencodePlan = OpenCodePlan::Go;
         s.opencodeUrl = u"https://opencode.example.invalid/inference/go/v1"_s;
+        s.lumoApiKey = u"lumo-test-key"_s;
+        s.lumoModel = u"lumo-max"_s;
+        s.lumoUrl = u"https://lumo.example.invalid/v1"_s;
         s.acpAgentModels = u"{\"grok\": [\"m1\"]}"_s;
         s.acpAgentCommands = u"{\"grok\": [{\"name\":\"review\",\"description\":\"Review the changes\"}]}"_s;
         s.acceptAllAcpTools = false;
@@ -65,6 +68,7 @@ private Q_SLOTS:
         s.baseRetryDelaySeconds = 1;
         s.maxRetryDelaySeconds = 30;
         s.retryStrategy = u"linear"_s;
+        s.tlsPostQuantum = u"require"_s;
         s.voiceProvider = u"openai_compatible"_s;
         s.voiceApiKey = u"sk-voice-test"_s;
         s.voiceEndpoint = u"http://127.0.0.1:8000/v1/audio/transcriptions"_s;
@@ -98,6 +102,10 @@ private Q_SLOTS:
         QCOMPARE(loaded.opencodeModel, s.opencodeModel);
         QCOMPARE(loaded.opencodePlan, s.opencodePlan);
         QCOMPARE(loaded.opencodeUrl, s.opencodeUrl);
+        QCOMPARE(loaded.lumoApiKey, s.lumoApiKey);
+        QCOMPARE(loaded.lumoModel, s.lumoModel);
+        QCOMPARE(loaded.lumoUrl, s.lumoUrl);
+        QCOMPARE(loaded.tlsPostQuantum, s.tlsPostQuantum);
         QCOMPARE(loaded.acpAgentModels, s.acpAgentModels);
         QCOMPARE(loaded.acpAgentCommands, s.acpAgentCommands);
         QCOMPARE(loaded.acceptAllAcpTools, false);
