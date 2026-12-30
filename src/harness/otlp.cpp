@@ -4,6 +4,7 @@
  */
 
 #include "otlp.h"
+#include "tlspolicy.h"
 
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -221,6 +222,7 @@ void OtlpExporter::send(const QList<Span> &spans)
     // A collector that accepts the connection and then stalls must not pin the
     // span batch and the request body for the lifetime of the loop.
     request.setTransferTimeout(30000);
+    applyTlsPolicy(request, postQuantumModeFromId(m_postQuantumMode));
     for (auto it = m_headers.constBegin(); it != m_headers.constEnd(); ++it) {
         request.setRawHeader(it.key().toUtf8(), it.value().toString().toUtf8());
     }

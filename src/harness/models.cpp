@@ -215,6 +215,28 @@ QList<ModelProfile> ModelProfiles::catalog()
         profiles.append(p);
     }
     {
+        ModelProfile p = makeProfile(u"lumo"_s, u"lumo"_s, u"Lumo Max"_s, 131072, 16384);
+        p.inputPrice = 1.5;
+        p.outputPrice = 5.0;
+        p.cacheReadPrice = 0.3;
+        p.cacheStyle = CacheStyle::Automatic;
+        p.promptVariant = PromptVariant::Local;
+        p.editDialect = EditDialect::Exact;
+        p.supportsReasoning = true;
+        profiles.append(p);
+    }
+    {
+        ModelProfile p = makeProfile(u"lumo-lite"_s, u"lumo"_s, u"Lumo Lite"_s, 131072, 16384);
+        p.inputPrice = 0.25;
+        p.outputPrice = 1.0;
+        p.cacheReadPrice = 0.03;
+        p.cacheStyle = CacheStyle::Automatic;
+        p.promptVariant = PromptVariant::Local;
+        p.editDialect = EditDialect::Exact;
+        p.supportsReasoning = true;
+        profiles.append(p);
+    }
+    {
         ModelProfile p = makeProfile(u"llama"_s, u"local"_s, u"Local model"_s, 32768, 4096);
         p.promptVariant = PromptVariant::Local;
         p.editDialect = EditDialect::Exact;
@@ -340,6 +362,25 @@ static ModelProfile staticProfile(Provider provider, const QString &model)
         p.family = u"nova"_s;
         p.displayName = u"Amazon Nova"_s;
         p.contextWindow = 300000;
+        return p;
+    }
+    if (containsAny(name, {u"lumo-lite"_s})) {
+        return profileById(all, u"lumo-lite"_s, provider, model);
+    }
+    if (containsAny(name, {u"lumo"_s})) {
+        return profileById(all, u"lumo"_s, provider, model);
+    }
+    if (containsAny(name, {u"apertus"_s})) {
+        // Apertus 1.5 ships through Lumo at the same 128k window. Its per-token
+        // rates are not published next to the Lite/Max table, so the prices stay
+        // at 0 and the cost report says they are not known.
+        ModelProfile p = profileById(all, u"lumo"_s, provider, model);
+        p.family = u"apertus"_s;
+        p.displayName = u"Apertus"_s;
+        p.inputPrice = 0.0;
+        p.outputPrice = 0.0;
+        p.cacheReadPrice = 0.0;
+        p.cacheStyle = CacheStyle::None;
         return p;
     }
     if (containsAny(name, {u"llama"_s, u"phi"_s, u"gemma"_s, u"local"_s})) {
@@ -488,6 +529,12 @@ bool parseDynamicModelEntry(Provider provider, const QJsonObject &object,
         id = object.value(u"model"_s).toString().trimmed();
     }
     if (id.isEmpty()) {
+        return false;
+    }
+
+    // Archived entries are retired models the provider still lists for
+    // bookkeeping (Lumo marks them archived instead of removing them).
+    if (object.value(u"archived"_s).toBool()) {
         return false;
     }
 
@@ -712,6 +759,20 @@ bool parseDynamicModelEntry(Provider provider, const QJsonObject &object,
                     profile.supportsParallelToolCalls = false;
                 }
             }
+        }
+
+        // Lumo /v1/models shape: flat boolean capabilities
+        // (completion_chat, function_calling, vision).
+        if (capabilities.contains(u"function_calling"_s)) {
+            const bool supported = capabilities.value(u"function_calling"_s).toBool();
+            profile.supportsToolChoice = supported;
+            if (!supported) {
+                profile.supportsParallelToolCalls = false;
+            }
+        }
+        if (capabilities.contains(u"completion_chat"_s)
+            && !capabilities.value(u"completion_chat"_s).toBool()) {
+            return false;
         }
     } else if (capValue.isArray()) {
         // Ollama /api/show returns capabilities: ["completion", "tools", "thinking"]
@@ -1010,6 +1071,12 @@ QStringList ModelProfiles::reasoningEfforts(Provider provider, const QString &mo
         return {u"low"_s, u"medium"_s, u"high"_s};
     }
 
+    // Lumo (lumo-lite / lumo-max / apertus): the API accepts none, medium,
+    // high and max; every other level is rejected.
+    if (bare.contains(u"lumo"_s) || bare.contains(u"apertus"_s)) {
+        return {u"none"_s, u"medium"_s, u"high"_s, u"max"_s};
+    }
+
     return {u"minimal"_s, u"low"_s, u"medium"_s, u"high"_s};
 }
 
@@ -1040,6 +1107,16 @@ QString ModelProfiles::resolveReasoningEffort(Provider provider, const QString &
     }
     if (supported.contains(level)) {
         return level;
+    }
+
+    // Proton Lumo (lumo-lite / lumo-max / apertus) accepts none, medium, high
+    // and max. Any other level is rejected, so map it onto one it does take
+    // instead of sending a value that fails with HTTP 400.
+    const QString bare = bareModelName(model);
+    if (bare.contains(u"lumo"_s) || bare.contains(u"apertus"_s)) {
+        if (level == u"minimal"_s || level == u"low"_s) {
+            return supported.contains(u"medium"_s) ? u"medium"_s : QString();
+        }
     }
 
     // Map near-equivalent levels to the closest valid level for this family so

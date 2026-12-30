@@ -1,3 +1,4 @@
+#include "acpclient.h"
 #include "types.h"
 
 #include <QJsonArray>
@@ -109,7 +110,8 @@ private Q_SLOTS:
                                      Provider::ClaudeCompatible,
                                      Provider::Kilo,
                                      Provider::Acp,
-                                     Provider::OpenCode};
+                                     Provider::OpenCode,
+                                     Provider::Lumo};
         for (const Provider provider : all) {
             QVERIFY2(defaultModels(provider).isEmpty(),
                      "defaultModels() must not hard-code model names");
@@ -123,6 +125,7 @@ private Q_SLOTS:
         QVERIFY2(fresh.kiloModel.isEmpty(), "Settings must not default to a model name");
         QVERIFY2(fresh.acpModel.isEmpty(), "Settings must not default to a model name");
         QVERIFY2(fresh.opencodeModel.isEmpty(), "Settings must not default to a model name");
+        QVERIFY2(fresh.lumoModel.isEmpty(), "Settings must not default to a model name");
     }
 
     void openCodeIsAProvider()
@@ -174,7 +177,8 @@ private Q_SLOTS:
                                      Provider::ClaudeCompatible,
                                      Provider::Kilo,
                                      Provider::Acp,
-                                     Provider::OpenCode};
+                                     Provider::OpenCode,
+                                     Provider::Lumo};
         for (const Provider provider : all) {
             const QString id = providerId(provider);
             QVERIFY(!id.isEmpty());
@@ -214,6 +218,64 @@ private Q_SLOTS:
         QVERIFY(!providerSupportsModelListing(Provider::Acp));
         QVERIFY(providerSupportsModelListing(Provider::OpenAI));
         QVERIFY(providerSupportsModelListing(Provider::OpenRouter));
+    }
+
+    void lumoIsAProvider()
+    {
+        // Proton Lumo documents an OpenAI-compatible endpoint at
+        // https://lumo-api.proton.me/v1 with a catalogue at GET /models.
+        QCOMPARE(providerId(Provider::Lumo), u"lumo"_s);
+        QCOMPARE(providerFromId(u"lumo"_s), Provider::Lumo);
+        QVERIFY(!providerLabel(Provider::Lumo).isEmpty());
+        QCOMPARE(providerBaseUrl(Provider::Lumo), u"https://lumo-api.proton.me/v1"_s);
+
+        Settings settings;
+        settings.provider = Provider::Lumo;
+        settings.lumoUrl.clear();
+        QCOMPARE(providerBaseUrl(settings), u"https://lumo-api.proton.me/v1"_s);
+        settings.lumoUrl = u"http://127.0.0.1:4321/v1"_s;
+        QCOMPARE(providerBaseUrl(settings), u"http://127.0.0.1:4321/v1"_s);
+        settings.lumoApiKey = u"lumo-test-key"_s;
+        QCOMPARE(apiKeyFor(settings), u"lumo-test-key"_s);
+        settings.lumoModel = u"lumo-max"_s;
+        QCOMPARE(modelFor(settings), u"lumo-max"_s);
+
+        // OpenAI-compatible, so its catalogue can be listed, and it needs a key.
+        QVERIFY(providerSupportsModelListing(Provider::Lumo));
+        QVERIFY(providerRequiresApiKey(settings, Provider::Lumo));
+        QVERIFY(providerIsSelectable(settings, Provider::Lumo));
+        QVERIFY(defaultModels(Provider::Lumo).isEmpty());
+    }
+
+    void lumoCodeIsAnAcpPreset()
+    {
+        // Lumo Code ships in the Lumo CLI: `lumo acp` is the stdio JSON-RPC
+        // server the editor drives.
+        const AcpAgentPreset preset = acpAgentPreset(u"lumo-code"_s);
+        QCOMPARE(preset.id, u"lumo-code"_s);
+        QCOMPARE(preset.command, u"lumo"_s);
+        QCOMPARE(preset.args, u"acp"_s);
+        QCOMPARE(preset.apiKeyEnv, u"LUMO_API_KEY"_s);
+        QVERIFY(!preset.label.isEmpty());
+
+        QCOMPARE(acpAgentIdMatching(u"lumo"_s, u"acp"_s), u"lumo-code"_s);
+        QCOMPARE(acpAgentIdMatching(u"lumo"_s, QString()), u"lumo-code"_s);
+
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.acpAgentId = u"lumo-code"_s;
+        settings.acpCommand = u"lumo"_s;
+        settings.acpArgs = u"acp"_s;
+        QVERIFY(acpAgentIsLumo(settings));
+        QCOMPARE(acpAgentDisplayName(settings), u"Lumo Code"_s);
+
+        // `lumo` without the subcommand opens the interactive session, so the
+        // quirks table must supply `acp` the way it does for OpenCode.
+        settings.acpArgs.clear();
+        QCOMPARE(AcpClient::agentArguments(settings), (QStringList{u"acp"_s}));
+        settings.acpArgs = u"--mode auto-edit acp"_s;
+        QCOMPARE(AcpClient::agentArguments(settings),
+                 (QStringList{u"--mode"_s, u"auto-edit"_s, u"acp"_s}));
     }
 
     void pickerSurfacesConfiguredAcpModelWithoutCatalogue()

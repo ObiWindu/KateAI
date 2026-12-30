@@ -48,6 +48,11 @@ public:
 
     void start();
     QString installDir() const { return m_installDir; }
+    // Post-quantum TLS preference for the archive download.
+    void setPostQuantumMode(const QString &mode)
+    {
+        m_postQuantumMode = mode;
+    }
 
 Q_SIGNALS:
     void progress(const QString &message);
@@ -69,6 +74,7 @@ private:
     QString m_installDir;
     QString m_stagingDir;
     QNetworkAccessManager *m_network = nullptr;
+    QString m_postQuantumMode = QStringLiteral("prefer");
     QNetworkReply *m_reply = nullptr;
     QTemporaryFile *m_archive = nullptr;
     QProcess *m_extractor = nullptr;

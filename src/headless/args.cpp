@@ -22,7 +22,7 @@ const QStringList &providerIds()
     static const QStringList ids{
         u"grok"_s,          u"openai"_s,      u"openrouter"_s, u"deepseek"_s,
         u"openai-compatible"_s, u"claude-compatible"_s, u"kilo"_s, u"acp"_s,
-        u"opencode"_s,
+        u"opencode"_s, u"lumo"_s,
     };
     return ids;
 }
@@ -59,7 +59,7 @@ QString HeadlessOptions::usage()
            u"  -C, --workspace <dir>        Workspace root (default: current directory)\n"
            u"  -o, --output-dir <dir>       Artifact directory (events, summary, patch, trace)\n"
            u"      --provider <id>          grok|openai|openrouter|deepseek|openai-compatible|\n"
-           u"                               claude-compatible|kilo|opencode\n"
+           u"                               claude-compatible|kilo|opencode|lumo\n"
            u"      --base-url <url>         Override the provider base URL\n"
            u"  -m, --model <id>             Model id\n"
            u"      --api-key <key>          API key for this run (never written to disk)\n"

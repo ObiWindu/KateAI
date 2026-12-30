@@ -6,6 +6,7 @@
 #include "completionengine.h"
 #include "boundedfile.h"
 #include "llmclient.h"
+#include "tlspolicy.h"
 
 #include <QDateTime>
 #include <QJsonArray>
@@ -316,6 +317,7 @@ void CompletionEngine::request(const CompletionPromptContext &context)
     // A completion nobody is waiting for anymore must not linger; Kate keeps
     // typing while the request is in flight.
     networkRequest.setTransferTimeout(15000);
+    applyTlsPolicy(networkRequest, m_settings, m_settings.provider);
 
     m_activeContext = context;
     recordRequestTime();

@@ -268,6 +268,78 @@ private Q_SLOTS:
         QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::ClaudeCompatible, u"claude-opus-4-6"_s, u"xhigh"_s), u"max"_s);
     }
 
+    void lumoModelsCarryTheDocumentedWindowAndEffortLevels()
+    {
+        // Proton publishes lumo-lite, lumo-max and apertus-15 at 128k tokens,
+        // with reasoning_effort limited to none/medium/high/max.
+        const ModelProfile max = ModelProfiles::resolve(Provider::Lumo, u"lumo-max"_s);
+        QVERIFY(max.known);
+        QCOMPARE(max.family, u"lumo"_s);
+        QCOMPARE(max.contextWindow, 131072);
+        QCOMPARE(max.inputPrice, 1.5);
+        QCOMPARE(max.outputPrice, 5.0);
+        QCOMPARE(max.cacheStyle, CacheStyle::Automatic);
+        QVERIFY(max.supportsReasoning);
+
+        const ModelProfile lite = ModelProfiles::resolve(Provider::Lumo, u"lumo-lite"_s);
+        QVERIFY(lite.known);
+        QCOMPARE(lite.contextWindow, 131072);
+        QCOMPARE(lite.inputPrice, 0.25);
+        QCOMPARE(lite.outputPrice, 1.0);
+
+        QCOMPARE(ModelProfiles::reasoningEfforts(Provider::Lumo, u"lumo-max"_s),
+                 (QStringList{u"none"_s, u"medium"_s, u"high"_s, u"max"_s}));
+        QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::Lumo, u"lumo-max"_s, u"max"_s), u"max"_s);
+        QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::Lumo, u"lumo-max"_s, u"none"_s), u"none"_s);
+        // Levels Lumo rejects are mapped onto the closest level it accepts.
+        QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::Lumo, u"lumo-max"_s, u"low"_s), u"medium"_s);
+        QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::Lumo, u"lumo-max"_s, u"minimal"_s), u"medium"_s);
+        QCOMPARE(ModelProfiles::resolveReasoningEffort(Provider::Lumo, u"lumo-max"_s, u"xhigh"_s), u"max"_s);
+
+        // Apertus 1.5 has no published rates; the report must not invent one.
+        const ModelProfile apertus = ModelProfiles::resolve(Provider::Lumo, u"apertus-15"_s);
+        QVERIFY(apertus.known);
+        QCOMPARE(apertus.family, u"apertus"_s);
+        QCOMPARE(apertus.contextWindow, 131072);
+        QVERIFY(!apertus.hasPricing());
+    }
+
+    void lumoModelListMetadataTeachesContextAndSkipsArchived()
+    {
+        // The Lumo /models response is OpenAI-shaped: data[].id, name,
+        // max_context_length, capabilities booleans and an archived flag.
+        QJsonArray entries;
+        entries.append(QJsonObject{
+            {u"id"_s, u"lumo-max"_s},
+            {u"name"_s, u"Lumo Max"_s},
+            {u"max_context_length"_s, 131072},
+            {u"capabilities"_s, QJsonObject{{u"completion_chat"_s, true},
+                                            {u"function_calling"_s, true},
+                                            {u"vision"_s, true}}},
+            {u"archived"_s, false}});
+        entries.append(QJsonObject{
+            {u"id"_s, u"lumo-legacy"_s},
+            {u"name"_s, u"Lumo Legacy"_s},
+            {u"max_context_length"_s, 32768},
+            {u"archived"_s, true}});
+        ModelProfiles::registerModels(Provider::Lumo, entries);
+
+        const ModelProfile max = ModelProfiles::resolve(Provider::Lumo, u"lumo-max"_s);
+        QVERIFY(max.known);
+        QCOMPARE(max.contextWindow, 131072);
+        QVERIFY(max.supportsToolChoice);
+
+        // Archived entries are retired models and must not enter the dynamic
+        // catalogue. Resolve still knows the family from the static table, so
+        // check the window: the archived entry advertised 32768 and would have
+        // won if it had been registered.
+        const ModelProfile legacy = ModelProfiles::resolve(Provider::Lumo, u"lumo-legacy"_s);
+        QCOMPARE(legacy.contextWindow, 131072);
+
+        ModelProfiles::clearRegisteredModels(Provider::Lumo);
+        QVERIFY(!ModelProfiles::hasRegisteredModels(Provider::Lumo));
+    }
+
     void dynamicSchemasAcceptTextTypesAndExtendedContextKeys()
     {
         QJsonArray entries;

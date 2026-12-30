@@ -170,6 +170,9 @@ void applyModelOverride(Settings &settings, const QString &model)
     case Provider::OpenCode:
         settings.opencodeModel = value;
         break;
+    case Provider::Lumo:
+        settings.lumoModel = value;
+        break;
     case Provider::Grok:
     default:
         settings.grokModel = value;
@@ -881,6 +884,7 @@ void AgentLoop::setSettings(const Settings &settings)
     m_web.setEndpoint(settings.webSearchEndpoint);
     m_web.setMaxResults(settings.webSearchMaxResults);
     m_web.setTimeoutMs(settings.webSearchTimeoutMs);
+    m_web.setPostQuantumMode(settings.tlsPostQuantum);
     syncPermissionPolicy();
     // The user roster is stored as JSON so it can be edited in the config page.
     QList<AgentProfile> customAgents;
@@ -908,6 +912,7 @@ void AgentLoop::setSettings(const Settings &settings)
         m_mcp->setEnabled(settings.mcpEnabled);
         m_mcp->setAutoConnect(settings.mcpAutoConnect);
         m_mcp->setTimeoutMs(settings.mcpTimeoutMs);
+        m_mcp->setPostQuantumMode(settings.tlsPostQuantum);
     }
 
     syncToolAccess();
@@ -1004,6 +1009,7 @@ void AgentLoop::setWorkspace(const QString &workspace)
             m_mcp->setEnabled(m_settings.mcpEnabled);
             m_mcp->setAutoConnect(m_settings.mcpAutoConnect);
             m_mcp->setTimeoutMs(m_settings.mcpTimeoutMs);
+            m_mcp->setPostQuantumMode(m_settings.tlsPostQuantum);
         }
     }
     syncPermissionPolicy();
@@ -2029,6 +2035,7 @@ void AgentLoop::setHarnessServices(std::shared_ptr<ProjectGraph> graph, McpManag
             m_mcp->setEnabled(m_settings.mcpEnabled);
             m_mcp->setAutoConnect(m_settings.mcpAutoConnect);
             m_mcp->setTimeoutMs(m_settings.mcpTimeoutMs);
+            m_mcp->setPostQuantumMode(m_settings.tlsPostQuantum);
         }
     }
     if (graph) {
@@ -2296,6 +2303,7 @@ void AgentLoop::endHarnessTurn(const QString &status, const QString &detail)
         if (endpoint.isValid() && !endpoint.isEmpty()) {
             auto *exporter = new OtlpExporter(this);
             exporter->setNetworkManager(m_sharedNam);
+            exporter->setPostQuantumMode(m_settings.tlsPostQuantum);
             exporter->setEndpoint(endpoint);
             connect(exporter, &OtlpExporter::exportFinished, this,
                     [this, exporter](bool ok, int status, const QString &error) {
@@ -4395,6 +4403,7 @@ bool AgentLoop::exportTelemetry(const QString &path, QString *error)
     }
     auto *exporter = new OtlpExporter(this);
     exporter->setNetworkManager(m_sharedNam);
+    exporter->setPostQuantumMode(m_settings.tlsPostQuantum);
     exporter->setEndpoint(endpoint);
     connect(exporter, &OtlpExporter::exportFinished, this,
             [this, exporter](bool ok, int status, const QString &exportError) {

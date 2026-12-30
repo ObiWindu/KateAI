@@ -5,6 +5,7 @@
 
 #include "llmclient.h"
 #include "boundedfile.h"
+#include "tlspolicy.h"
 
 #include "harness/models.h"
 #include "harness/tokens.h"
@@ -369,7 +370,7 @@ void LlmClient::setSettings(Settings settings)
     for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
                               Provider::DeepSeek, Provider::OpenAICompatible,
                               Provider::ClaudeCompatible, Provider::Kilo,
-                              Provider::OpenCode}) {
+                              Provider::OpenCode, Provider::Lumo}) {
         if (providerConfigChanged(provider)) {
             m_catalogFetched.remove(provider);
         }
@@ -1192,6 +1193,7 @@ void LlmClient::doComplete(const QList<ChatMessage> &messages)
     }
 
     m_geminiRequestUsedCache = geminiNative && !geminiPlan.cachedContent.isEmpty();
+    applyTlsPolicy(request, m_settings, m_settings.provider);
     m_reply = ensureNam()->post(request, requestBody);
     if (geminiNative) {
         // Cache creation happens alongside the completion. It is used by the
@@ -1801,6 +1803,7 @@ void LlmClient::deleteGeminiCacheResource(const QString &baseUrl, const QString 
     QNetworkRequest request(url);
     request.setRawHeader("x-goog-api-key", apiKeyFor(m_settings).toUtf8());
     request.setTransferTimeout(30000);
+    applyTlsPolicy(request, m_settings, m_settings.provider);
     if (QNetworkReply *reply = ensureNam()->deleteResource(request)) {
         connect(reply, &QNetworkReply::finished, reply, &QNetworkReply::deleteLater);
     }
@@ -1854,6 +1857,7 @@ void LlmClient::startGeminiCache(const QList<ChatMessage> &messages,
     request.setRawHeader("x-goog-api-key", apiKeyFor(m_settings).toUtf8());
     request.setRawHeader("Connection", "close");
     request.setTransferTimeout(45000);
+    applyTlsPolicy(request, m_settings, m_settings.provider);
 
     m_geminiCachePendingKey = plan.key;
     m_geminiCacheReply = ensureNam()->post(
@@ -2144,6 +2148,7 @@ void LlmClient::fetchModels(Provider provider)
     // A models listing is a single short response; it gets the same idle
     // watchdog so a stalled endpoint cannot hang the settings dialog.
     request.setTransferTimeout(kRequestIdleTimeoutMs);
+    applyTlsPolicy(request, providerSettings, provider);
     if (provider == Provider::OpenRouter) {
         request.setRawHeader("HTTP-Referer", "https://kate-editor.org");
         request.setRawHeader("X-Title", "Kate AI");
@@ -2296,6 +2301,11 @@ bool LlmClient::ingestModelListPayload(Provider provider, const QByteArray &body
 
     for (const QJsonValue &value : entries) {
         const QJsonObject obj = value.toObject();
+        // Retired entries stay in some catalogues (Lumo marks them archived)
+        // but cannot be called, so they must not be offered in the picker.
+        if (obj.value(u"archived"_s).toBool()) {
+            continue;
+        }
         // Gemini native lists embedding/aqa/imagen models alongside chat models;
         // exclude non-generateContent models when methods are advertised.
         if (obj.contains(u"supportedGenerationMethods"_s)) {
@@ -2393,6 +2403,7 @@ void LlmClient::fetchGrokLanguageModels(const Settings &providerSettings, const 
     applyAuthHeaders(request, ApiFormat::OpenAICompatible, key);
     request.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
     request.setTransferTimeout(kRequestIdleTimeoutMs);
+    applyTlsPolicy(request, providerSettings, providerSettings.provider);
 
     QNetworkReply *reply = ensureNam()->get(request);
     reply->setParent(this);
@@ -2452,6 +2463,7 @@ void LlmClient::fetchLocalServerMetadata(const Settings &providerSettings, const
         showReq.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
         showReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
         showReq.setTransferTimeout(15000);
+        applyTlsPolicy(showReq, providerSettings, providerSettings.provider);
         if (!key.isEmpty()) {
             applyAuthHeaders(showReq, ApiFormat::OpenAICompatible, key);
         }
@@ -2493,6 +2505,7 @@ void LlmClient::fetchLocalServerMetadata(const Settings &providerSettings, const
         QNetworkRequest lmsReq{lmsUrl};
         lmsReq.setHeader(QNetworkRequest::UserAgentHeader, u"Kate AI"_s);
         lmsReq.setTransferTimeout(15000);
+        applyTlsPolicy(lmsReq, providerSettings, providerSettings.provider);
         if (!key.isEmpty()) {
             applyAuthHeaders(lmsReq, ApiFormat::OpenAICompatible, key);
         }

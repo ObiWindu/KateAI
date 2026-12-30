@@ -10,6 +10,7 @@
 #include "plugin.h"
 #include "settings.h"
 #include "llmclient.h"
+#include "tlspolicy.h"
 #include "mcp.h"
 #include "modes.h"
 #include "agentteam.h"
@@ -225,6 +226,7 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     m_provider->addItem(providerLabel(Provider::OpenAICompatible), providerId(Provider::OpenAICompatible));
     m_provider->addItem(providerLabel(Provider::ClaudeCompatible), providerId(Provider::ClaudeCompatible));
         m_provider->addItem(providerLabel(Provider::OpenCode), providerId(Provider::OpenCode));
+    m_provider->addItem(providerLabel(Provider::Lumo), providerId(Provider::Lumo));
     m_provider->addItem(providerLabel(Provider::Acp), providerId(Provider::Acp));
     defaultProviderForm->addRow(i18n("Default Provider:"), m_provider);
     providersLayout->addLayout(defaultProviderForm);
@@ -294,6 +296,14 @@ QWidget *KateAiConfigPage::buildProvidersTab()
         m_opencodeUrl->setToolTip(i18n("Optional. Leave empty to use the plan's base URL, or enter a custom Console-compatible endpoint."));
         addProviderGroup(i18n("OpenCode (Console models and Go subscription)"),
                          m_opencodeKey, m_opencodeModel, m_opencodeUrl, m_opencodePlan);
+
+    m_lumoKey = createKeyField();
+    m_lumoModel = makeModelCombo();
+    m_lumoUrl = new QLineEdit(this);
+    m_lumoUrl->setPlaceholderText(u"https://lumo-api.proton.me/v1"_s);
+    m_lumoUrl->setToolTip(i18n("Optional. Leave empty for the default Proton Lumo endpoint."));
+    addProviderGroup(i18n("Proton Lumo (lumo-lite, lumo-max, Apertus)"),
+                     m_lumoKey, m_lumoModel, m_lumoUrl);
 
     m_acpKey = createKeyField();
     m_acpKey->setPlaceholderText(i18n("Optional — most agents use their own CLI login"));
@@ -473,6 +483,18 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     connect(m_openaiCompatibleKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_claudeCompatibleKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_opencodeKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_lumoKey, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_lumoUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_lumoUrl, &QLineEdit::editingFinished, this, [this]() {
+        const Settings s = currentProviderSettings(Provider::Lumo);
+        if (m_modelFetcher && canFetchProviderModels(s, Provider::Lumo)) {
+            m_modelCatalog.remove(Provider::Lumo);
+            updateModelCombo(Provider::Lumo);
+            m_modelFetcher->setSettings(s);
+            m_modelFetcher->fetchModels(Provider::Lumo);
+        }
+    });
+    connect(m_lumoModel, QOverload<int>::of(&QComboBox::currentIndexChanged), this, &KateAiConfigPage::markChanged);
     connect(m_opencodeUrl, &QLineEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_opencodePlan, &QComboBox::currentIndexChanged, this, [this]() {
         // The base URL changes with the plan; refresh the catalogue from
@@ -569,6 +591,7 @@ QWidget *KateAiConfigPage::buildProvidersTab()
     fetchModelsForProvider(Provider::OpenAICompatible, m_openaiCompatibleKey, m_openaiCompatibleModel);
     fetchModelsForProvider(Provider::ClaudeCompatible, m_claudeCompatibleKey, m_claudeCompatibleModel);
         fetchModelsForProvider(Provider::OpenCode, m_opencodeKey, m_opencodeModel);
+    fetchModelsForProvider(Provider::Lumo, m_lumoKey, m_lumoModel);
     resetProvidersTab();
     return providersScroll;
 }
@@ -805,6 +828,7 @@ QWidget *KateAiConfigPage::buildAcpRegistryTab()
         } else if (installType == u"binary"_s) {
             auto *installer = new AcpBinaryInstaller(agent, getBinaryPlatformKey(),
                                                      m_acpRegistryNetwork, this);
+            installer->setPostQuantumMode(m_plugin->settings().tlsPostQuantum);
             connect(installer, &AcpBinaryInstaller::progress, this, [this](const QString &message) {
                 m_acpRegistryStatus->setText(message);
             });
@@ -931,6 +955,24 @@ QWidget *KateAiConfigPage::buildSecurityTab()
     m_sandbox->addItem(sandboxProfileLabel(SandboxProfile::Off), sandboxProfileId(SandboxProfile::Off));
     securityForm->addRow(i18n("Sandbox profile:"), m_sandbox);
 
+    m_tlsPostQuantum = new QComboBox(securityWidget);
+    m_tlsPostQuantum->addItem(postQuantumModeLabel(PostQuantumMode::Prefer),
+                              postQuantumModeId(PostQuantumMode::Prefer));
+    m_tlsPostQuantum->addItem(postQuantumModeLabel(PostQuantumMode::Require),
+                              postQuantumModeId(PostQuantumMode::Require));
+    m_tlsPostQuantum->addItem(postQuantumModeLabel(PostQuantumMode::Off),
+                              postQuantumModeId(PostQuantumMode::Off));
+    m_tlsPostQuantum->setToolTip(i18n("TLS key exchange for provider, search and MCP requests. "
+                                      "Prefer and Require pin the ML-KEM hybrid groups on OpenSSL 3.5+; "
+                                      "Require needs TLS 1.3 and fails closed when the server cannot "
+                                      "negotiate a hybrid group. Off leaves the library default alone."));
+    if (!postQuantumAvailable()) {
+        m_tlsPostQuantum->setToolTip(m_tlsPostQuantum->toolTip()
+                                     + i18n("\n\nThe active TLS backend on this machine cannot offer "
+                                            "post-quantum groups, so the setting has no effect here."));
+    }
+    securityForm->addRow(i18n("Post-quantum TLS:"), m_tlsPostQuantum);
+
     m_timeout = new QSpinBox(securityWidget);
     m_timeout->setRange(1, 600);
     m_timeout->setSuffix(i18n(" s"));
@@ -965,6 +1007,7 @@ QWidget *KateAiConfigPage::buildSecurityTab()
 
     connect(m_permission, &QComboBox::currentIndexChanged, this, &KateAiConfigPage::markChanged);
     connect(m_sandbox, &QComboBox::currentIndexChanged, this, &KateAiConfigPage::markChanged);
+    connect(m_tlsPostQuantum, &QComboBox::currentIndexChanged, this, &KateAiConfigPage::markChanged);
     connect(m_timeout, &QSpinBox::valueChanged, this, &KateAiConfigPage::markChanged);
     connect(m_deny, &QPlainTextEdit::textChanged, this, &KateAiConfigPage::markChanged);
     connect(m_allowOutsideReads, &QCheckBox::toggled, this, &KateAiConfigPage::markChanged);
@@ -2220,6 +2263,7 @@ void KateAiConfigPage::apply()
         s.openaiCompatibleApiKey = m_openaiCompatibleKey->text();
         s.claudeCompatibleApiKey = m_claudeCompatibleKey->text();
             s.opencodeApiKey = m_opencodeKey->text();
+        s.lumoApiKey = m_lumoKey->text();
         s.acpApiKey = m_acpKey->text();
         s.grokModel = m_grokModel->currentText().trimmed();
         s.openaiModel = m_openaiModel->currentText().trimmed();
@@ -2230,6 +2274,8 @@ void KateAiConfigPage::apply()
     s.opencodeModel = m_opencodeModel->currentText().trimmed();
         s.opencodePlan = openCodePlanFromId(m_opencodePlan->currentData().toString());
         s.opencodeUrl = m_opencodeUrl->text().trimmed();
+        s.lumoModel = m_lumoModel->currentText().trimmed();
+        s.lumoUrl = m_lumoUrl->text().trimmed();
         s.acpModel = m_acpModel->currentText().trimmed();
         // The first entry is "Auto (agent default)" and maps to an empty value;
         // anything else (picked or typed) is an agent option id.
@@ -2266,6 +2312,8 @@ void KateAiConfigPage::apply()
         s.permissionMode = permissionModeFromId(m_permission->currentData().toString());
         s.acceptAllAcpTools = m_acceptAllAcpTools->isChecked();
         s.sandbox = sandboxProfileFromId(m_sandbox->currentData().toString());
+        s.tlsPostQuantum = postQuantumModeId(
+            postQuantumModeFromId(m_tlsPostQuantum->currentData().toString()));
         s.bashTimeoutMs = m_timeout->value() * 1000;
         s.maxExpandedToolCards = m_maxExpandedToolCards->value();
         s.extraDenyGlobs = m_deny->toPlainText().split(u'\n', Qt::SkipEmptyParts);
@@ -2515,6 +2563,9 @@ void KateAiConfigPage::updateModelCombo(Provider provider)
             break;
         case Provider::OpenCode:
             combo = m_opencodeModel;
+            break;
+        case Provider::Lumo:
+            combo = m_lumoModel;
             break;
         case Provider::Acp:
             combo = m_acpModel;
@@ -2961,6 +3012,8 @@ Settings KateAiConfigPage::currentProviderSettings(Provider provider) const
         if (m_claudeCompatibleKey) s.claudeCompatibleApiKey = m_claudeCompatibleKey->text().trimmed();
         if (m_claudeCompatibleUrl) s.claudeCompatibleUrl = m_claudeCompatibleUrl->text().trimmed();
         if (m_opencodeKey) s.opencodeApiKey = m_opencodeKey->text().trimmed();
+        if (m_lumoKey) s.lumoApiKey = m_lumoKey->text().trimmed();
+        if (m_lumoUrl) s.lumoUrl = m_lumoUrl->text().trimmed();
         if (m_opencodePlan) s.opencodePlan = openCodePlanFromId(m_opencodePlan->currentData().toString());
         if (m_opencodeUrl) s.opencodeUrl = m_opencodeUrl->text().trimmed();
         if (m_acpKey) s.acpApiKey = m_acpKey->text().trimmed();
@@ -3001,6 +3054,8 @@ void KateAiConfigPage::resetProvidersTab()
         const QSignalBlocker blockOpenAiCompatKey(m_openaiCompatibleKey);
         const QSignalBlocker blockClaudeCompatKey(m_claudeCompatibleKey);
         const QSignalBlocker blockOpenCodeKey(m_opencodeKey);
+        const QSignalBlocker blockLumoKey(m_lumoKey);
+        const QSignalBlocker blockLumoUrl(m_lumoUrl);
         const QSignalBlocker blockOpenCodePlan(m_opencodePlan);
         const QSignalBlocker blockOpenCodeUrl(m_opencodeUrl);
         const QSignalBlocker blockDeepSeekUrl(m_deepseekUrl);
@@ -3020,6 +3075,8 @@ void KateAiConfigPage::resetProvidersTab()
         m_claudeCompatibleKey->setText(s.claudeCompatibleApiKey);
         m_claudeCompatibleUrl->setText(s.claudeCompatibleUrl);
         m_opencodeKey->setText(s.opencodeApiKey);
+        m_lumoKey->setText(s.lumoApiKey);
+        m_lumoUrl->setText(s.lumoUrl);
         m_opencodePlan->setCurrentIndex(std::max(
             0, m_opencodePlan->findData(openCodePlanId(s.opencodePlan))));
         m_opencodeUrl->setText(s.opencodeUrl);
@@ -3035,6 +3092,7 @@ void KateAiConfigPage::resetProvidersTab()
     updateModelCombo(Provider::OpenAICompatible);
     updateModelCombo(Provider::ClaudeCompatible);
     updateModelCombo(Provider::OpenCode);
+    updateModelCombo(Provider::Lumo);
     updateModelCombo(Provider::Acp);
 
     {
@@ -3045,6 +3103,7 @@ void KateAiConfigPage::resetProvidersTab()
         const QSignalBlocker blockOpenAiCompatModel(m_openaiCompatibleModel);
         const QSignalBlocker blockClaudeCompatModel(m_claudeCompatibleModel);
         const QSignalBlocker blockOpenCodeModel(m_opencodeModel);
+        const QSignalBlocker blockLumoModel(m_lumoModel);
         const QSignalBlocker blockAcpModel(m_acpModel);
         const QSignalBlocker blockAcpEffort(m_acpEffort);
 
@@ -3055,6 +3114,7 @@ void KateAiConfigPage::resetProvidersTab()
         m_openaiCompatibleModel->setCurrentText(s.openaiCompatibleModel);
         m_claudeCompatibleModel->setCurrentText(s.claudeCompatibleModel);
         m_opencodeModel->setCurrentText(s.opencodeModel);
+        m_lumoModel->setCurrentText(s.lumoModel);
         m_acpModel->setCurrentText(s.acpModel);
         m_acpEffort->setCurrentText(s.acpEffort.trimmed().isEmpty() ? m_acpEffort->itemText(0) : s.acpEffort);
     }
@@ -3117,7 +3177,7 @@ void KateAiConfigPage::resetProvidersTab()
         for (Provider provider : {Provider::Grok, Provider::OpenAI, Provider::OpenRouter,
                                   Provider::DeepSeek, Provider::OpenAICompatible,
                                   Provider::ClaudeCompatible, Provider::Kilo,
-                                  Provider::OpenCode}) {
+                                  Provider::OpenCode, Provider::Lumo}) {
             if (providerIsSelectable(s, provider) && providerSupportsModelListing(provider)) {
                 m_modelFetcher->fetchModels(provider);
             }
@@ -3135,6 +3195,8 @@ void KateAiConfigPage::resetSecurityTab()
     m_permission->setCurrentIndex(std::max(0, m_permission->findData(permissionModeId(s.permissionMode))));
     m_acceptAllAcpTools->setChecked(s.acceptAllAcpTools);
     m_sandbox->setCurrentIndex(std::max(0, m_sandbox->findData(sandboxProfileId(s.sandbox))));
+    m_tlsPostQuantum->setCurrentIndex(std::max(
+        0, m_tlsPostQuantum->findData(postQuantumModeId(postQuantumModeFromId(s.tlsPostQuantum)))));
     m_timeout->setValue(std::max(1, s.bashTimeoutMs / 1000));
     m_deny->setPlainText(s.extraDenyGlobs.join(u'\n'));
     m_allowOutsideReads->setChecked(s.allowReadsOutsideWorkspace);

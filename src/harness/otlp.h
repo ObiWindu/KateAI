@@ -34,6 +34,11 @@ public:
     ~OtlpExporter() override;
 
     void setNetworkManager(QNetworkAccessManager *network);
+    // Post-quantum TLS preference for the OTLP/HTTP export request.
+    void setPostQuantumMode(const QString &mode)
+    {
+        m_postQuantumMode = mode;
+    }
     void setEndpoint(const QUrl &endpoint);
     QUrl endpoint() const
     {
@@ -67,6 +72,7 @@ private:
     QPointer<QNetworkAccessManager> m_sharedNetwork;
     QNetworkAccessManager *m_ownedNetwork = nullptr;
     QUrl m_endpoint;
+    QString m_postQuantumMode = QStringLiteral("prefer");
     QString m_serviceName = QStringLiteral("kateai");
     QJsonObject m_headers;
     int m_maxAttempts = 3;

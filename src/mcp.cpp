@@ -5,6 +5,7 @@
 
 #include "mcp.h"
 #include "credentialstore.h"
+#include "tlspolicy.h"
 #include "processenv.h"
 
 #include <KLocalizedString>
@@ -778,13 +779,11 @@ void McpClient::sendRequestForId(const QString &method, const QJsonObject &param
             request.setRawHeader(it.key().toUtf8(), it.value().toUtf8());
         }
 
-        // Enforce TLS certificate validation for HTTPS URLs
+        // Enforce TLS certificate validation and the post-quantum preference
+        // for HTTPS URLs.
         QUrl url(m_config.url);
         if (url.scheme() == u"https"_s) {
-            QSslConfiguration sslConfig = request.sslConfiguration();
-            sslConfig.setPeerVerifyMode(QSslSocket::VerifyPeer);
-            sslConfig.setProtocol(QSsl::TlsV1_2OrLater);
-            request.setSslConfiguration(sslConfig);
+            applyTlsPolicy(request, postQuantumModeFromId(m_postQuantumMode));
         }
 
         QNetworkReply *reply = nam->post(request, QJsonDocument(message).toJson(QJsonDocument::Compact));
@@ -841,13 +840,11 @@ void McpClient::writeMessage(const QJsonObject &message)
             request.setRawHeader(it.key().toUtf8(), it.value().toUtf8());
         }
 
-        // Enforce TLS certificate validation for HTTPS URLs
+        // Enforce TLS certificate validation and the post-quantum preference
+        // for HTTPS URLs.
         QUrl url(m_config.url);
         if (url.scheme() == u"https"_s) {
-            QSslConfiguration sslConfig = request.sslConfiguration();
-            sslConfig.setPeerVerifyMode(QSslSocket::VerifyPeer);
-            sslConfig.setProtocol(QSsl::TlsV1_2OrLater);
-            request.setSslConfiguration(sslConfig);
+            applyTlsPolicy(request, postQuantumModeFromId(m_postQuantumMode));
         }
 
         QNetworkReply *reply = nam->post(request, QJsonDocument(message).toJson(QJsonDocument::Compact));
@@ -1284,6 +1281,7 @@ void McpManager::rebuildClients()
         }
         auto *client = new McpClient(config, this);
         client->setNetworkManager(m_sharedNam);
+        client->setPostQuantumMode(m_postQuantumMode);
         client->setTimeoutMs(m_timeoutMs);
         connect(client, &McpClient::toolsChanged, this, [this, name = config.name] {
             refreshDerived();

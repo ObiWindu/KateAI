@@ -82,6 +82,11 @@ void HeadlessSession::applyProviderOverrides(Settings *settings) const
         if (!key.isEmpty()) settings->opencodeApiKey = key;
         if (!url.isEmpty()) settings->opencodeUrl = url;
         break;
+    case Provider::Lumo:
+        if (!model.isEmpty()) settings->lumoModel = model;
+        if (!key.isEmpty()) settings->lumoApiKey = key;
+        if (!url.isEmpty()) settings->lumoUrl = url;
+        break;
     case Provider::OpenAICompatible:
         if (!model.isEmpty()) settings->openaiCompatibleModel = model;
         if (!key.isEmpty()) settings->openaiCompatibleApiKey = key;
@@ -97,7 +102,7 @@ void HeadlessSession::applyProviderOverrides(Settings *settings) const
     }
     if (settings->provider == Provider::OpenAI || settings->provider == Provider::OpenRouter
         || settings->provider == Provider::Grok || settings->provider == Provider::Kilo
-        || settings->provider == Provider::DeepSeek) {
+        || settings->provider == Provider::DeepSeek || settings->provider == Provider::Lumo) {
         settings->apiFormat = ApiFormat::OpenAICompatible;
     }
 }
