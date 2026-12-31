@@ -58,6 +58,11 @@ public:
     void setDocumentBridge(DocumentBridge *bridge);
     void setMcpServers(const QList<McpServerConfig> &servers);
     void setEditorContext(const QString &context);
+    // Dialogue to carry into a fresh ACP session after changing workspaces.
+    void setConversationContext(const QString &context)
+    {
+        m_conversationContext = context;
+    }
     void setProjectGraph(ProjectGraph *graph);
     // The editor's language-server surface; null when there is no editor.
     void setLspProvider(LspProvider *provider)
@@ -557,6 +562,7 @@ private:
     Settings m_settings;
     QString m_workspace;
     QString m_editorContext;
+    QString m_conversationContext;
     QString m_resumeSessionId;
     DocumentBridge *m_bridge = nullptr;
     QList<McpServerConfig> m_mcpServers;
