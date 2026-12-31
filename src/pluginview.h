@@ -20,6 +20,7 @@
 
 class QAction;
 class QDialog;
+class QStatusBar;
 class QTimer;
 class QToolButton;
 
@@ -165,6 +166,8 @@ private:
     KTextEditor::MainWindow *m_mainWindow = nullptr;
     QPointer<QWidget> m_toolView;
     QPointer<QDialog> m_configDialog;
+    QPointer<QStatusBar> m_statusBar;
+    bool m_createdStatusBar = false;
     QPointer<QToolButton> m_statusPill;
     QPointer<QAction> m_annotationAction;
     ChatWidget *m_chat = nullptr;

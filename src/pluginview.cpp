@@ -114,6 +114,21 @@ QString gitBranchForWorkspace(const QString &workspace)
     return ref.mid(prefix.size());
 }
 
+bool statusBarHasOtherWidgets(QStatusBar *statusBar, QWidget *excluded)
+{
+    if (!statusBar) {
+        return false;
+    }
+    const auto widgets = statusBar->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly);
+    for (QWidget *widget : widgets) {
+        if (widget == excluded || qstrcmp(widget->metaObject()->className(), "QSizeGrip") == 0) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 // Qt has no per-widget equivalent of QT_SCALE_FACTOR. Embedding just the chat
@@ -808,16 +823,22 @@ private:
             m_plugin->unregisterView(this);
         }
 
+        auto *mw = m_mainWindow ? qobject_cast<QMainWindow *>(m_mainWindow->window()) : nullptr;
         if (m_statusPill) {
             if (m_mainWindow) {
-                if (auto *mw = qobject_cast<QMainWindow *>(m_mainWindow->window())) {
-                    if (QStatusBar *sb = mw->statusBar()) {
-                        sb->removeWidget(m_statusPill);
-                    }
+                if (m_statusBar) {
+                    m_statusBar->removeWidget(m_statusPill);
                 }
             }
             delete m_statusPill.data();
             m_statusPill = nullptr;
+        }
+        if (mw && m_createdStatusBar && m_statusBar && !statusBarHasOtherWidgets(m_statusBar, nullptr)) {
+            QStatusBar *statusBar = m_statusBar;
+            mw->setStatusBar(nullptr);
+            delete statusBar;
+            m_statusBar = nullptr;
+            m_createdStatusBar = false;
         }
         if (m_mainWindow && m_mainWindow->guiFactory()) {
             m_mainWindow->guiFactory()->removeClient(this);
@@ -1633,22 +1654,42 @@ private:
             return;
         }
         auto *mw = qobject_cast<QMainWindow *>(m_mainWindow->window());
-        if (!mw || !mw->statusBar()) {
+        if (!mw) {
             return;
         }
         if (!m_plugin || !m_plugin->settings().statusBarPillEnabled) {
             if (m_statusPill) {
-                mw->statusBar()->removeWidget(m_statusPill);
+                if (m_statusBar) {
+                    m_statusBar->removeWidget(m_statusPill);
+                }
                 delete m_statusPill.data();
                 m_statusPill = nullptr;
             }
+            if (m_createdStatusBar && m_statusBar && !statusBarHasOtherWidgets(m_statusBar, nullptr)) {
+                QStatusBar *statusBar = m_statusBar;
+                mw->setStatusBar(nullptr);
+                delete statusBar;
+                m_statusBar = nullptr;
+                m_createdStatusBar = false;
+            }
             return;
         }
+        if (!m_statusBar) {
+            m_statusBar = mw->findChild<QStatusBar *>(QString(), Qt::FindDirectChildrenOnly);
+            if (!m_statusBar) {
+                // QMainWindow::statusBar() creates a new, visible empty bar.
+                // Only call it for the enabled state, and remember ownership
+                // so toggling the pill off can remove the extra Kate row.
+                m_statusBar = mw->statusBar();
+                m_createdStatusBar = true;
+            }
+        }
+        QStatusBar *statusBar = m_statusBar;
         if (m_statusPill) {
             updateStatusBarPill();
             return;
         }
-        auto *btn = new QToolButton(mw->statusBar());
+        auto *btn = new QToolButton(statusBar);
         btn->setAutoRaise(true);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -1657,7 +1698,7 @@ private:
             "QToolButton { padding: 1px 7px; border-radius: 3px; font-size: 11px; }"
             "QToolButton:hover { background: rgba(128,128,128,0.18); }"));
         connect(btn, &QToolButton::clicked, this, &KateAiView::showPanel);
-        mw->statusBar()->addPermanentWidget(btn);
+        statusBar->addPermanentWidget(btn);
         m_statusPill = btn;
         updateStatusBarPill();
     }
