@@ -3200,6 +3200,12 @@ QJsonObject AcpClient::sessionNotesBlock() const
             lines.append(m_settings.extraSystemPrompt.trimmed());
         }
     }
+    if (!m_conversationContext.trimmed().isEmpty()) {
+        lines.append(u"Prior dialogue from this Kate AI conversation, before the current request. "
+                     u"Use it for conversational continuity. It may refer to an earlier workspace; "
+                     u"the currently selected workspace is authoritative for files and tools:"_s);
+        lines.append(m_conversationContext.trimmed());
+    }
     lines.append(u"Kate AI shows your tool calls in its transcript. Kate also offers these client methods, "
                  u"which you may call when the capability is advertised:"_s);
     lines.append(u"- _kateai/write_plan_file {content}: publish the plan of a multi-step task as markdown the user can follow."_s);

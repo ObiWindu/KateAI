@@ -80,6 +80,8 @@ QString clipObservation(const QString &text, int maxChars = 80000)
 // while leaving the full text in the content store for paging.
 constexpr qsizetype kMaxAcpHistoryChars = 80 * 1024;
 constexpr qsizetype kMaxAcpUiChars = 1024 * 1024;
+constexpr qsizetype kMaxAcpConversationContextChars = 24 * 1024;
+constexpr qsizetype kMaxAcpConversationMessageChars = 6000;
 
 QString clipToolUiText(const QString &text)
 {
@@ -92,6 +94,43 @@ QString clipToolUiText(const QString &text)
         + u"\n\n… [display truncated: %1 characters omitted; showing the first %2 and last %3] …\n\n"_s
               .arg(text.size() - head - tail).arg(head).arg(tail)
         + text.right(tail);
+}
+
+QString acpConversationContext(const QList<ChatMessage> &messages)
+{
+    QStringList recent;
+    qsizetype chars = 0;
+    bool omittedOlder = false;
+
+    for (auto it = messages.crbegin(); it != messages.crend(); ++it) {
+        if (it->transient
+            || (it->role != ChatMessage::Role::User && it->role != ChatMessage::Role::Assistant)) {
+            continue;
+        }
+        const QString content = it->content.trimmed();
+        if (content.isEmpty()) {
+            continue;
+        }
+
+        const QString label = it->role == ChatMessage::Role::User ? u"User"_s : u"Assistant"_s;
+        const QString entry = label + u":\n"_s + clipObservation(content, kMaxAcpConversationMessageChars);
+        if (chars + entry.size() + 1 > kMaxAcpConversationContextChars) {
+            omittedOlder = true;
+            break;
+        }
+        recent.prepend(entry);
+        chars += entry.size() + 1;
+    }
+
+    if (recent.isEmpty()) {
+        return {};
+    }
+    QString context;
+    if (omittedOlder) {
+        context = u"[Earlier dialogue omitted to keep this carryover within budget.]\n"_s;
+    }
+    context += recent.join(u"\n\n"_s);
+    return context;
 }
 
 // The display transcript intentionally survives compaction, so it needs its own
@@ -976,6 +1015,7 @@ void AgentLoop::setWorkspace(const QString &workspace)
     // the path that is already open. The per-turn state below must survive
     // those calls: clearing it reset touched paths and the incremental
     // summary while a turn was still running.
+    const bool hadPreviousWorkspace = !m_workspace.isEmpty();
     const bool workspaceChanged = canonicalPath(workspace) != canonicalPath(m_workspace);
     m_workspace = workspace;
     if (m_memory) {
@@ -984,6 +1024,11 @@ void AgentLoop::setWorkspace(const QString &workspace)
     m_skills.setWorkspace(workspace);
     if (workspaceChanged) {
         m_touchedPaths.clear();
+        if (usesAcpNative(m_settings) && hadPreviousWorkspace) {
+            // Native ACP sessions are tied to their working directory. Preserve
+            // recent dialogue before setWorkspace() restarts the session.
+            m_acp.setConversationContext(acpConversationContext(m_messages));
+        }
         m_contextSummary.clear();
         m_contextManifest.clear();
         m_promptManifest = QJsonObject();
@@ -3267,6 +3312,7 @@ void AgentLoop::resetConversation()
     clearCheckpointWait();
     cancelSubtask();
     m_acp.resetSession();
+    m_acp.setConversationContext({});
     m_preservedTodos = QJsonArray();
     if (m_tools) m_tools->setTodos(QJsonArray());
     m_messages.clear();

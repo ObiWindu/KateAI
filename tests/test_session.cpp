@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QSet>
+#include <QTemporaryDir>
 #include <KConfigGroup>
 #include <KSharedConfig>
 
@@ -193,6 +194,42 @@ private Q_SLOTS:
         QCOMPARE(restored.stateEpoch, quint64(100));
         QCOMPARE(restored.modelRequests, 3);
         QCOMPARE(restored.toolCalls, 5);
+    }
+
+    void testWorkspaceSwitchCarriesAcpConversationContext()
+    {
+        QTemporaryDir firstWorkspace;
+        QTemporaryDir secondWorkspace;
+        QVERIFY(firstWorkspace.isValid());
+        QVERIFY(secondWorkspace.isValid());
+
+        AgentLoop agent;
+        Settings settings;
+        settings.provider = Provider::Acp;
+        settings.apiFormat = ApiFormat::AcpNative;
+        agent.setSettings(settings);
+        agent.setWorkspace(firstWorkspace.path());
+
+        SessionStore::SessionData data;
+        ChatMessage userMsg;
+        userMsg.role = ChatMessage::Role::User;
+        userMsg.content = u"Remember the marker KATE-SWITCH-731."_s;
+        ChatMessage assistantMsg;
+        assistantMsg.role = ChatMessage::Role::Assistant;
+        assistantMsg.content = u"I'll remember KATE-SWITCH-731."_s;
+        data.messages = {userMsg, assistantMsg};
+        agent.restoreSession(data);
+
+        agent.setWorkspace(secondWorkspace.path());
+
+        const QString acpNotes = agent.acpClient()->sessionNotesPreview().value(u"text"_s).toString();
+        QVERIFY2(acpNotes.contains(userMsg.content), qPrintable(acpNotes));
+        QVERIFY2(acpNotes.contains(assistantMsg.content), qPrintable(acpNotes));
+        QVERIFY2(acpNotes.contains(u"currently selected workspace is authoritative"_s), qPrintable(acpNotes));
+
+        agent.resetConversation();
+        const QString resetNotes = agent.acpClient()->sessionNotesPreview().value(u"text"_s).toString();
+        QVERIFY(!resetNotes.contains(u"KATE-SWITCH-731"_s));
     }
 
     // The display transcript survives compaction, so it needs its own bound:
