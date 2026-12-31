@@ -1703,11 +1703,21 @@ QWidget *KateAiConfigPage::buildThemesTab()
     m_themeSource->addItem(i18n("Built-in preset"), u"preset"_s);
     m_themeSource->addItem(i18n("Inherit from Kate editor"), u"editor"_s);
     sourceForm->addRow(i18n("Theme source:"), m_themeSource);
+    m_uiScalePercent = new QSpinBox(themeWidget);
+    m_uiScalePercent->setObjectName(u"kateAiPanelScale"_s);
+    m_uiScalePercent->setRange(75, 150);
+    m_uiScalePercent->setSingleStep(5);
+    m_uiScalePercent->setSuffix(u" %"_s);
+    sourceForm->addRow(i18n("Panel scale:"), m_uiScalePercent);
+    m_statusBarPillEnabled = new QCheckBox(i18n("Show Kate AI status"), themeWidget);
+    m_statusBarPillEnabled->setObjectName(u"kateAiStatusBarPillEnabled"_s);
+    m_statusBarPillEnabled->setToolTip(i18n("Show the clickable Kate AI activity indicator in Kate's status bar."));
+    sourceForm->addRow(i18n("Status bar:"), m_statusBarPillEnabled);
     themeLayout->addLayout(sourceForm);
 
     auto *sourceHint = new QLabel(
         i18n("Inherit from Kate editor: both the chat panel and the window around it "
-             "follow the editor's colour scheme."),
+             "follow the editor's colour scheme. Panel scale affects only Kate AI."),
         themeWidget);
     sourceHint->setWordWrap(true);
     sourceHint->setStyleSheet(QStringLiteral(u"color: %1; font-size: 11px;").arg(ChatTheme::textMuted()));
@@ -1729,6 +1739,8 @@ QWidget *KateAiConfigPage::buildThemesTab()
     connect(m_themePreset, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
         Q_EMIT changed();
     });
+    connect(m_uiScalePercent, QOverload<int>::of(&QSpinBox::valueChanged), this, &KateAiConfigPage::markChanged);
+    connect(m_statusBarPillEnabled, &QCheckBox::toggled, this, &KateAiConfigPage::markChanged);
 
     // Color overrides section
     auto *overridesGroup = new QGroupBox(i18n("Colour Overrides"), themeWidget);
@@ -2401,6 +2413,8 @@ void KateAiConfigPage::apply()
         // Appearance / Themes
         s.themeSource = m_themeSource->currentData().toString();
         s.themePreset = m_themePreset->currentData().toString();
+        s.uiScalePercent = m_uiScalePercent->value();
+        s.statusBarPillEnabled = m_statusBarPillEnabled->isChecked();
         if (m_themeOverrideValues.isEmpty()) {
             s.themeOverrides.clear();
         } else {
@@ -3320,6 +3334,14 @@ void KateAiConfigPage::resetThemesTab()
         const QSignalBlocker blockPreset(m_themePreset);
         const int presetIdx = m_themePreset->findData(s.themePreset);
         m_themePreset->setCurrentIndex(presetIdx >= 0 ? presetIdx : 0);
+    }
+    {
+        const QSignalBlocker blockScale(m_uiScalePercent);
+        m_uiScalePercent->setValue(qBound(75, s.uiScalePercent, 150));
+    }
+    {
+        const QSignalBlocker blockStatusBar(m_statusBarPillEnabled);
+        m_statusBarPillEnabled->setChecked(s.statusBarPillEnabled);
     }
     updateThemePresetEnabled();
 

@@ -10,8 +10,10 @@
 
 #include <QApplication>
 #include <QComboBox>
+#include <QCheckBox>
 #include <QLineEdit>
 #include <QScrollArea>
+#include <QSpinBox>
 #include <QTabWidget>
 #include <QStandardPaths>
 #include <QTest>
@@ -249,6 +251,41 @@ private Q_SLOTS:
         QCOMPARE(after.openaiCompatibleModel, stored.openaiCompatibleModel);
         QCOMPARE(after.deepseekUrl, stored.deepseekUrl);
         QCOMPARE(after.claudeCompatibleUrl, stored.claudeCompatibleUrl);
+    }
+
+    void panelAppearanceCanBeChangedFromThemesTab()
+    {
+        StubPlugin plugin;
+        Settings settings = plugin.settings();
+        settings.uiScalePercent = 100;
+        settings.statusBarPillEnabled = true;
+        plugin.setSettings(settings);
+        KateAiConfigPage page(nullptr, &plugin);
+        auto *tabs = findTabs(&page);
+        QVERIFY(tabs);
+
+        int themesIndex = -1;
+        for (int i = 0; i < tabs->count(); ++i) {
+            if (tabs->tabText(i).remove(u'&') == u"Themes"_s) {
+                themesIndex = i;
+                break;
+            }
+        }
+        QVERIFY(themesIndex >= 0);
+        tabs->setCurrentIndex(themesIndex);
+        QCoreApplication::processEvents();
+
+        auto *scale = page.findChild<QSpinBox *>(u"kateAiPanelScale"_s);
+        QVERIFY(scale);
+        QCOMPARE(scale->value(), 100);
+        auto *statusBar = page.findChild<QCheckBox *>(u"kateAiStatusBarPillEnabled"_s);
+        QVERIFY(statusBar);
+        QVERIFY(statusBar->isChecked());
+        scale->setValue(125);
+        statusBar->setChecked(false);
+        page.apply();
+        QCOMPARE(plugin.settings().uiScalePercent, 125);
+        QVERIFY(!plugin.settings().statusBarPillEnabled);
     }
 };
 

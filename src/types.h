@@ -618,6 +618,11 @@ struct Settings {
     // JSON object mapping ChatTheme colour keys (panelBg, accent, ...) to hex
     // values, applied on top of the selected source. Empty means no overrides.
     QString themeOverrides;
+    // Scale the Kate AI tool-view contents without changing Kate's global UI
+    // scale. 100 is the default; the view clamps persisted values on load.
+    int uiScalePercent = 100;
+    // Show the clickable Kate AI activity indicator in Kate's status bar.
+    bool statusBarPillEnabled = true;
 
     // --- Voice prompting -----------------------------------------------------
     // Backend id: "auto" (OpenAI key -> custom endpoint -> local Whisper CLI),

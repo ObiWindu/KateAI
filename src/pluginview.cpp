@@ -40,6 +40,9 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QGraphicsProxyWidget>
+#include <QGraphicsScene>
+#include <QGraphicsView>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLayout>
@@ -50,6 +53,7 @@
 #include <QToolButton>
 #include <QMessageBox>
 #include <QPalette>
+#include <QPainter>
 #include <QPushButton>
 #include <QTimer>
 #include <QUrl>
@@ -112,6 +116,68 @@ QString gitBranchForWorkspace(const QString &workspace)
 
 } // namespace
 
+// Qt has no per-widget equivalent of QT_SCALE_FACTOR. Embedding just the chat
+// panel in a proxy widget gives Kate AI a real local scale: text, CSS pixel
+// sizes, paddings and layouts scale together while the editor and other plugins
+// keep their normal metrics.
+class ScaledChatGraphicsView final : public QGraphicsView
+{
+public:
+    explicit ScaledChatGraphicsView(ChatWidget *chat, QWidget *parent = nullptr)
+        : QGraphicsView(parent)
+    {
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        setRenderHint(QPainter::TextAntialiasing, true);
+        setBackgroundBrush(Qt::NoBrush);
+        setTransformationAnchor(QGraphicsView::NoAnchor);
+        setResizeAnchor(QGraphicsView::NoAnchor);
+
+        auto *graphicsScene = new QGraphicsScene(this);
+        setScene(graphicsScene);
+        m_proxy = graphicsScene->addWidget(chat);
+        Q_ASSERT(m_proxy && m_proxy->widget() == chat);
+        m_proxy->setCacheMode(QGraphicsItem::NoCache);
+        m_proxy->setPos(0, 0);
+        updateEmbeddedSize();
+    }
+
+    void setScalePercent(int percent)
+    {
+        const qreal scale = qBound(75, percent, 150) / 100.0;
+        if (qFuzzyCompare(scale, m_scale)) {
+            return;
+        }
+        m_scale = scale;
+        updateEmbeddedSize();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QGraphicsView::resizeEvent(event);
+        updateEmbeddedSize();
+    }
+
+private:
+    void updateEmbeddedSize()
+    {
+        if (!m_proxy) {
+            return;
+        }
+        const QSize viewportSize = viewport()->size();
+        const QSizeF logicalSize(viewportSize.width() / m_scale, viewportSize.height() / m_scale);
+        m_proxy->setScale(m_scale);
+        m_proxy->resize(logicalSize);
+        setSceneRect(QRectF(QPointF(0, 0), QSizeF(viewportSize)));
+    }
+
+    QGraphicsProxyWidget *m_proxy = nullptr;
+    qreal m_scale = 1.0;
+};
+
     KateAiView::KateAiView(KateAiPlugin *plugin, KTextEditor::MainWindow *mainWindow)
     : QObject(plugin)
     , m_plugin(plugin)
@@ -148,7 +214,7 @@ QString gitBranchForWorkspace(const QString &workspace)
 
         // Create the chat widget that will contain the AI interface
         if (m_toolView) {
-            m_chat = new ChatWidget(m_toolView);
+            m_chat = new ChatWidget;
             m_chat->setNetworkManager(plugin->networkManager());
         }
 
@@ -249,14 +315,17 @@ QString gitBranchForWorkspace(const QString &workspace)
             }
         });
 
-        // Ensure the tool view has a layout and add our chat widget to it
-        // Configure the chat widget with plugin settings and set up document bridging
+        // Ensure the tool view has a layout and host the chat in a local-scale
+        // graphics view. Scaling the proxy changes the whole Kate AI panel
+        // without changing Kate's global application scale.
         if (m_toolView && m_chat) {
             if (!m_toolView->layout()) {
                 auto *layout = new QVBoxLayout(m_toolView);
                 layout->setContentsMargins(0, 0, 0, 0);
             }
-            m_toolView->layout()->addWidget(m_chat);
+            m_chatScaleView = new ScaledChatGraphicsView(m_chat, m_toolView);
+            m_chatScaleView->setScalePercent(plugin->settings().uiScalePercent);
+            m_toolView->layout()->addWidget(m_chatScaleView);
         }
 
         // Configure the chat widget with plugin settings and set up document bridging
@@ -339,6 +408,10 @@ QString gitBranchForWorkspace(const QString &workspace)
             connect(plugin, &KateAiPlugin::settingsChanged, this, [this](const Settings &settings) {
                 ChatTheme::loadTheme(settings);
                 applyWindowChrome();
+                if (m_chatScaleView) {
+                    m_chatScaleView->setScalePercent(settings.uiScalePercent);
+                }
+                setupStatusBarPill();
                 if (m_chat) {
                     m_chat->setSettings(settings);
                 }
@@ -1561,6 +1634,18 @@ QString gitBranchForWorkspace(const QString &workspace)
         }
         auto *mw = qobject_cast<QMainWindow *>(m_mainWindow->window());
         if (!mw || !mw->statusBar()) {
+            return;
+        }
+        if (!m_plugin || !m_plugin->settings().statusBarPillEnabled) {
+            if (m_statusPill) {
+                mw->statusBar()->removeWidget(m_statusPill);
+                delete m_statusPill.data();
+                m_statusPill = nullptr;
+            }
+            return;
+        }
+        if (m_statusPill) {
+            updateStatusBarPill();
             return;
         }
         auto *btn = new QToolButton(mw->statusBar());

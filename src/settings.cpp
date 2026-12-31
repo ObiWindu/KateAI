@@ -272,6 +272,8 @@ Settings SettingsStore::load()
     }
     s.themePreset = g.readEntry(u"ThemePreset"_s, QStringLiteral("kateai-dark"));
     s.themeOverrides = g.readEntry(u"ThemeOverrides"_s, QString());
+    s.uiScalePercent = qBound(75, g.readEntry(u"UiScalePercent"_s, 100), 150);
+    s.statusBarPillEnabled = g.readEntry(u"StatusBarPillEnabled"_s, true);
     // Voice prompting
     s.voiceProvider = g.readEntry(u"VoiceProvider"_s, QStringLiteral("auto"));
     if (s.voiceProvider != u"auto"_s && s.voiceProvider != u"openai"_s
@@ -554,6 +556,8 @@ void SettingsStore::save(const Settings &settings)
     g.writeEntry(u"ThemeSource"_s, settings.themeSource);
     g.writeEntry(u"ThemePreset"_s, settings.themePreset);
     g.writeEntry(u"ThemeOverrides"_s, settings.themeOverrides);
+    g.writeEntry(u"UiScalePercent"_s, qBound(75, settings.uiScalePercent, 150));
+    g.writeEntry(u"StatusBarPillEnabled"_s, settings.statusBarPillEnabled);
     // Voice prompting
     g.writeEntry(u"VoiceProvider"_s, settings.voiceProvider);
     storeCredential(u"voice-api-key"_s, settings.voiceApiKey);
