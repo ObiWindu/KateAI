@@ -40,6 +40,9 @@
 #include <QEvent>
 #include <QFile>
 #include <QFileInfo>
+#include <QGraphicsProxyWidget>
+#include <QGraphicsScene>
+#include <QGraphicsView>
 #include <QIcon>
 #include <QKeySequence>
 #include <QLayout>
@@ -50,6 +53,7 @@
 #include <QToolButton>
 #include <QMessageBox>
 #include <QPalette>
+#include <QPainter>
 #include <QPushButton>
 #include <QTimer>
 #include <QUrl>
@@ -110,7 +114,84 @@ QString gitBranchForWorkspace(const QString &workspace)
     return ref.mid(prefix.size());
 }
 
+bool statusBarHasOtherWidgets(QStatusBar *statusBar, QWidget *excluded)
+{
+    if (!statusBar) {
+        return false;
+    }
+    const auto widgets = statusBar->findChildren<QWidget *>(QString(), Qt::FindDirectChildrenOnly);
+    for (QWidget *widget : widgets) {
+        if (widget == excluded || qstrcmp(widget->metaObject()->className(), "QSizeGrip") == 0) {
+            continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 } // namespace
+
+// Qt has no per-widget equivalent of QT_SCALE_FACTOR. Embedding just the chat
+// panel in a proxy widget gives Kate AI a real local scale: text, CSS pixel
+// sizes, paddings and layouts scale together while the editor and other plugins
+// keep their normal metrics.
+class ScaledChatGraphicsView final : public QGraphicsView
+{
+public:
+    explicit ScaledChatGraphicsView(ChatWidget *chat, QWidget *parent = nullptr)
+        : QGraphicsView(parent)
+    {
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setAlignment(Qt::AlignLeft | Qt::AlignTop);
+        setRenderHint(QPainter::TextAntialiasing, true);
+        setBackgroundBrush(Qt::NoBrush);
+        setTransformationAnchor(QGraphicsView::NoAnchor);
+        setResizeAnchor(QGraphicsView::NoAnchor);
+
+        auto *graphicsScene = new QGraphicsScene(this);
+        setScene(graphicsScene);
+        m_proxy = graphicsScene->addWidget(chat);
+        Q_ASSERT(m_proxy && m_proxy->widget() == chat);
+        m_proxy->setCacheMode(QGraphicsItem::NoCache);
+        m_proxy->setPos(0, 0);
+        updateEmbeddedSize();
+    }
+
+    void setScalePercent(int percent)
+    {
+        const qreal scale = qBound(75, percent, 150) / 100.0;
+        if (qFuzzyCompare(scale, m_scale)) {
+            return;
+        }
+        m_scale = scale;
+        updateEmbeddedSize();
+    }
+
+protected:
+    void resizeEvent(QResizeEvent *event) override
+    {
+        QGraphicsView::resizeEvent(event);
+        updateEmbeddedSize();
+    }
+
+private:
+    void updateEmbeddedSize()
+    {
+        if (!m_proxy) {
+            return;
+        }
+        const QSize viewportSize = viewport()->size();
+        const QSizeF logicalSize(viewportSize.width() / m_scale, viewportSize.height() / m_scale);
+        m_proxy->setScale(m_scale);
+        m_proxy->resize(logicalSize);
+        setSceneRect(QRectF(QPointF(0, 0), QSizeF(viewportSize)));
+    }
+
+    QGraphicsProxyWidget *m_proxy = nullptr;
+    qreal m_scale = 1.0;
+};
 
     KateAiView::KateAiView(KateAiPlugin *plugin, KTextEditor::MainWindow *mainWindow)
     : QObject(plugin)
@@ -148,7 +229,7 @@ QString gitBranchForWorkspace(const QString &workspace)
 
         // Create the chat widget that will contain the AI interface
         if (m_toolView) {
-            m_chat = new ChatWidget(m_toolView);
+            m_chat = new ChatWidget;
             m_chat->setNetworkManager(plugin->networkManager());
         }
 
@@ -249,14 +330,17 @@ QString gitBranchForWorkspace(const QString &workspace)
             }
         });
 
-        // Ensure the tool view has a layout and add our chat widget to it
-        // Configure the chat widget with plugin settings and set up document bridging
+        // Ensure the tool view has a layout and host the chat in a local-scale
+        // graphics view. Scaling the proxy changes the whole Kate AI panel
+        // without changing Kate's global application scale.
         if (m_toolView && m_chat) {
             if (!m_toolView->layout()) {
                 auto *layout = new QVBoxLayout(m_toolView);
                 layout->setContentsMargins(0, 0, 0, 0);
             }
-            m_toolView->layout()->addWidget(m_chat);
+            m_chatScaleView = new ScaledChatGraphicsView(m_chat, m_toolView);
+            m_chatScaleView->setScalePercent(plugin->settings().uiScalePercent);
+            m_toolView->layout()->addWidget(m_chatScaleView);
         }
 
         // Configure the chat widget with plugin settings and set up document bridging
@@ -339,6 +423,10 @@ QString gitBranchForWorkspace(const QString &workspace)
             connect(plugin, &KateAiPlugin::settingsChanged, this, [this](const Settings &settings) {
                 ChatTheme::loadTheme(settings);
                 applyWindowChrome();
+                if (m_chatScaleView) {
+                    m_chatScaleView->setScalePercent(settings.uiScalePercent);
+                }
+                setupStatusBarPill();
                 if (m_chat) {
                     m_chat->setSettings(settings);
                 }
@@ -735,16 +823,22 @@ QString gitBranchForWorkspace(const QString &workspace)
             m_plugin->unregisterView(this);
         }
 
+        auto *mw = m_mainWindow ? qobject_cast<QMainWindow *>(m_mainWindow->window()) : nullptr;
         if (m_statusPill) {
             if (m_mainWindow) {
-                if (auto *mw = qobject_cast<QMainWindow *>(m_mainWindow->window())) {
-                    if (QStatusBar *sb = mw->statusBar()) {
-                        sb->removeWidget(m_statusPill);
-                    }
+                if (m_statusBar) {
+                    m_statusBar->removeWidget(m_statusPill);
                 }
             }
             delete m_statusPill.data();
             m_statusPill = nullptr;
+        }
+        if (mw && m_createdStatusBar && m_statusBar && !statusBarHasOtherWidgets(m_statusBar, nullptr)) {
+            QStatusBar *statusBar = m_statusBar;
+            mw->setStatusBar(nullptr);
+            delete statusBar;
+            m_statusBar = nullptr;
+            m_createdStatusBar = false;
         }
         if (m_mainWindow && m_mainWindow->guiFactory()) {
             m_mainWindow->guiFactory()->removeClient(this);
@@ -1560,10 +1654,42 @@ QString gitBranchForWorkspace(const QString &workspace)
             return;
         }
         auto *mw = qobject_cast<QMainWindow *>(m_mainWindow->window());
-        if (!mw || !mw->statusBar()) {
+        if (!mw) {
             return;
         }
-        auto *btn = new QToolButton(mw->statusBar());
+        if (!m_plugin || !m_plugin->settings().statusBarPillEnabled) {
+            if (m_statusPill) {
+                if (m_statusBar) {
+                    m_statusBar->removeWidget(m_statusPill);
+                }
+                delete m_statusPill.data();
+                m_statusPill = nullptr;
+            }
+            if (m_createdStatusBar && m_statusBar && !statusBarHasOtherWidgets(m_statusBar, nullptr)) {
+                QStatusBar *statusBar = m_statusBar;
+                mw->setStatusBar(nullptr);
+                delete statusBar;
+                m_statusBar = nullptr;
+                m_createdStatusBar = false;
+            }
+            return;
+        }
+        if (!m_statusBar) {
+            m_statusBar = mw->findChild<QStatusBar *>(QString(), Qt::FindDirectChildrenOnly);
+            if (!m_statusBar) {
+                // QMainWindow::statusBar() creates a new, visible empty bar.
+                // Only call it for the enabled state, and remember ownership
+                // so toggling the pill off can remove the extra Kate row.
+                m_statusBar = mw->statusBar();
+                m_createdStatusBar = true;
+            }
+        }
+        QStatusBar *statusBar = m_statusBar;
+        if (m_statusPill) {
+            updateStatusBarPill();
+            return;
+        }
+        auto *btn = new QToolButton(statusBar);
         btn->setAutoRaise(true);
         btn->setCursor(Qt::PointingHandCursor);
         btn->setToolButtonStyle(Qt::ToolButtonTextOnly);
@@ -1572,7 +1698,7 @@ QString gitBranchForWorkspace(const QString &workspace)
             "QToolButton { padding: 1px 7px; border-radius: 3px; font-size: 11px; }"
             "QToolButton:hover { background: rgba(128,128,128,0.18); }"));
         connect(btn, &QToolButton::clicked, this, &KateAiView::showPanel);
-        mw->statusBar()->addPermanentWidget(btn);
+        statusBar->addPermanentWidget(btn);
         m_statusPill = btn;
         updateStatusBarPill();
     }

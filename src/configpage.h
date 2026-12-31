@@ -319,6 +319,8 @@ private:
     // Appearance / Themes
     QComboBox *m_themeSource = nullptr;
     QComboBox *m_themePreset = nullptr;
+    QSpinBox *m_uiScalePercent = nullptr;
+    QCheckBox *m_statusBarPillEnabled = nullptr;
     QTableWidget *m_themeColors = nullptr;
     QHash<QString, QString> m_themeOverrideValues;
     void refreshThemeColorTable();

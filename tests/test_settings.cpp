@@ -80,6 +80,8 @@ private Q_SLOTS:
         s.orchestration.maxReplans = 5;
         s.orchestration.maxReviewRounds = 3;
         s.orchestration.reviewMode = u"always"_s;
+        s.uiScalePercent = 125;
+        s.statusBarPillEnabled = false;
 
         SettingsStore::save(s);
         const Settings loaded = SettingsStore::load();
@@ -138,6 +140,8 @@ private Q_SLOTS:
         QCOMPARE(loaded.orchestration.maxReplans, 5);
         QCOMPARE(loaded.orchestration.maxReviewRounds, 3);
         QCOMPARE(loaded.orchestration.reviewMode, u"always"_s);
+        QCOMPARE(loaded.uiScalePercent, 125);
+        QVERIFY(!loaded.statusBarPillEnabled);
     }
 
     void loadingAnEmptyConfigKeepsTheDocumentedDefaults()
@@ -160,7 +164,22 @@ private Q_SLOTS:
         QCOMPARE(fresh.enableAutoRetry, defaults.enableAutoRetry);
         QCOMPARE(fresh.retryStrategy, defaults.retryStrategy);
         QCOMPARE(fresh.verbosity, defaults.verbosity);
+        QCOMPARE(fresh.uiScalePercent, 100);
+        QVERIFY(fresh.statusBarPillEnabled);
     }
+
+    void panelScaleIsClampedToItsSupportedRange()
+    {
+        Settings settings;
+        settings.uiScalePercent = 999;
+        SettingsStore::save(settings);
+        QCOMPARE(SettingsStore::load().uiScalePercent, 150);
+
+        settings.uiScalePercent = 1;
+        SettingsStore::save(settings);
+        QCOMPARE(SettingsStore::load().uiScalePercent, 75);
+    }
+
     void unlimitedSavedConversationsIsPreserved()
     {
         // 0 is the config UI's "Unlimited". Clamping it to 1 made the next

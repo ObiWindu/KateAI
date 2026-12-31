@@ -20,6 +20,7 @@
 
 class QAction;
 class QDialog;
+class QStatusBar;
 class QTimer;
 class QToolButton;
 
@@ -37,6 +38,7 @@ class KateAiPlugin;
 class KateDebugBridge;
 class KateEcosystemBridge;
 class KateLspBridge;
+class ScaledChatGraphicsView;
 class WorkspaceServices;
 struct DebugStopInfo;
 
@@ -164,9 +166,12 @@ private:
     KTextEditor::MainWindow *m_mainWindow = nullptr;
     QPointer<QWidget> m_toolView;
     QPointer<QDialog> m_configDialog;
+    QPointer<QStatusBar> m_statusBar;
+    bool m_createdStatusBar = false;
     QPointer<QToolButton> m_statusPill;
     QPointer<QAction> m_annotationAction;
     ChatWidget *m_chat = nullptr;
+    ScaledChatGraphicsView *m_chatScaleView = nullptr;
     // In-editor AI completions, debug overlays, and agent-edit hover hints, one per window.
     EditorAssist *m_assist = nullptr;
     // The answer of the user per workspace: whether the MCP servers of that
